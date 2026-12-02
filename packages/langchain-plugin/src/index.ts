@@ -1,25 +1,14 @@
 import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { nativeSource } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
 import {
-  createSkillLookup,
-  extractBundleSkills,
-  renderBundlePrompt,
-  selectApprovedMemory,
-  type BundleSkill,
-  type SkillLookup,
-} from '../../sdk/src/skills.js';
-import { telemetryAttributes, type AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
+  nativeSource,
+  type NativeInput,
+  type PrepareInProcessOptions,
+  type StrictSkillToolJsonSchema,
+} from '../../sdk/src/plugin-prep.js';
+import type { BundleSkill } from '../../sdk/src/skills.js';
+import type { AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
 
-export interface PrepareLangChainOptions {
-  /**
-   * Include skill files inline in `systemPrompt`. Defaults to `true`.
-   * Set to `false` when registering `skillTools` on your LangGraph agent.
-   */
-  includeSkillsInPrompt?: boolean;
-  /** Restrict memory files included in `systemPrompt` and `memoryFiles`. */
-  approvedMemoryPaths?: readonly string[];
-}
+export type PrepareLangChainOptions = PrepareInProcessOptions;
 
 /** Structural callback handler compatible with `@langchain/core/callbacks/base`. */
 export interface AcclimateLangChainCallbackHandler {
@@ -54,12 +43,7 @@ export interface LangChainRunnableConfig {
 export interface LangChainSkillToolSpec<TArgs, TResult> {
   name: string;
   description: string;
-  schema: {
-    type: 'object';
-    properties: Record<string, { type: string | string[]; description: string }>;
-    required: string[];
-    additionalProperties: false;
-  };
+  schema: StrictSkillToolJsonSchema;
   func(args: TArgs): Promise<TResult>;
 }
 
@@ -104,45 +88,36 @@ export function prepare(
   input: NativeInput,
   options: PrepareLangChainOptions = {},
 ): PreparedLangChainVersion {
-  const { version: verified, reportStarted, release } = nativeSource(input);
-  const systemPrompt = renderBundlePrompt(verified.payload, {
-    includeSkills: options.includeSkillsInPrompt ?? true,
-    approvedMemoryPaths: options.approvedMemoryPaths,
-  });
-  const memoryFiles = selectApprovedMemory(verified.payload, options.approvedMemoryPaths);
-  const skills = Object.freeze(extractBundleSkills(verified.payload));
-  let cachedLookup: SkillLookup | undefined;
-  const getLookup = () => (cachedLookup ??= createSkillLookup(verified.payload));
-  const metadata = telemetryAttributes(verified);
+  const core = nativeSource.prepareInProcess(input, options);
+  const { listSkills, readSkill } = core.skillTools;
   const tags = [
     'acclimate',
-    `acclimate:bundle:${verified.version.bundleId}`,
-    `acclimate:version:${verified.version.id}`,
-    ...(verified.resolution ? [`acclimate:channel:${verified.resolution.channel}`] : []),
+    `acclimate:bundle:${core.version.version.bundleId}`,
+    `acclimate:version:${core.versionId}`,
+    ...(core.version.resolution ? [`acclimate:channel:${core.version.resolution.channel}`] : []),
   ];
-  let cleaned = false;
 
   const callbackHandler: AcclimateLangChainCallbackHandler = {
     name: 'acclimate_delivery_callback',
     async handleChainStart() {
-      reportStarted();
+      core.reportStarted();
     },
     async handleLLMStart() {
-      reportStarted();
+      core.reportStarted();
     },
     async handleChatModelStart() {
-      reportStarted();
+      core.reportStarted();
     },
   };
 
   return {
-    versionId: verified.version.id,
-    digest: verified.version.digest,
-    systemPrompt,
-    systemMessage: { role: 'system', content: systemPrompt },
-    skills,
-    memoryFiles,
-    metadata,
+    versionId: core.versionId,
+    digest: core.digest,
+    systemPrompt: core.systemPrompt,
+    systemMessage: { role: 'system', content: core.systemPrompt },
+    skills: core.skills,
+    memoryFiles: core.memoryFiles,
+    metadata: core.telemetry,
     tags,
     callbackHandler,
     runnableConfig<T extends LangChainRunnableConfig = LangChainRunnableConfig>(base?: T) {
@@ -160,50 +135,31 @@ export function prepare(
       }
       return {
         ...(base ?? ({} as T)),
-        metadata: { ...metadata, ...(base?.metadata ?? {}) },
+        metadata: { ...core.telemetry, ...(base?.metadata ?? {}) },
         tags: [...new Set([...existingTags, ...tags])],
         callbacks: mergedCallbacks,
       };
     },
     skillTools: {
       listSkills: {
-        name: 'list_acclimate_skills',
-        description: 'List available Acclimate bundle skills with their names, descriptions, and supporting files.',
-        schema: {
-          type: 'object',
-          properties: {},
-          required: [],
-          additionalProperties: false,
-        },
+        name: listSkills.name,
+        description: listSkills.description,
+        schema: listSkills.strictSchema,
         async func() {
-          return JSON.stringify(getLookup().listSkills());
+          return JSON.stringify(await listSkills.execute({}));
         },
       },
       readSkill: {
-        name: 'read_acclimate_skill',
-        description: 'Read a skill manifest (SKILL.md) or a supporting file from a named Acclimate bundle skill.',
+        name: readSkill.name,
+        description: readSkill.description,
         schema: {
-          type: 'object',
-          properties: {
-            name: { type: 'string', description: 'Skill name from list_acclimate_skills.' },
-            filePath: {
-              type: ['string', 'null'],
-              description: 'Optional relative supporting file path inside the skill folder; defaults to SKILL.md.',
-            },
-          },
-          required: ['name'],
-          additionalProperties: false,
+          ...readSkill.schema,
+          required: readSkill.schema.required ?? ['name'],
         },
-        async func({ name, filePath }) {
-          return getLookup().readSkill(name, filePath ?? undefined);
-        },
+        func: readSkill.execute,
       },
     },
-    reportStarted,
-    async cleanup() {
-      if (cleaned) return;
-      await release();
-      cleaned = true;
-    },
+    reportStarted: core.reportStarted,
+    cleanup: core.cleanup,
   };
 }

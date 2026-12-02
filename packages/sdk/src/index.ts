@@ -1,24 +1,40 @@
-export { AcclimateClient, ApiError } from './client.js';
-export type { ApiErrorCode } from './client.js';
-export { AcclimateError, AcclimateUsageError, TransportError } from './errors.js';
-export type { UsageErrorCode, TransportErrorCode } from './errors.js';
+export { AcclimateClient } from './client.js';
 export type { ClientOptions, ChannelOptions, ChannelResult } from './client.js';
-export { resolveAndCache, validatePayload, DeliveryError } from './cache.js';
-export { fileKindForPath } from './validation.js';
-export type { DeliveryErrorCode } from './validation.js';
+export {
+  AcclimateError,
+  AcclimateUsageError,
+  ApiError,
+  DeliveryError,
+  TransportError,
+} from './errors.js';
+export type {
+  ApiErrorCode,
+  DeliveryErrorCode,
+  TransportErrorCode,
+  UsageErrorCode,
+} from './errors.js';
+export { resolveAndCache } from './cache.js';
+export { validatePayload, fileKindForPath } from './validation.js';
 export { verifyPayloadBytes } from './verification.js';
 export type { Selection, CachePolicy, OfflinePolicy } from './cache.js';
 export { prepareFiles, defaultCacheDir, systemPrompt } from './prepare.js';
 export type {
+  Delivery,
   PrepareOptions,
   PreparedFiles,
   PreparedFile,
+  ResolveDeliveryOptions,
   PrepareDeliveryOptions,
   PreparedDelivery,
 } from './prepare.js';
 export * from './types.js';
 export { createReceiptReporter } from './reporting.js';
-export type { ReceiptReporterOptions, DeliveryObservation, DeliveryObserver } from './reporting.js';
+export type {
+  ReceiptReporterOptions,
+  DeliveryObservation,
+  DeliveryObserver,
+  DeliveryReporter,
+} from './reporting.js';
 export { TaskExecutionError, InfrastructureError } from './compare.js';
 export type { ExecutionResult, GradeResult } from './compare.js';
 
@@ -43,3 +59,16 @@ export type {
 } from './skills.js';
 export { telemetryAttributes, telemetryMetadata } from './telemetry.js';
 export type { AcclimateTelemetryAttributes } from './telemetry.js';
+export { nativeSource } from './plugin-prep.js';
+export type {
+  DeliveredVersion,
+  NativeInput,
+  NativeSource,
+  NativeSourceFn,
+  PrepareInProcessOptions,
+  PreparedInProcessBundle,
+  SkillToolSchemaProperty,
+  SkillToolJsonSchema,
+  StrictSkillToolJsonSchema,
+  SkillToolDescriptor,
+} from './plugin-prep.js';

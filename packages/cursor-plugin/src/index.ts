@@ -1,7 +1,5 @@
-import type { DeliveryReceiptRequest, VerifiedVersion } from '../../sdk/src/types.js';
-import { DeliveryError, validatePayload } from '../../sdk/src/cache.js';
-import { nativeSource, prepareNativeFiles } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
+import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
+import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
 
 export interface PreparedCursorVersion {
   cwd: string;
@@ -23,23 +21,7 @@ export async function prepare(
   version: NativeInput,
   options: { approvedMemoryPaths?: string[] } = {},
 ): Promise<PreparedCursorVersion> {
-  const { version: verified, reportStarted, release } = nativeSource(version);
-  validatePayload(verified.payload);
-  const approved = new Set(options.approvedMemoryPaths ?? []);
-  for (const selected of approved) {
-    if (!verified.payload.files.some((file) => file.kind === 'memory' && file.path === selected))
-      throw new DeliveryError('invalid_payload', `Approved memory not found: ${selected}`);
-  }
-  const approvedOnly: VerifiedVersion = {
-    ...verified,
-    payload: {
-      ...verified.payload,
-      files: verified.payload.files.filter(
-        (file) => file.kind !== 'memory' || approved.has(file.path),
-      ),
-    },
-  };
-  const staged = await prepareNativeFiles(approvedOnly, {
+  const staged = await prepareNativeFiles(version, {
     mapping: {
       instructionPath: 'AGENTS.md',
       skillRoot: '.cursor/skills',
@@ -47,19 +29,17 @@ export async function prepare(
     },
     prefix: 'acclimate-cursor-',
     target: 'cursor',
+    approvedMemoryPaths: options.approvedMemoryPaths ?? [],
   });
   return {
     cwd: staged.cwd,
-    versionId: verified.version.id,
-    digest: verified.version.digest,
+    versionId: staged.versionId,
+    digest: staged.digest,
     settingSources: ['project'],
     instructionPath: staged.instructionPath,
     skillPaths: staged.skillPaths,
     memoryFiles: staged.memoryFiles,
-    reportStarted,
-    async cleanup() {
-      await staged.cleanup();
-      await release();
-    },
+    reportStarted: staged.reportStarted,
+    cleanup: staged.cleanup,
   };
 }

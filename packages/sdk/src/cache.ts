@@ -1,4 +1,4 @@
-import { AcclimateUsageError, TransportError } from './errors.js';
+import { AcclimateUsageError, ApiError, TransportError } from './errors.js';
 import type { DeliveryObservation, DeliveryObserver } from './reporting.js';
 import { createHash } from 'node:crypto';
 import {
@@ -14,7 +14,6 @@ import {
 } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { AcclimateClient } from './client.js';
-import { ApiError } from './client.js';
 import type {
   BundlePayload,
   ChannelResolution,

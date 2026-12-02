@@ -1,3 +1,5 @@
+import type { CompatibilityIssue } from './compatibility.js';
+
 /**
  * Shared base for every error the SDK throws on purpose.
  *
@@ -51,5 +53,89 @@ export class TransportError extends AcclimateError<TransportErrorCode> {
     );
     this.name = 'TransportError';
     this.serviceUrl = serviceUrl;
+  }
+}
+
+/** Error codes the Acclimate service returns, plus codes the client assigns to HTTP failures. */
+export type ApiErrorCode =
+  | 'already_adopted'
+  | 'already_member'
+  | 'base_conflict'
+  | 'credential_already_issued'
+  | 'denied'
+  | 'email_not_verified'
+  | 'email_unavailable'
+  | 'http_error'
+  | 'idempotency_conflict'
+  | 'invalid_compatibility'
+  | 'invalid_console_transport'
+  | 'invalid_content'
+  | 'invalid_cursor'
+  | 'invalid_session'
+  | 'learning_conflict'
+  | 'invitation_closed'
+  | 'invitation_exists'
+  | 'invitation_limit'
+  | 'last_admin'
+  | 'machine_principal_required'
+  | 'not_found'
+  | 'operation_closed'
+  | 'parent_conflict'
+  | 'payload_too_large'
+  | 'resend_unavailable'
+  | 'response_too_large'
+  | 'revision_conflict'
+  | 'unauthenticated'
+  | 'unavailable'
+  | 'workspace_owned'
+  // A newer service can return codes this SDK version does not list yet.
+  | (string & {});
+
+/** The service answered with a non-success HTTP status. */
+export class ApiError extends AcclimateError<ApiErrorCode> {
+  readonly status: number;
+  readonly requestId: string;
+  readonly details?: Record<string, unknown>;
+  constructor(
+    status: number,
+    code: ApiErrorCode,
+    message: string,
+    requestId: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(code, message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.requestId = requestId;
+    this.details = details;
+  }
+}
+
+export type DeliveryErrorCode =
+  | 'cache_miss'
+  | 'collision'
+  | 'digest_mismatch'
+  | 'invalid_cache'
+  | 'invalid_overlay'
+  | 'invalid_payload'
+  | 'invalid_response'
+  | 'stale_resolution'
+  | 'unsafe_cache'
+  | 'unsafe_destination'
+  | 'unsafe_path'
+  | 'unsupported_platform'
+  | 'unsupported_schema';
+
+/** Delivered content could not be resolved, verified, cached or written safely. */
+export class DeliveryError extends AcclimateError<DeliveryErrorCode> {
+  readonly issues?: CompatibilityIssue[];
+  constructor(
+    code: DeliveryErrorCode,
+    message: string,
+    options?: { issues?: CompatibilityIssue[]; cause?: unknown },
+  ) {
+    super(code, message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'DeliveryError';
+    if (options?.issues) this.issues = options.issues;
   }
 }

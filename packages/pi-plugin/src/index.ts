@@ -1,6 +1,5 @@
 import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { nativeSource, prepareNativeFiles } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
+import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
 
 export interface PreparedPiVersion {
   cwd: string;
@@ -27,8 +26,7 @@ export async function prepare(
   version: NativeInput,
   _options: { approvedMemoryPaths?: string[] } = {},
 ): Promise<PreparedPiVersion> {
-  const { version: verified, reportStarted, release } = nativeSource(version);
-  const staged = await prepareNativeFiles(verified, {
+  const staged = await prepareNativeFiles(version, {
     mapping: {
       instructionPath: 'AGENTS.md',
       skillRoot: '.agents/skills',
@@ -44,16 +42,13 @@ export async function prepare(
   }));
   return {
     cwd: staged.cwd,
-    versionId: verified.version.id,
-    digest: verified.version.digest,
+    versionId: staged.versionId,
+    digest: staged.digest,
     instructionPath: staged.instructionPath,
     skillPaths: staged.skillPaths,
     memoryFiles: staged.memoryFiles,
     resources,
-    reportStarted,
-    async cleanup() {
-      await staged.cleanup();
-      await release();
-    },
+    reportStarted: staged.reportStarted,
+    cleanup: staged.cleanup,
   };
 }

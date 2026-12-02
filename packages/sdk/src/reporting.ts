@@ -14,6 +14,12 @@ export interface DeliveryObservation {
 export interface DeliveryObserver {
   observeDelivery(observation: DeliveryObservation): void | Promise<void>;
 }
+export interface DeliveryReporter extends DeliveryObserver {
+  reportPrepared?(version: VerifiedVersion): unknown;
+  reportStarted?(version: VerifiedVersion): unknown;
+  bindStartedReceipt?(version: VerifiedVersion): () => Readonly<DeliveryReceiptRequest> | null;
+  reportStartedReceipt?(version: VerifiedVersion): Readonly<DeliveryReceiptRequest> | null;
+}
 export interface ReceiptReporterOptions {
   client: AcclimateClient;
   workspaceId: string;

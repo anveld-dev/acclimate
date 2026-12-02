@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, readFile, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -9,11 +9,15 @@ import {
   AcclimateClient,
   AcclimateUsageError,
   ApiError,
+  createReceiptReporter,
+  nativeSource,
   prepareFiles,
   resolveAndCache,
   systemPrompt,
+  type DeliveryReceiptRequest,
   type VerifiedVersion,
 } from '../../src/index.js';
+import { prepareNativeFiles } from '../../src/native-files.js';
 
 const payloadBytes = await readFile(
   new URL('../../../../contracts/fixtures/bundle-v1.json', import.meta.url),
@@ -404,4 +408,149 @@ test('scope defaults to the connection ID and is required without one', () => {
     () => new AcclimateClient({ baseUrl: 'https://api.example.test', token: 't' }),
     (error: unknown) => error instanceof AcclimateUsageError && error.field === 'scope',
   );
+});
+
+test('single-stage delivery avoids temp-dir writes for in-process plugins and stages once for workspace plugins while preserving receipts', async () => {
+  const connectionId = 'a7100000-0000-4000-8000-000000000009';
+  const events: DeliveryReceiptRequest[] = [];
+  const f = await fixture((req, res) => {
+    if (req.url.endsWith('/payload')) return res.end(payloadBytes);
+    if (req.url.endsWith('/receipts')) {
+      let body = '';
+      req.on('data', (chunk: Buffer) => (body += chunk));
+      req.on('end', () => {
+        events.push(JSON.parse(body));
+        send(res, 200, {});
+      });
+      return;
+    }
+    send(res, 200, req.url.includes('/channels/') ? resolution : version);
+  });
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'single-stage-delivery-'));
+  const realTmp = await realpath(tmpdir());
+  const listJobDirs = async () =>
+    new Set((await readdir(realTmp)).filter((name) => name.startsWith('acclimate-job-')));
+
+  try {
+    const client = new AcclimateClient({
+      baseUrl: f.baseUrl,
+      token: 'read',
+      scope: 'app-single-stage',
+      connectionId,
+    });
+    const reporter = createReceiptReporter({
+      client,
+      workspaceId: 'p',
+      connectionId,
+    });
+    const baseOptions = {
+      workspaceId: 'p',
+      bundleId: 'b1',
+      channel: 'stable',
+      cacheDir: join(root, 'cache'),
+      reporter,
+    };
+
+    // 1. In-process plugin with client.prepare({ ..., materialize: false }): ZERO acclimate-job-* temp dirs written.
+    const beforeInProcess = await listJobDirs();
+    const delivery = await client.prepare({ ...baseOptions, materialize: false });
+    assert.equal('directory' in delivery, false);
+    assert.equal(delivery.systemPrompt, systemPrompt(delivery.version.payload));
+    const inProcess = nativeSource.prepareInProcess(delivery);
+    assert.equal(inProcess.versionId, version.id);
+    const inProcessReceipt = inProcess.reportStarted();
+    assert.ok(inProcessReceipt);
+    assert.equal(inProcessReceipt.stage, 'started');
+    await inProcess.cleanup();
+    await reporter.flush();
+    const afterInProcess = await listJobDirs();
+    assert.deepEqual([...afterInProcess].filter((name) => !beforeInProcess.has(name)), []);
+    assert.deepEqual(
+      events.map((event) => event.stage),
+      ['resolved', 'downloaded', 'verified', 'prepared', 'started'],
+    );
+
+    // 2. Workspace plugin with client.prepare({ ..., materialize: false }): ZERO acclimate-job-* dirs, ONE workspace dir.
+    events.length = 0;
+    const beforeWorkspace = await listJobDirs();
+    const lightDelivery = await client.prepare({ ...baseOptions, materialize: false });
+    assert.equal('directory' in lightDelivery, false);
+    const workspace = await prepareNativeFiles(lightDelivery, {
+      mapping: { instructionPath: 'AGENTS.md', skillRoot: '.agents/skills', memoryRoot: '.acclimate/memory' },
+      prefix: 'acclimate-single-stage-ws-',
+      target: 'codex',
+    });
+    try {
+      const duringWorkspace = await listJobDirs();
+      assert.deepEqual([...duringWorkspace].filter((name) => !beforeWorkspace.has(name)), []);
+      assert.ok(workspace.cwd.includes('acclimate-single-stage-ws-'));
+      assert.equal(
+        await readFile(workspace.instructionPath!, 'utf8'),
+        lightDelivery.version.payload.files[0]!.text,
+      );
+      const workspaceReceipt = workspace.reportStarted();
+      assert.ok(workspaceReceipt);
+      assert.equal(workspaceReceipt.stage, 'started');
+    } finally {
+      await workspace.cleanup();
+    }
+    await reporter.flush();
+    assert.deepEqual(
+      events.map((event) => event.stage),
+      ['resolved', 'verified', 'prepared', 'started'],
+    );
+
+    // 3. Rejects destination + materialize: false.
+    await assert.rejects(
+      () => client.prepare({ ...baseOptions, materialize: false, destination: join(root, 'bad') } as never),
+      (error: unknown) => error instanceof AcclimateUsageError && error.field === 'destination',
+    );
+
+    // 4. Materialized client.prepare() passed into prepareNativeFiles does not duplicate `prepared` receipt.
+    events.length = 0;
+    const materialized = await client.prepare(baseOptions);
+    const wrapped = await prepareNativeFiles(materialized, {
+      mapping: { instructionPath: 'AGENTS.md', skillRoot: '.agents/skills', memoryRoot: '.acclimate/memory' },
+      prefix: 'acclimate-compat-ws-',
+      target: 'codex',
+    });
+    assert.ok(wrapped.reportStarted());
+    await wrapped.cleanup();
+    await reporter.flush();
+    assert.deepEqual(
+      events.map((event) => event.stage),
+      ['resolved', 'verified', 'prepared', 'started'],
+    );
+
+    // 5. Failed native / in-process setup releases an inline staged delivery handle.
+    const failingNativeDelivery = await client.prepare(baseOptions);
+    const stagedDir = failingNativeDelivery.directory;
+    await assert.rejects(
+      () =>
+        prepareNativeFiles(failingNativeDelivery, {
+          mapping: { instructionPath: 'AGENTS.md', skillRoot: '.agents/skills', memoryRoot: '.acclimate/memory' },
+          prefix: 'acclimate-fail-ws-',
+          target: 'codex',
+          approvedMemoryPaths: ['memory/missing.md'],
+        }),
+    );
+    await assert.rejects(() => readFile(join(stagedDir, 'AGENTS.md'), 'utf8'));
+
+    // 6. createIdempotentCleanup retries after a transient failure and caches after success.
+    const { createIdempotentCleanup } = await import('../../src/delivery-source.js');
+    let attempts = 0;
+    const retryable = createIdempotentCleanup(async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('transient cleanup error');
+    });
+    await assert.rejects(() => retryable(), /transient cleanup error/);
+    await retryable();
+    await retryable();
+    assert.equal(attempts, 2);
+
+    reporter.close();
+  } finally {
+    await f.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

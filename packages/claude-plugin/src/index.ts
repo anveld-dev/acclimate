@@ -1,6 +1,5 @@
 import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { nativeSource, prepareNativeFiles } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
+import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
 
 /**
  * Project-scoped Claude settings copied from `baseDir` when you pass it. The
@@ -50,8 +49,7 @@ export async function prepare(
   version: NativeInput,
   options: PrepareClaudeOptions = {},
 ): Promise<PreparedClaudeVersion> {
-  const { version: verified, reportStarted, release } = nativeSource(version);
-  const staged = await prepareNativeFiles(verified, {
+  const staged = await prepareNativeFiles(version, {
     mapping: {
       instructionPath: 'CLAUDE.md',
       skillRoot: '.claude/skills',
@@ -59,21 +57,20 @@ export async function prepare(
     },
     prefix: 'acclimate-claude-',
     target: 'claude',
-    ...(options.baseDir ? { overlay: { baseDir: options.baseDir, paths: CLAUDE_PROJECT_OVERLAY } } : {}),
+    ...(options.baseDir
+      ? { overlay: { baseDir: options.baseDir, paths: CLAUDE_PROJECT_OVERLAY } }
+      : {}),
   });
   return {
     cwd: staged.cwd,
-    versionId: verified.version.id,
-    digest: verified.version.digest,
+    versionId: staged.versionId,
+    digest: staged.digest,
     settingSources: ['project'],
     instructionPath: staged.instructionPath,
     skillPaths: staged.skillPaths,
     memoryFiles: staged.memoryFiles,
     overlayFiles: staged.overlayFiles,
-    reportStarted,
-    async cleanup() {
-      await staged.cleanup();
-      await release();
-    },
+    reportStarted: staged.reportStarted,
+    cleanup: staged.cleanup,
   };
 }

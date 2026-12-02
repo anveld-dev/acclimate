@@ -6,11 +6,20 @@ import type {
   BundleFile,
   CompatibilityTarget,
   DeliveryReceiptRequest,
-  VerifiedVersion,
 } from './types.js';
-import { validatePayload, DeliveryError } from './cache.js';
-import { compatibilityIssues } from './compatibility.js';
+import { assertCompatible } from './compatibility.js';
+import {
+  composeCleanup,
+  extractNativeSource,
+  notifyDeliveryPrepared,
+  type NativeInput,
+} from './delivery-source.js';
 import { AcclimateUsageError } from './errors.js';
+import { selectApprovedMemory } from './skills.js';
+import { DeliveryError, validatePayload } from './validation.js';
+
+export { nativeSource } from './plugin-prep.js';
+export type { DeliveredVersion, NativeInput, NativeSource } from './plugin-prep.js';
 
 export interface NativeFile {
   sourcePath: string;
@@ -47,42 +56,22 @@ export interface PrepareNativeFilesOptions {
   /** Compatibility rules to enforce before staging. Defaults to `codex`. */
   target?: NativeTarget;
   overlay?: NativeOverlay;
+  /**
+   * Restrict memory files staged and returned to these bundle paths.
+   * When omitted, all memory files are staged. Pass `[]` to omit all memory.
+   */
+  approvedMemoryPaths?: readonly string[];
 }
 export interface PreparedNativeFiles extends NativePreparation {
+  versionId: string;
+  digest: string;
   instructionPath: string | null;
   skillPaths: string[];
   memoryFiles: Array<{ path: string; text: string; absolutePath: string }>;
   /** Files copied from `overlay.baseDir`, with digests to record in your runtime identity. */
   overlayFiles: Array<{ path: string; sha256: string; bytes: number }>;
-}
-/**
- * The result of `client.prepare()`. Native plugins accept it in place of a
- * verified version so `reportStarted()` receipts survive native preparation.
- */
-export interface DeliveredVersion {
-  version: VerifiedVersion;
+  /** Queue the delivery's start receipt when `prepareNativeFiles` received a delivered version; otherwise null. */
   reportStarted(): Readonly<DeliveryReceiptRequest> | null;
-  cleanup(): Promise<void>;
-}
-export type NativeInput = VerifiedVersion | DeliveredVersion;
-
-/** Split plugin input into the verified version plus its optional delivery receipt hooks. */
-export function nativeSource(input: NativeInput): {
-  version: VerifiedVersion;
-  reportStarted(): Readonly<DeliveryReceiptRequest> | null;
-  release(): Promise<void>;
-} {
-  // A VerifiedVersion also has a `version` field (its metadata), so a delivered
-  // input is recognised by its receipt hook rather than by that key.
-  if (typeof (input as Partial<DeliveredVersion>).reportStarted === 'function') {
-    const delivery = input as DeliveredVersion;
-    return {
-      version: delivery.version,
-      reportStarted: () => delivery.reportStarted(),
-      release: () => delivery.cleanup(),
-    };
-  }
-  return { version: input as VerifiedVersion, reportStarted: () => null, release: async () => {} };
 }
 
 const OVERLAY_FILES = 256;
@@ -136,16 +125,18 @@ async function copyOverlay(
 
 /**
  * Validate bundle content, then stage mapped native inputs in a new private (0700)
- * directory under `os.tmpdir()`. Instructions go to `mapping.instructionPath`,
- * `skills/<name>/...` to `mapping.skillRoot/<name>/...` and memory to
- * `mapping.memoryRoot/<path>`. Returns paths for the harness plus an idempotent
- * `cleanup()` that removes the directory, including anything the agent wrote.
+ * directory under `os.tmpdir()`. Accepts either a `VerifiedVersion` or a delivered
+ * handle from `client.prepare()`. Instructions go to
+ * `mapping.instructionPath`, `skills/<name>/...` to `mapping.skillRoot/<name>/...`
+ * and memory to `mapping.memoryRoot/<path>`. Returns paths for the harness plus a
+ * race-free idempotent `cleanup()` that removes the directory and always releases
+ * any underlying delivery in `finally`.
  *
  * This is the public building block for custom harness adapters; the Codex,
  * Claude, Pi and Cursor plugins are thin wrappers around it.
  */
 export async function prepareNativeFiles(
-  version: VerifiedVersion,
+  input: NativeInput,
   options: PrepareNativeFilesOptions,
 ): Promise<PreparedNativeFiles> {
   if (typeof options !== 'object' || options === null || !('mapping' in options))
@@ -153,26 +144,36 @@ export async function prepareNativeFiles(
       'prepareNativeFiles(version, { mapping, prefix, target }) takes an options object',
       'options',
     );
-  const { mapping, prefix = 'acclimate-native-', target = 'codex', overlay } = options;
+  const {
+    mapping,
+    prefix = 'acclimate-native-',
+    target = 'codex',
+    overlay,
+    approvedMemoryPaths,
+  } = options;
   if (process.platform === 'win32')
     throw new DeliveryError('unsupported_platform', 'Private filesystem helpers require POSIX');
-  validatePayload(version.payload);
-  const issues = compatibilityIssues(version.payload, target);
-  if (issues.length)
-    throw Object.assign(
-      new DeliveryError(
-        'invalid_payload',
-        issues.map((issue) => `${issue.path ?? target}: [${issue.code}] ${issue.message}`).join('; '),
-      ),
-      { issues },
-    );
 
-  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  const { version: verified, reportStarted, release } = extractNativeSource(input);
+  let root: string | undefined;
   const files: NativeFile[] = [];
   let overlayFiles: PreparedNativeFiles['overlayFiles'] = [];
   try {
+    validatePayload(verified.payload);
+    assertCompatible(verified.payload, target);
+
+    let filesToStage = verified.payload.files;
+    if (approvedMemoryPaths !== undefined) {
+      selectApprovedMemory(verified.payload, approvedMemoryPaths);
+      const approved = new Set(approvedMemoryPaths);
+      filesToStage = verified.payload.files.filter(
+        (file) => file.kind !== 'memory' || approved.has(file.path),
+      );
+    }
+
+    root = await mkdtemp(path.join(os.tmpdir(), prefix));
     if (overlay) overlayFiles = await copyOverlay(root, overlay);
-    for (const source of version.payload.files) {
+    for (const source of filesToStage) {
       let mappedPath: string;
       if (source.kind === 'instruction') mappedPath = mapping.instructionPath;
       else if (source.kind === 'skill') {
@@ -212,12 +213,30 @@ export async function prepareNativeFiles(
       });
     }
   } catch (error) {
-    await rm(root, { recursive: true, force: true });
+    if (root) {
+      try {
+        await rm(root, { recursive: true, force: true });
+      } catch {
+        // Keep the original validation/staging error visible.
+      }
+    }
+    try {
+      await release();
+    } catch {
+      // Keep the original validation/staging error visible.
+    }
     throw error;
   }
-  let cleaned = false;
+
+  notifyDeliveryPrepared(input);
+
+  const stagedRoot = root;
+  const cleanup = composeCleanup(() => rm(stagedRoot, { recursive: true, force: true }), release);
+
   return {
-    cwd: root,
+    cwd: stagedRoot,
+    versionId: verified.version.id,
+    digest: verified.version.digest,
     files,
     overlayFiles,
     instructionPath: files.find((file) => file.kind === 'instruction')?.absolutePath ?? null,
@@ -227,11 +246,8 @@ export async function prepareNativeFiles(
     memoryFiles: files
       .filter((file) => file.kind === 'memory')
       .map((file) => ({ path: file.sourcePath, text: file.text, absolutePath: file.absolutePath })),
-    async cleanup() {
-      if (cleaned) return;
-      await rm(root, { recursive: true, force: true });
-      cleaned = true;
-    },
+    reportStarted,
+    cleanup,
   };
 }
 

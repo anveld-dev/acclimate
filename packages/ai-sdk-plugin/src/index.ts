@@ -1,37 +1,16 @@
 import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { nativeSource } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
 import {
-  createSkillLookup,
-  extractBundleSkills,
-  renderBundlePrompt,
-  selectApprovedMemory,
-  type BundleSkill,
-  type SkillLookup,
-  type SkillSummary,
-} from '../../sdk/src/skills.js';
-import { telemetryAttributes, type AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
+  nativeSource,
+  type NativeInput,
+  type PrepareInProcessOptions,
+  type SkillToolJsonSchema,
+} from '../../sdk/src/plugin-prep.js';
+import type { BundleSkill, SkillSummary } from '../../sdk/src/skills.js';
+import type { AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
 
-export interface PrepareAiSdkOptions {
-  /**
-   * Include skill files inline in `system`. Defaults to `true` (matching the
-   * learning loop). Set to `false` when passing `createSkillTools(jsonSchema)`
-   * for progressive skill disclosure.
-   */
-  includeSkillsInPrompt?: boolean;
-  /**
-   * Restrict memory files included in `system` and `memoryFiles`. When omitted,
-   * all memory files are included. Pass `[]` to omit all memory.
-   */
-  approvedMemoryPaths?: readonly string[];
-}
+export type PrepareAiSdkOptions = PrepareInProcessOptions;
 
-export interface AiSdkJsonSchema {
-  type: 'object';
-  properties: Record<string, { type: string | string[]; description: string }>;
-  required?: string[];
-  additionalProperties: false;
-}
+export type AiSdkJsonSchema = SkillToolJsonSchema;
 
 export interface AiSdkSkillTool<TArgs, TResult, TSchema = AiSdkJsonSchema> {
   description: string;
@@ -100,110 +79,74 @@ export function prepare(
   input: NativeInput,
   options: PrepareAiSdkOptions = {},
 ): PreparedAiSdkVersion {
-  const { version: verified, reportStarted, release } = nativeSource(input);
-  const system = renderBundlePrompt(verified.payload, {
-    includeSkills: options.includeSkillsInPrompt ?? true,
-    approvedMemoryPaths: options.approvedMemoryPaths,
-  });
-  const instructions = verified.payload.files
-    .filter((file) => file.kind === 'instruction')
-    .map((file) => file.text)
-    .join('\n\n');
-  const memoryFiles = selectApprovedMemory(verified.payload, options.approvedMemoryPaths);
-  const skills = Object.freeze(extractBundleSkills(verified.payload));
-  let cachedLookup: SkillLookup | undefined;
-  const getLookup = () => (cachedLookup ??= createSkillLookup(verified.payload));
-  const metadata = telemetryAttributes(verified);
-  let cleaned = false;
+  const core = nativeSource.prepareInProcess(input, options);
+  const { listSkills, readSkill } = core.skillTools;
 
   const middleware: AcclimateAiSdkMiddleware = {
     specificationVersion: 'v3',
     async transformParams({ params }) {
-      reportStarted();
-      if (!system) return params;
+      core.reportStarted();
+      if (!core.systemPrompt) return params;
       const existing = params.prompt;
       const first = existing[0];
       if (first?.role === 'system' && typeof first.content === 'string') {
-        if (first.content === system || first.content.startsWith(`${system}\n\n`)) {
+        if (first.content === core.systemPrompt || first.content.startsWith(`${core.systemPrompt}\n\n`)) {
           return params;
         }
         return {
           ...params,
-          prompt: [{ ...first, content: `${system}\n\n${first.content}` }, ...existing.slice(1)],
+          prompt: [
+            { ...first, content: `${core.systemPrompt}\n\n${first.content}` },
+            ...existing.slice(1),
+          ],
         };
       }
       return {
         ...params,
-        prompt: [{ role: 'system', content: system }, ...existing],
+        prompt: [{ role: 'system', content: core.systemPrompt }, ...existing],
       };
     },
   };
 
-  const listSchema: AiSdkJsonSchema = {
-    type: 'object',
-    properties: {},
-    additionalProperties: false,
-  };
-  const readSchema: AiSdkJsonSchema = {
-    type: 'object',
-    properties: {
-      name: { type: 'string', description: 'Skill name from list_acclimate_skills.' },
-      filePath: {
-        type: ['string', 'null'],
-        description: 'Optional relative supporting file path inside the skill folder; defaults to SKILL.md.',
-      },
-    },
-    required: ['name'],
-    additionalProperties: false,
-  };
-
-  const listExecute = async () => getLookup().listSkills();
-  const readExecute = async ({ name, filePath }: { name: string; filePath?: string | null }) =>
-    getLookup().readSkill(name, filePath ?? undefined);
-
   const skillTools: PreparedAiSdkVersion['skillTools'] = {
     list_acclimate_skills: {
-      description: 'List available Acclimate bundle skills with their names, descriptions, and supporting files.',
-      inputSchema: listSchema,
-      execute: listExecute,
+      description: listSkills.description,
+      inputSchema: listSkills.schema,
+      execute: listSkills.execute,
     },
     read_acclimate_skill: {
-      description: 'Read a skill manifest (SKILL.md) or a supporting file from a named Acclimate bundle skill.',
-      inputSchema: readSchema,
-      execute: readExecute,
+      description: readSkill.description,
+      inputSchema: readSkill.schema,
+      execute: readSkill.execute,
     },
   };
 
   return {
-    versionId: verified.version.id,
-    digest: verified.version.digest,
-    system,
-    instructions,
-    skills,
-    memoryFiles,
-    telemetry: { metadata },
+    versionId: core.versionId,
+    digest: core.digest,
+    system: core.systemPrompt,
+    instructions: core.instructions,
+    skills: core.skills,
+    memoryFiles: core.memoryFiles,
+    telemetry: { metadata: core.telemetry },
     middleware,
     skillTools,
     createSkillTools<TSchema>(wrapSchema: (schema: AiSdkJsonSchema) => TSchema) {
       return {
         list_acclimate_skills: {
-          description: skillTools.list_acclimate_skills.description,
-          inputSchema: wrapSchema(listSchema),
-          execute: listExecute,
+          description: listSkills.description,
+          inputSchema: wrapSchema(listSkills.schema),
+          execute: listSkills.execute,
         },
         read_acclimate_skill: {
-          description: skillTools.read_acclimate_skill.description,
-          inputSchema: wrapSchema(readSchema),
-          execute: readExecute,
+          description: readSkill.description,
+          inputSchema: wrapSchema(readSkill.schema),
+          execute: readSkill.execute,
         },
       };
     },
-    reportStarted,
-    async cleanup() {
-      if (cleaned) return;
-      await release();
-      cleaned = true;
-    },
+    reportStarted: core.reportStarted,
+    cleanup: core.cleanup,
   };
 }
 

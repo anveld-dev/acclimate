@@ -4,8 +4,9 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { resolveAndCache } from './cache.js';
-import { AcclimateClient, ApiError } from './client.js';
-import { AcclimateError, AcclimateUsageError } from './errors.js';
+import { AcclimateClient } from './client.js';
+import { AcclimateError, AcclimateUsageError, ApiError } from './errors.js';
+import { findBundlesByName } from './jobs.js';
 import { defaultCacheDir } from './prepare.js';
 import { CliError, readPullConfig } from './pull-config.js';
 import { releasePayload, releaseVersion, rollbackChannel, type ReleaseResult } from './release.js';
@@ -67,13 +68,7 @@ function target(flags: Flags): Target {
 /** Find a bundle by name, or take a UUID as its ID. */
 async function bundleId({ client, workspaceId }: Target, value: string, create = false) {
   if (uuid.test(value)) return value;
-  const matches: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await client.listBundles(workspaceId, { cursor, limit: 100 });
-    for (const bundle of page.items) if (bundle.name === value) matches.push(bundle.id);
-    cursor = page.nextCursor ?? undefined;
-  } while (cursor);
+  const matches = await findBundlesByName(client, workspaceId, value, { maxMatches: 2 });
   if (matches.length > 1)
     throw new CliError('bundle.ambiguous', `More than one bundle is named ${JSON.stringify(value)}.`, {
       field: '--bundle',
@@ -84,7 +79,7 @@ async function bundleId({ client, workspaceId }: Target, value: string, create =
       field: '--bundle',
       hint: 'Check the name and ACCLIMATE_WORKSPACE, or pass --create to publish a new bundle.',
     });
-  return matches[0];
+  return matches[0]?.id;
 }
 
 /** Read a payload file, or a folder whose `skills/` files are skills and `memory/` files memory. */

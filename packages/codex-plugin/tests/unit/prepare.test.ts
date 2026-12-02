@@ -174,6 +174,6 @@ test('accepts client.prepare() output so start receipts survive native preparati
   assert.equal(await readFile(prepared.instructionPath!, 'utf8'), 'Use concise answers.');
   assert.equal(prepared.reportStarted(), receipt);
   assert.equal(started, 1);
-  await prepared.cleanup();
+  await Promise.all([prepared.cleanup(), prepared.cleanup()]);
   assert.equal(released, 1);
 });

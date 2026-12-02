@@ -6,7 +6,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
-mod controls;
-mod evaluations;
-mod history;
+pub(crate) mod evaluations;
 pub(crate) mod imports;
 mod memory;
 pub(super) mod optimizer;
+mod provider;
 mod regularization;
+mod round;
+mod schedule;
 pub(crate) mod tasks;
 pub(crate) mod trial_work;
 pub(crate) mod worker;
@@ -73,18 +74,18 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route(
             "/v1/workspaces/{project}/model-provider",
-            get(controls::provider).put(controls::set_provider),
+            get(provider::provider).put(provider::set_provider),
         )
-        .route(&format!("{PREFIX}/usage"), get(controls::usage))
+        .route(&format!("{PREFIX}/usage"), get(provider::usage))
         .route(
             &format!("{PREFIX}/blocked-versions"),
-            get(controls::blocked),
+            get(provider::blocked),
         )
         .route(
             &format!("{PREFIX}/blocked-versions/{{digest}}"),
-            axum::routing::delete(controls::unblock),
+            axum::routing::delete(provider::unblock),
         )
-        .route(&format!("{PREFIX}/rollback"), post(controls::rollback))
+        .route(&format!("{PREFIX}/rollback"), post(provider::rollback))
         .route(&format!("{PREFIX}/start"), post(start))
         .route(PREFIX, get(inspect).put(enroll))
         .route(&format!("{PREFIX}/pause"), post(pause))
@@ -193,19 +194,11 @@ async fn require_loop(
 }
 async fn actor_tx<'a>(
     s: &'a AppState,
-    h: &HeaderMap,
+    h: &auth::RequestAuth,
     project: &str,
-    right: &str,
+    right: &'static str,
 ) -> ApiResult<(Tx<'a>, auth::Actor)> {
-    let actor = auth::actor(h, s, project, right)?;
-    let mut tx = s.db.begin().await.map_err(db)?;
-    let right = if right == "promote" && actor.user_id.is_some() {
-        "admin"
-    } else {
-        right
-    };
-    auth::authorize_transaction(&mut tx, &actor, project, right).await?;
-    Ok((tx, actor))
+    auth::open_transaction(s, h, project, auth::Policy::LearningAccess(right)).await
 }
 async fn audit(
     tx: &mut Tx<'_>,
@@ -242,7 +235,7 @@ struct Setting {
 async fn enroll(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     raw: Body,
 ) -> Reply {
     let bundle = path(&bundle)?;
@@ -365,7 +358,7 @@ macro_rules! status_route {
         async fn $name(
             State(s): State<AppState>,
             Path((project, bundle)): Path<(String, String)>,
-            h: HeaderMap,
+            h: auth::RequestAuth,
         ) -> Reply {
             change_status(&s, &project, path(&bundle)?, &h, stringify!($name)).await
         }
@@ -380,7 +373,7 @@ async fn change_status(
     s: &AppState,
     project: &str,
     bundle: Uuid,
-    h: &HeaderMap,
+    h: &auth::RequestAuth,
     operation: &str,
 ) -> Reply {
     let (mut tx, actor) = actor_tx(s, h, project, "promote").await?;
@@ -400,7 +393,7 @@ async fn change_status(
         return Err(conflict("Use Start after adding admitted tasks"));
     }
     if operation == "start" || operation == "resume" {
-        if !controls::ready(&mut tx, &row).await.map_err(db)? {
+        if !schedule::ready(&mut tx, &row).await.map_err(db)? {
             return Err(err(
                 StatusCode::CONFLICT,
                 "tasks-required",
@@ -437,7 +430,7 @@ async fn change_status(
         ("start", _) | ("resume", "paused") => ("running", None),
         ("stop", "running" | "paused") => {
             if let Some(round) = active_round(&mut tx, project, bundle).await.map_err(db)? {
-                worker::stop_round(&mut tx, round.id).await.map_err(db)?;
+                round::stop_round(&mut tx, round.id).await.map_err(db)?;
             }
             ("stopped", None)
         }
@@ -449,7 +442,7 @@ async fn change_status(
             .bind(project).bind(bundle).bind(status).bind(reason).execute(&mut *tx).await.map_err(db)?;
     } else if matches!(operation, "start" | "resume")
         && status == "running"
-        && controls::provider_wait_until(&mut tx, &row)
+        && schedule::provider_wait_until(&mut tx, &row)
             .await
             .map_err(db)?
             .is_some_and(|until| until > chrono::Utc::now())
@@ -561,9 +554,9 @@ async fn loop_document(
     let bundle = row.bundle_id;
     let active = active_round(tx, project, bundle).await.map_err(db)?;
     let recent = summaries(tx, project, bundle, None, 10).await?;
-    let (e, h) = controls::counts(tx, project, bundle).await.map_err(db)?;
-    let next_round_at = controls::next_round_at(tx, &row).await.map_err(db)?;
-    let tasks_needed = controls::tasks_to_wake(tx, &row).await.map_err(db)?;
+    let (e, h) = schedule::counts(tx, project, bundle).await.map_err(db)?;
+    let next_round_at = schedule::next_round_at(tx, &row).await.map_err(db)?;
+    let tasks_needed = schedule::tasks_to_wake(tx, &row).await.map_err(db)?;
     Ok(json!({
         "nextRoundAt":next_round_at,"evolveTasksNeeded":tasks_needed,
         "taskModel":row.task_model,"judgeModel":row.judge_model,"taskRevision":row.task_revision,
@@ -580,7 +573,7 @@ async fn loop_document(
 async fn inspect(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let bundle = path(&bundle)?;
     let mut tx = auth::read_transaction(&s, &h, &project).await?;
@@ -598,7 +591,7 @@ struct RoundPage {
 async fn list_rounds(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     query: Result<Query<RoundPage>, axum::extract::rejection::QueryRejection>,
 ) -> Reply {
     let Query(query) = query.map_err(|_| invalid("Invalid round page"))?;
@@ -624,7 +617,7 @@ struct RoundDetail {
 async fn get_round(
     State(s): State<AppState>,
     Path((project, bundle, round)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(query): Query<RoundDetail>,
 ) -> Reply {
     use sqlx::Row;

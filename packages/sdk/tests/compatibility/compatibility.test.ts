@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { compatibilityIssues, assertCompatible } from '../../src/compatibility.js';
+import { AcclimateError, DeliveryError } from '../../src/errors.js';
 import type { BundlePayload, CompatibilityTarget } from '../../src/types.js';
 const fixtures = JSON.parse(
   await readFile(
@@ -51,7 +52,9 @@ test('assertCompatible names the rule and reason without quoting file text', () 
   };
   assert.throws(
     () => assertCompatible(payload, 'codex'),
-    (error: Error & { code?: string; issues?: unknown[] }) => {
+    (error: unknown) => {
+      assert.ok(error instanceof DeliveryError);
+      assert.ok(error instanceof AcclimateError);
       assert.equal(error.code, 'invalid_payload');
       assert.equal(error.issues?.length, 1);
       assert.match(error.message, /^skills\/check\/SKILL\.md: \[skill_metadata\] /);

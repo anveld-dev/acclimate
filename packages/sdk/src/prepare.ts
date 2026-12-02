@@ -1,13 +1,20 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-import { AcclimateUsageError } from './errors.js';
 import { lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, chmod, readdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { BundlePayload, VerifiedVersion, FileKind, DeliveryReceiptRequest } from './types.js';
-import { validatePayload, DeliveryError, resolveAndCache } from './cache.js';
+import { resolveAndCache } from './cache.js';
 import type { Selection, CachePolicy } from './cache.js';
 import type { AcclimateClient } from './client.js';
-import type { DeliveryObserver } from './reporting.js';
+import {
+  composeCleanup,
+  createIdempotentCleanup,
+  NOTIFY_PREPARED,
+  type DeliveredVersion,
+} from './delivery-source.js';
+import { AcclimateUsageError } from './errors.js';
+import type { DeliveryReporter } from './reporting.js';
+import { DeliveryError, validatePayload } from './validation.js';
 
 export interface PreparedFile {
   path: string;
@@ -22,29 +29,42 @@ export interface PrepareOptions {
   collision?: 'error';
 }
 
-export type PrepareDeliveryOptions = Selection &
+export type ResolveDeliveryOptions = Selection &
   Omit<CachePolicy, 'cacheDir' | 'reporter'> & {
     cacheDir?: string;
-    destination?: string;
-    reporter?: DeliveryObserver & {
-      reportPrepared?(version: VerifiedVersion): unknown;
-      reportStarted?(version: VerifiedVersion): unknown;
-      bindStartedReceipt?(version: VerifiedVersion): () => Readonly<DeliveryReceiptRequest> | null;
-      reportStartedReceipt?(version: VerifiedVersion): Readonly<DeliveryReceiptRequest> | null;
-    };
+    reporter?: DeliveryReporter;
   };
-export interface PreparedDelivery extends PreparedFiles {
-  directory: string;
+
+export type PrepareDeliveryOptions = ResolveDeliveryOptions & {
+  destination?: string;
+  /**
+   * Set to `false` to resolve and verify the version without writing job files
+   * to disk. Returns a `Delivery` handle accepted by every plugin so in-process
+   * plugins do zero disk writes and workspace plugins stage once.
+   */
+  materialize?: boolean;
+};
+
+/**
+ * Verified delivery handle for one job without staged files on disk.
+ * Accepted directly by every plugin via `NativeInput` (`DeliveredVersion`).
+ */
+export interface Delivery extends DeliveredVersion {
   /** The verified version this job runs. Its metadata is `version.version`. */
   version: VerifiedVersion;
   /** The instruction files' text, joined by a blank line. Skills and memory are not included. */
   instructions: string;
   /** The whole bundle as one system message, exactly as the learning loop sends it. See `systemPrompt`. */
   systemPrompt: string;
-  skillFiles: PreparedFile[];
   /** Queue this job's start once. Retain its receipt with the job for field auditing. */
   reportStarted(): Readonly<DeliveryReceiptRequest> | null;
+  cleanup(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
+}
+
+export interface PreparedDelivery extends Delivery, PreparedFiles {
+  directory: string;
+  skillFiles: PreparedFile[];
 }
 
 /**
@@ -68,19 +88,71 @@ export async function defaultCacheDir(): Promise<string> {
   return join(await realpath(homedir()), '.cache', 'acclimate', 'typescript');
 }
 
-export async function prepareDelivery(
+function extractInstructions(payload: BundlePayload): string {
+  return payload.files
+    .filter((file) => file.kind === 'instruction')
+    .map((file) => file.text)
+    .join('\n\n');
+}
+
+function invokeOptional(action: (() => unknown) | undefined): void {
+  if (!action) return;
+  try {
+    Promise.resolve(action()).catch(() => {});
+  } catch {
+    /* Optional reporting must never affect delivery or execution. */
+  }
+}
+
+interface DeliveryReceiptBinding {
+  reportPrepared(): void;
+  reportStarted(): Readonly<DeliveryReceiptRequest> | null;
+}
+
+function createDeliveryReceipts(
+  verified: VerifiedVersion,
+  reporter?: DeliveryReporter,
+): DeliveryReceiptBinding {
+  let preparedReported = false;
+  let started = false;
+  let queueBoundStart: (() => Readonly<DeliveryReceiptRequest> | null) | undefined;
+  let startedReceipt: Readonly<DeliveryReceiptRequest> | null = null;
+  return {
+    reportPrepared() {
+      if (preparedReported) return;
+      preparedReported = true;
+      invokeOptional(reporter?.reportPrepared ? () => reporter.reportPrepared!(verified) : undefined);
+    },
+    reportStarted() {
+      if (!started) {
+        started = true;
+        try {
+          queueBoundStart ??= reporter?.bindStartedReceipt?.(verified);
+          if (queueBoundStart) {
+            startedReceipt = queueBoundStart();
+            // An explicit queue refusal can be retried. A thrown callback may have sent the event.
+            started = startedReceipt !== null;
+          } else if (reporter?.reportStartedReceipt) {
+            startedReceipt = reporter.reportStartedReceipt(verified);
+          } else {
+            invokeOptional(
+              reporter?.reportStarted ? () => reporter.reportStarted!(verified) : undefined,
+            );
+          }
+        } catch {
+          /* Optional reporting must not interrupt the job or duplicate an uncertain start. */
+        }
+      }
+      return startedReceipt;
+    },
+  };
+}
+
+async function resolveVerifiedSelection(
   client: AcclimateClient,
-  options: PrepareDeliveryOptions,
-): Promise<PreparedDelivery> {
-  const {
-    workspaceId,
-    bundleId,
-    destination,
-    cacheDir,
-    reporter,
-    offline,
-    maxCacheBytes,
-  } = options;
+  options: ResolveDeliveryOptions,
+): Promise<{ verified: VerifiedVersion; receipts: DeliveryReceiptBinding }> {
+  const { workspaceId, bundleId, cacheDir, reporter, offline, maxCacheBytes } = options;
   const hasChannel = 'channel' in options;
   if (hasChannel === 'versionId' in options)
     throw new AcclimateUsageError('Select exactly one channel or versionId', 'selection');
@@ -93,6 +165,44 @@ export async function prepareDelivery(
     offline,
     maxCacheBytes,
   });
+  return { verified, receipts: createDeliveryReceipts(verified, reporter) };
+}
+
+function attachPreparedHook<T extends Delivery>(target: T, reportPrepared: () => void): T {
+  Object.defineProperty(target, NOTIFY_PREPARED, {
+    value: reportPrepared,
+    enumerable: false,
+    configurable: false,
+  });
+  return target;
+}
+
+/** Resolve and verify a bundle without staging job files to disk. */
+export async function resolveDelivery(
+  client: AcclimateClient,
+  options: ResolveDeliveryOptions,
+): Promise<Delivery> {
+  const { verified, receipts } = await resolveVerifiedSelection(client, options);
+  const cleanup = createIdempotentCleanup(async () => {});
+  return attachPreparedHook(
+    {
+      version: verified,
+      instructions: extractInstructions(verified.payload),
+      systemPrompt: systemPrompt(verified.payload),
+      reportStarted: receipts.reportStarted,
+      cleanup,
+      [Symbol.asyncDispose]: cleanup,
+    },
+    receipts.reportPrepared,
+  );
+}
+
+export async function prepareDelivery(
+  client: AcclimateClient,
+  options: PrepareDeliveryOptions,
+): Promise<PreparedDelivery> {
+  const { destination } = options;
+  const { verified, receipts } = await resolveVerifiedSelection(client, options);
   const directory =
     destination === undefined
       ? await mkdtemp(join(await realpath(tmpdir()), 'acclimate-job-'))
@@ -112,55 +222,22 @@ export async function prepareDelivery(
     await removeOwnedDirectory();
     throw error;
   }
-  function observed(stage: 'reportPrepared' | 'reportStarted') {
-    try {
-      Promise.resolve(reporter?.[stage]?.(verified)).catch(() => {});
-    } catch {}
-  }
-  observed('reportPrepared');
-  let started = false;
-  let queueBoundStart: (() => Readonly<DeliveryReceiptRequest> | null) | undefined;
-  let startedReceipt: Readonly<DeliveryReceiptRequest> | null = null;
-  let cleaned = false;
-  async function cleanup() {
-    if (cleaned) return;
-    await staged.cleanup();
-    await removeOwnedDirectory();
-    cleaned = true;
-  }
-  return {
-    directory,
-    version: verified,
-    files: staged.files,
-    instructions: verified.payload.files
-      .filter((file) => file.kind === 'instruction')
-      .map((file) => file.text)
-      .join('\n\n'),
-    systemPrompt: systemPrompt(verified.payload),
-    skillFiles: staged.files.filter((file) => file.kind === 'skill'),
-    reportStarted() {
-      if (!started) {
-        started = true;
-        try {
-          queueBoundStart ??= reporter?.bindStartedReceipt?.(verified);
-          if (queueBoundStart) {
-            startedReceipt = queueBoundStart();
-            // An explicit queue refusal can be retried. A thrown callback may have sent the event.
-            started = startedReceipt !== null;
-          } else if (reporter?.reportStartedReceipt) {
-            startedReceipt = reporter.reportStartedReceipt(verified);
-          } else {
-            observed('reportStarted');
-          }
-        } catch {
-          /* Optional reporting must not interrupt the job or duplicate an uncertain start. */
-        }
-      }
-      return startedReceipt;
+  receipts.reportPrepared();
+  const cleanup = composeCleanup(() => staged.cleanup(), removeOwnedDirectory);
+  return attachPreparedHook(
+    {
+      directory,
+      version: verified,
+      files: staged.files,
+      instructions: extractInstructions(verified.payload),
+      systemPrompt: systemPrompt(verified.payload),
+      skillFiles: staged.files.filter((file) => file.kind === 'skill'),
+      reportStarted: receipts.reportStarted,
+      cleanup,
+      [Symbol.asyncDispose]: cleanup,
     },
-    cleanup,
-    [Symbol.asyncDispose]: cleanup,
-  };
+    receipts.reportPrepared,
+  );
 }
 
 async function ensureSafeRoot(input: string): Promise<string> {
@@ -256,14 +333,11 @@ export async function prepareFiles(
     for (const d of createdDirs.reverse()) await rmdir(d).catch(() => {});
     throw error;
   }
-  let cleaned = false;
   return {
     files: prepared,
-    async cleanup() {
-      if (cleaned) return;
-      cleaned = true;
+    cleanup: createIdempotentCleanup(async () => {
       for (const f of [...createdFiles].reverse()) await rm(f, { force: true });
       for (const d of [...createdDirs].reverse()) await rmdir(d).catch(() => {});
-    },
+    }),
   };
 }

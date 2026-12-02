@@ -1,3 +1,4 @@
+import { DeliveryError } from './errors.js';
 import type { BundlePayload, CompatibilityTarget } from './types.js';
 
 export interface CompatibilityIssue {
@@ -145,10 +146,10 @@ export function compatibilityIssues(
 export function assertCompatible(payload: BundlePayload, target: CompatibilityTarget): void {
   const issues = compatibilityIssues(payload, target);
   if (issues.length) {
-    const error = new Error(
+    throw new DeliveryError(
+      'invalid_payload',
       issues.map((issue) => `${issue.path ?? target}: [${issue.code}] ${issue.message}`).join('; '),
+      { issues },
     );
-    Object.assign(error, { code: 'invalid_payload', issues });
-    throw error;
   }
 }

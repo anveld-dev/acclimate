@@ -12,14 +12,8 @@ import {
   type CompatibilityTarget,
   type CompatibilityIssue,
 } from '@anveld/acclimate-sdk/validation';
-import {
-  freezePending,
-  loadPending,
-  resolvePending,
-  forgetPending,
-  type PendingScope,
-} from '../lib/pending-operation';
-import { setupRequest } from '../lib/content-operation';
+import { useOperationRecovery } from './use-operation-recovery';
+import { setupOperationRequest } from '../lib/content-operation';
 import { Checkbox } from '@/components/ui/checkbox';
 import { useRouter } from '@tanstack/react-router';
 import { ConsoleLink, consoleDestination } from './console-link';
@@ -70,7 +64,6 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
-  const [storageReady, setStorageReady] = useState(false);
   const [name, setName] = useState('');
   const [bundleQuery, setBundleQuery] = useState('');
   const entries = state.ok ? state.entries.filter((entry) => entry.workspaceId === workspaceId) : [];
@@ -135,27 +128,27 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
     clearBrowserText();
     setShowCreate(false);
   }, [discardVersion]);
-  type Pending = { key: string; workspaceId: string; body?: string };
-  const recoveryScope: PendingScope = {
-    owner: 'library',
-    actorScope: state.ok ? state.actorScope : 'unauthenticated',
-    serviceIdentity: state.ok ? state.serviceIdentity : '',
-    workspaceId,
-  };
-  const [operation, setOperation] = useState<Pending>();
+  const {
+    operation,
+    storageReady,
+    submit: submitOperation,
+    reconcile: reconcileOperation,
+    forget: forgetOperation,
+  } = useOperationRecovery(
+    {
+      owner: 'library',
+      actorScope: state.ok ? state.actorScope : 'unauthenticated',
+      serviceIdentity: state.ok ? state.serviceIdentity : '',
+      workspaceId,
+    },
+    {
+      onStorageUnavailable: () =>
+        setMessage(
+          'Creation recovery data could not be read. Enable browser storage before creating content.',
+        ),
+    },
+  );
   const [confirmed, setConfirmed] = useState(false);
-  useEffect(() => {
-    setStorageReady(false);
-    try {
-      const frozen = loadPending(sessionStorage, recoveryScope);
-      setOperation(frozen ? { key: frozen.key, workspaceId, body: frozen.body } : undefined);
-      setStorageReady(true);
-    } catch {
-      setMessage(
-        'Creation recovery data could not be read. Enable browser storage before creating content.',
-      );
-    }
-  }, [recoveryScope.actorScope, recoveryScope.serviceIdentity, workspaceId]);
   let preview: { path: string; kind: string; text: string }[] | undefined;
   let validationError = '';
   let importIssues: CompatibilityIssue[] = [];
@@ -193,28 +186,45 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
         submittedSummary = `${submitted.name} · Publishes ${submitted.payload.files.length} ${submitted.payload.files.length === 1 ? 'entry' : 'entries'} to ${submitted.channel}. Target: ${submitted.compatibilityTarget || 'generic'}, fixed for this bundle. No evaluation.`;
     } catch {}
   }
-  async function reconcile() {
+  async function reconcile(close = false) {
     if (!operation) return;
     setPending(true);
     try {
-      const result = await reconcileSetup({ data: operation });
-      if (!result.ok) setMessage(result.message);
-      else if (result.committed || result.closed) {
-        resolvePending(sessionStorage, recoveryScope);
-        setOperation(undefined);
-        setMessage(
-          result.closed
-            ? 'Creation operation closed. Review a new request.'
-            : 'Creation confirmed. No model evaluation was run.',
-        );
-        if (result.selection) openCreated(result.selection);
+      const outcome = await reconcileOperation<BundleScope>(async (current) => {
+        const result = close
+          ? await closeSetup({ data: { workspaceId, key: current.key } })
+          : await reconcileSetup({ data: { workspaceId, key: current.key } });
+        if (!result.ok) return { status: 'failed', message: result.message };
+        if (result.status === 'committed')
+          return { status: 'committed', value: result.selection };
+        if (result.status === 'closed') return { status: 'closed' };
+        return { status: 'not_observed' };
+      });
+      if (!outcome) return;
+      if (outcome.status === 'committed') {
+        setMessage('Creation confirmed. No model evaluation was run.');
+        openCreated(outcome.value);
         await router.invalidate();
-      } else
+      } else if (outcome.status === 'closed') {
+        setMessage(
+          close
+            ? 'Creation operation closed.'
+            : 'Creation operation closed. Review a new request.',
+        );
+        await router.invalidate();
+      } else if (outcome.status === 'not_observed') {
         setMessage(
           'No committed result observed yet. You can retry the identical content with the same operation key; do not create a new operation.',
         );
-    } catch {
-      setMessage('Result unavailable. Keep this creation pending and check again.');
+      } else if (outcome.status === 'failed') {
+        setMessage(outcome.message);
+      } else {
+        setMessage(
+          close
+            ? 'Close outcome unknown. Check the result before another creation.'
+            : 'Result unavailable. Keep this creation pending and check again.',
+        );
+      }
     } finally {
       setPending(false);
     }
@@ -225,74 +235,45 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
     setPending(true);
     setMessage('');
     try {
-      const payload = operation ? undefined : creationPayload();
-      const reviewed = { workspaceId, name, channel, origin, payload, compatibilityTarget };
-      if (operation) {
-        const stored = loadPending(sessionStorage, recoveryScope);
-        if (!stored?.body) {
-          setOperation({ ...operation, body: undefined });
-          setMessage('Submitted text was forgotten or expired. Reconcile or close this operation.');
-          return;
-        }
-      }
-      if (operation && !operation.body) {
+      const outcome = await submitOperation({
+        prepare: () =>
+          setupOperationRequest(
+            { name, channel, origin, payload: creationPayload(), compatibilityTarget },
+            workspaceId,
+          ),
+        send: async (frozen) => {
+          const result = await createWorkspaceContent({
+            data: { workspaceId, key: frozen.key, body: frozen.body },
+          });
+          if (result.ok) return { status: 'committed', value: result.selection };
+          if (result.closed) return { status: 'closed', message: result.message };
+          return {
+            status: 'rejected',
+            message: result.message,
+            uncertain: result.uncertain,
+          };
+        },
+      });
+      if (outcome.status === 'body_unavailable') {
+        setMessage('Submitted text was forgotten or expired. Reconcile or close this operation.');
+      } else if (outcome.status === 'committed') {
         setMessage(
-          'Only the operation identity remains. Reconcile or close it before creating a new bundle.',
+          outcome.replayed
+            ? 'Earlier creation confirmed.'
+            : 'Content created. No model evaluation was run.',
         );
-        return;
-      }
-      const current =
-        operation ??
-        (() => {
-          const frozen = freezePending(
-            sessionStorage,
-            recoveryScope,
-            `/v1/workspaces/${encodeURIComponent(workspaceId)}/bundle-setups`,
-            setupRequest(reviewed),
-          );
-          return { key: frozen.key, workspaceId, body: frozen.body };
-        })();
-      setOperation(current);
-      const request = { ...JSON.parse(current.body!), workspaceId } as Parameters<
-        typeof createWorkspaceContent
-      >[0]['data'];
-      if (operation) {
-        const prior = await reconcileSetup({ data: current });
-        if (!prior.ok) {
-          setMessage(prior.message);
-          return;
-        }
-        if (prior.committed || prior.closed) {
-          resolvePending(sessionStorage, recoveryScope);
-          setOperation(undefined);
-          await router.invalidate();
-          setMessage(
-            prior.closed
-              ? 'Earlier operation closed. Review a new creation.'
-              : 'Earlier creation confirmed.',
-          );
-          if (prior.selection) openCreated(prior.selection);
-          return;
-        }
-      }
-      const result = await createWorkspaceContent({ data: { ...request, key: current.key } });
-      if (!result.ok) {
-        setMessage(result.message);
-        if (!result.uncertain) {
-          resolvePending(sessionStorage, recoveryScope);
-          setOperation(undefined);
-        }
-      } else {
-        resolvePending(sessionStorage, recoveryScope);
-        setOperation(undefined);
-        setMessage('Content created. No model evaluation was run.');
-        openCreated(result.selection);
+        openCreated(outcome.value);
         await router.invalidate();
+      } else if (outcome.status === 'closed') {
+        setMessage(outcome.message || 'Earlier operation closed. Review a new creation.');
+        await router.invalidate();
+      } else if (outcome.status === 'rejected') {
+        setMessage(outcome.message);
+      } else {
+        setMessage(
+          'Check the bundle JSON. If creation was submitted, check its result before trying again.',
+        );
       }
-    } catch {
-      setMessage(
-        'Check the bundle JSON. If creation was submitted, check its result before trying again.',
-      );
     } finally {
       setPending(false);
     }
@@ -360,11 +341,15 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
                     variant="outline"
                     disabled={pending}
                     onClick={() => {
-                      forgetPending(sessionStorage, recoveryScope);
-                      setOperation({ ...operation, body: undefined });
-                      setMessage(
-                        'Submitted text forgotten; reconciliation or close is still required.',
-                      );
+                      if (forgetOperation()) {
+                        setMessage(
+                          'Submitted text forgotten; reconciliation or close is still required.',
+                        );
+                      } else {
+                        setMessage(
+                          'Submitted text could not be forgotten. The creation remains unresolved.',
+                        );
+                      }
                     }}
                   >
                     Forget submitted text
@@ -382,22 +367,7 @@ export function BundleLibrary({ state, workspaceId }: { state: LibraryState; wor
               <Button
                 variant="outline"
                 disabled={pending}
-                onClick={async () => {
-                  setPending(true);
-                  try {
-                    const result = await closeSetup({ data: { workspaceId, key: operation.key } });
-                    if (result.ok && result.operation.status === 'closed') {
-                      resolvePending(sessionStorage, recoveryScope);
-                      setOperation(undefined);
-                      setMessage('Creation operation closed.');
-                    } else if (result.ok) await reconcile();
-                    else setMessage(result.message);
-                  } catch {
-                    setMessage('Close outcome unknown. Check the result before another creation.');
-                  } finally {
-                    setPending(false);
-                  }
-                }}
+                onClick={() => void reconcile(true)}
               >
                 Close unresolved creation
               </Button>

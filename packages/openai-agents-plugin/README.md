@@ -15,7 +15,7 @@ import { Agent, Runner } from '@openai/agents';
 import { AcclimateClient } from '@anveld/acclimate-sdk';
 import { prepare } from '@anveld/acclimate-openai-agents-plugin';
 
-const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', reporter });
+const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', materialize: false, reporter });
 const prepared = prepare(delivery);
 try {
   const agent = new Agent({

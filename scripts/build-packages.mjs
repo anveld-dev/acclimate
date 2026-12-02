@@ -54,8 +54,11 @@ for (const name of [
         const updated = text
           .replaceAll('../../sdk/src/types.js', '@anveld/acclimate-sdk')
           .replaceAll('../../sdk/src/cache.js', '@anveld/acclimate-sdk')
+          .replaceAll('../../sdk/src/validation.js', '@anveld/acclimate-sdk/validation')
           .replaceAll('../../sdk/src/skills.js', '@anveld/acclimate-sdk')
           .replaceAll('../../sdk/src/telemetry.js', '@anveld/acclimate-sdk')
+          .replaceAll('../../sdk/src/delivery-source.js', '@anveld/acclimate-sdk')
+          .replaceAll('../../sdk/src/plugin-prep.js', '@anveld/acclimate-sdk')
           .replaceAll('../../sdk/src/native-files.js', '@anveld/acclimate-sdk/native-files');
         if (updated.includes('../../sdk/src/')) throw new Error(`Unmapped SDK import in ${file}`);
         await writeFile(file, updated);

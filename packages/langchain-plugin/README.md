@@ -14,7 +14,7 @@ npm install @anveld/acclimate-sdk@0.3.0 @anveld/acclimate-langchain-plugin@0.3.0
 import { AcclimateClient } from '@anveld/acclimate-sdk';
 import { prepare } from '@anveld/acclimate-langchain-plugin';
 
-const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', reporter });
+const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', materialize: false, reporter });
 const prepared = prepare(delivery);
 try {
   const result = await graph.invoke(

@@ -1,26 +1,105 @@
 """Optional memory-only reporting with a bounded, lazy daemon worker."""
+from __future__ import annotations
+
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timezone
-from threading import Condition, Thread
 import math
+from threading import Condition, Lock, Thread
 import time
+from typing import Any, Literal, Protocol
 import uuid
+import weakref
 
 from .errors import UsageError
+from .types import VerifiedVersion
+
+ReceiptStage = Literal["resolved", "downloaded", "verified", "prepared", "started"]
+ReceiptSource = Literal["network", "cache", "offline"]
 
 
-def _timestamp(seconds):
+class _WeakRefDict(dict[str, Any]):
+    """Plain dict subclass that supports weak references for lifetime-scoped bindings."""
+
+    __slots__ = ("__weakref__",)
+
+
+_BINDINGS_LOCK = Lock()
+_BINDINGS: dict[int, tuple[weakref.ref[Any], Any]] = {}
+
+
+class ReceiptClient(Protocol):
+    def report_delivery_receipt(
+        self, workspace_id: str, connection_id: str, receipt: dict[str, Any]
+    ) -> Any: ...
+
+
+class DeliveryBinding(Protocol):
+    def report_prepared(self) -> None: ...
+    def report_started(self) -> dict[str, Any] | None: ...
+
+
+def _drop_delivery_binding(key: int, ref: weakref.ref[Any]) -> None:
+    with _BINDINGS_LOCK:
+        entry = _BINDINGS.get(key)
+        if entry is not None and entry[0] is ref:
+            _BINDINGS.pop(key, None)
+
+
+def register_delivery_binding(version: VerifiedVersion, binding: Any) -> VerifiedVersion:
+    """Associate a reporter binding with a ``VerifiedVersion`` for the version's lifetime."""
+    tracked: VerifiedVersion = (
+        version if isinstance(version, _WeakRefDict) else _WeakRefDict(version)  # type: ignore[assignment]
+    )
+    key = id(tracked)
+    ref = weakref.ref(tracked, lambda dead, k=key: _drop_delivery_binding(k, dead))
+    with _BINDINGS_LOCK:
+        _BINDINGS[key] = (ref, binding)
+    return tracked
+
+
+def lookup_delivery_binding(version: VerifiedVersion) -> Any | None:
+    """Return the external reporter binding registered for this exact ``VerifiedVersion`` object."""
+    key = id(version)
+    with _BINDINGS_LOCK:
+        entry = _BINDINGS.get(key)
+        if entry is None or entry[0]() is not version:
+            return None
+        return entry[1]
+
+
+def _timestamp(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _deadline(timeout):
+def _deadline(timeout: float) -> float:
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 <= timeout <= 30:
         raise UsageError("timeout must be between 0 and 30 seconds")
     return time.monotonic() + timeout
 
 
 class DeliveryReporter:
-    def __init__(self, client, workspace_id, connection_id, *, max_queue=100, clock=time.time):
+    client: ReceiptClient
+    workspace_id: str
+    connection_id: str
+    max_queue: int
+    clock: Callable[[], float]
+    _ready: deque[tuple[float, dict[str, Any]]]
+    _failed: deque[tuple[float, dict[str, Any]]]
+    _condition: Condition
+    _worker: Thread | None
+    _active: bool
+    _closed: bool
+
+    def __init__(
+        self,
+        client: ReceiptClient,
+        workspace_id: str,
+        connection_id: str,
+        *,
+        max_queue: int = 100,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         if type(max_queue) is not int or not 1 <= max_queue <= 1000:
             raise UsageError("max_queue must be 1..1000")
         self.client, self.workspace_id, self.connection_id = client, workspace_id, connection_id
@@ -31,7 +110,9 @@ class DeliveryReporter:
         self._active = False
         self._closed = False
 
-    def bind(self, bundle_id, version, source):
+    def bind(
+        self, bundle_id: str, version: VerifiedVersion | dict[str, Any], source: ReceiptSource
+    ) -> BoundDeliveryReporter:
         if source not in ("network", "cache", "offline"):
             raise UsageError("invalid receipt source")
         metadata = version.get("version") if isinstance(version, dict) else None
@@ -40,24 +121,27 @@ class DeliveryReporter:
         # A receipt must describe delivery in this reporter's scope, as in TypeScript.
         connection = version.get("connection")
         if ("bundleId" in metadata and metadata["bundleId"] != bundle_id) or (
-                connection is not None and (
-                    connection.get("workspaceId") != self.workspace_id
-                    or str(connection.get("connectionId", "")).lower() != str(self.connection_id).lower())):
+            isinstance(connection, dict)
+            and (
+                connection.get("workspaceId") != self.workspace_id
+                or str(connection.get("connectionId", "")).lower() != str(self.connection_id).lower()
+            )
+        ):
             raise UsageError("Delivery scope must match reporter scope")
         return BoundDeliveryReporter(self, bundle_id, version, source)
 
-    def _expire(self):
+    def _expire(self) -> None:
         now = self.clock()
         self._ready = deque((t, r) for t, r in self._ready if now - t < 86400)
         self._failed = deque((t, r) for t, r in self._failed if now - t < 86400)
 
-    def _start(self):
+    def _start(self) -> None:
         if self._worker is None and self._ready:
             self._worker = Thread(target=self._run, name="acclimate-receipts", daemon=True)
             self._worker.start()
         self._condition.notify_all()
 
-    def _enqueue(self, receipt):
+    def _enqueue(self, receipt: dict[str, Any]) -> bool:
         with self._condition:
             if self._closed:
                 return False
@@ -68,7 +152,7 @@ class DeliveryReporter:
             self._start()
             return True
 
-    def _run(self):
+    def _run(self) -> None:
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._closed or bool(self._ready))
@@ -89,7 +173,7 @@ class DeliveryReporter:
                 self._active = False
                 self._condition.notify_all()
 
-    def flush(self):
+    def flush(self) -> bool:
         """Schedule one retry of retained events; never refresh their IDs or times."""
         with self._condition:
             if self._closed:
@@ -100,7 +184,7 @@ class DeliveryReporter:
             self._start()
             return True
 
-    def wait(self, timeout=1.0):
+    def wait(self, timeout: float = 1.0) -> bool:
         """Wait at most timeout seconds for scheduled work; failed events remain retained.
 
         Return False if a client is still blocked or queued work remains. This never
@@ -110,12 +194,12 @@ class DeliveryReporter:
         with self._condition:
             while self._active or self._ready:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or self._closed and not self._active:
+                if remaining <= 0 or (self._closed and not self._active):
                     return False
                 self._condition.wait(remaining)
             return True
 
-    def close(self, timeout=0.1):
+    def close(self, timeout: float = 0.1) -> bool:
         """Stop claiming events and wait at most timeout seconds for an in-flight call.
 
         An already claimed call may finish after close. The daemon never holds up
@@ -127,48 +211,115 @@ class DeliveryReporter:
             self._condition.notify_all()
             worker = self._worker
         if worker is not None:
-            worker.join(max(0, deadline - time.monotonic()))
+            worker.join(max(0.0, deadline - time.monotonic()))
         return worker is None or not worker.is_alive()
 
     @property
-    def pending_count(self):
+    def worker_started(self) -> bool:
+        """Whether the lazy background delivery thread has been started."""
+        with self._condition:
+            return self._worker is not None
+
+    @property
+    def pending_count(self) -> int:
         with self._condition:
             return len(self._ready) + len(self._failed) + int(self._active)
 
 
 class BoundDeliveryReporter:
-    def __init__(self, reporter, bundle_id, version, source):
-        self.reporter, self.bundle_id, self.version, self.source = reporter, bundle_id, version, source
+    reporter: DeliveryReporter
+    bundle_id: str
+    version: dict[str, Any]
+    source: ReceiptSource
+    _start_lock: Lock
+    _started: bool
+    _started_receipt: dict[str, Any] | None
+    _refused_start: dict[str, Any] | None
 
-    def _make_receipt(self, stage):
+    def __init__(
+        self,
+        reporter: DeliveryReporter,
+        bundle_id: str,
+        version: VerifiedVersion | dict[str, Any],
+        source: ReceiptSource,
+    ) -> None:
+        self.reporter, self.bundle_id, self.version, self.source = (
+            reporter,
+            bundle_id,
+            dict(version),
+            source,
+        )
+        self._start_lock = Lock()
+        self._started = False
+        self._started_receipt = None
+        self._refused_start = None
+
+    def _make_receipt(self, stage: ReceiptStage) -> dict[str, Any]:
         if stage not in ("resolved", "downloaded", "verified", "prepared", "started"):
             raise UsageError("invalid receipt stage")
         resolution = self.version.get("resolution")
-        if stage == "resolved" and resolution is None or stage == "downloaded" and self.source != "network":
+        if (stage == "resolved" and resolution is None) or (
+            stage == "downloaded" and self.source != "network"
+        ):
             raise UsageError("impossible receipt stage/source")
         r = self.reporter
-        receipt = dict(eventId=str(uuid.uuid4()), connectionId=r.connection_id,
-                       workspaceId=r.workspace_id, bundleId=self.bundle_id,
-                       versionId=self.version["version"]["id"], digest=self.version["version"]["digest"],
-                       stage=stage, occurredAt=_timestamp(r.clock()), source=self.source)
-        if resolution is not None:
-            receipt.update(channel=resolution["channel"], revision=resolution["revision"],
-                           resolvedAt=_timestamp(self.version["resolvedAt"] / 1000), stale=self.version["stale"])
+        receipt: dict[str, Any] = {
+            "eventId": str(uuid.uuid4()),
+            "connectionId": r.connection_id,
+            "workspaceId": r.workspace_id,
+            "bundleId": self.bundle_id,
+            "versionId": self.version["version"]["id"],
+            "digest": self.version["version"]["digest"],
+            "stage": stage,
+            "occurredAt": _timestamp(r.clock()),
+            "source": self.source,
+        }
+        if isinstance(resolution, dict):
+            receipt.update(
+                channel=resolution["channel"],
+                revision=resolution["revision"],
+                resolvedAt=_timestamp(self.version["resolvedAt"] / 1000),
+                stale=self.version["stale"],
+            )
         return receipt
 
-    def _queue_prepared_start(self, prior):
-        receipt = prior if prior is not None else self._make_receipt("started")
-        return receipt, self.reporter._enqueue(receipt)
-
-    def report(self, stage):
-        receipt = self._make_receipt(stage)
+    def report(self, stage: ReceiptStage) -> dict[str, Any] | None:
         try:
+            receipt = self._make_receipt(stage)
             return receipt if self.reporter._enqueue(receipt) else None
+        except UsageError:
+            raise
         except Exception:
-            pass
+            return None
 
-    def report_prepared(self):
+    def report_prepared(self) -> None:
         self.report("prepared")
 
-    def report_started(self):
+    def report_started(self) -> dict[str, Any] | None:
         return self.report("started")
+
+    def report_started_once(self) -> dict[str, Any] | None:
+        """Queue this delivery's ``started`` receipt once, retrying with the original identity if refused."""
+        with self._start_lock:
+            if self._started:
+                return self._started_receipt.copy() if self._started_receipt is not None else None
+            try:
+                receipt = (
+                    self._refused_start
+                    if self._refused_start is not None
+                    else self._make_receipt("started")
+                )
+                queued = self.reporter._enqueue(receipt)
+            except Exception:
+                self._started = True
+                return None
+            if not queued:
+                self._refused_start = receipt
+                return None
+            self._refused_start = None
+            self._started = True
+            self._started_receipt = receipt.copy()
+            return receipt.copy()
+
+
+__all__ = ["BoundDeliveryReporter", "DeliveryReporter", "ReceiptClient", "ReceiptSource", "ReceiptStage"]

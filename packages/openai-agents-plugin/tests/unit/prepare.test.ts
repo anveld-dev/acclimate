@@ -76,6 +76,6 @@ test('openai-agents prepare exposes dynamic instructions, hooks, traceMetadata a
   const body = await prepared.skillToolDefinitions.readSkill.execute({ name: 'escalate', filePath: null });
   assert.ok(body.includes('Page on-call.'));
 
-  await prepared.hooks.onAgentEnd();
+  await Promise.all([prepared.hooks.onAgentEnd(), prepared.cleanup()]);
   assert.equal(cleaned, 1);
 });

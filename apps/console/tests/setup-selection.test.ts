@@ -5,6 +5,7 @@ import { openSelection, sealSelection, selectedEnvironment } from '../src/server
 import {
   createSetup,
   listSetup,
+  reconcileSetupOperation,
   setupFailure,
   SetupValidationError,
 } from '../src/server/setup';
@@ -244,4 +245,136 @@ test('invalid setup is a definitive rejection while lost responses stay uncertai
     return true;
   });
   assert.equal(calls, 1);
+});
+
+test('frozen setup sends exact bytes verbatim without re-serialization and rejects tampered JSON', async () => {
+  const key = '11111111-1111-4111-8111-111111111111';
+  // Deliberately non-default key order, spacing, and prior-deploy reason string.
+  const exactBody =
+    '{\n  "reason": "Legacy deploy setup reason.",\n  "channel": "stable",\n  "origin": "imported",\n  "compatibilityTarget": "codex",\n  "name": "Frozen bundle",\n  "payload": {"schemaVersion":1,"files":[{"path":"AGENTS.md","kind":"instruction","text":"Review carefully."}]}\n}';
+  const methods: string[] = [];
+  await createSetup(
+    env,
+    { workspaceId: 'one', key, body: exactBody },
+    async (url, init) => {
+      methods.push(init?.method ?? 'GET');
+      if (init?.method === 'GET') {
+        assert.equal(
+          new URL(String(url)).searchParams.get('operationPath'),
+          '/v1/workspaces/one/bundle-setups',
+        );
+        return Response.json({ status: 'not_observed', operationId: key });
+      }
+      assert.equal(init?.body, exactBody);
+      assert.equal(new Headers(init?.headers).get('Idempotency-Key'), key);
+      return Response.json({});
+    },
+  );
+  assert.deepEqual(methods, ['GET', 'POST']);
+
+  let unexpectedCalls = 0;
+  const noTransport: typeof fetch = async () => {
+    unexpectedCalls++;
+    throw new Error('Unexpected transport');
+  };
+  const base = JSON.parse(exactBody);
+  const tamperedBodies = [
+    '{not-json',
+    '[]',
+    'null',
+    JSON.stringify({ ...base, extraField: true }),
+    JSON.stringify({ ...base, origin: 'example' }),
+    JSON.stringify({ ...base, channel: 'bad channel' }),
+    JSON.stringify({ ...base, name: '   ' }),
+    JSON.stringify({ ...base, compatibilityTarget: 'unknown-target' }),
+    JSON.stringify({ ...base, reason: '   ' }),
+    JSON.stringify({ ...base, payload: { schemaVersion: 1, files: [] } }),
+  ];
+  for (const body of tamperedBodies) {
+    await assert.rejects(
+      createSetup(env, { workspaceId: 'one', key, body }, noTransport),
+      (error) => {
+        assert.ok(error instanceof SetupValidationError);
+        assert.equal(setupFailure(error).uncertain, false);
+        assert.equal(setupFailure(error).closed, false);
+        return true;
+      },
+    );
+  }
+  await assert.rejects(
+    createSetup(env, { workspaceId: '../other', key, body: exactBody }, noTransport),
+    (error) => {
+      assert.ok(error instanceof SetupValidationError);
+      assert.equal(setupFailure(error).uncertain, false);
+      return true;
+    },
+  );
+  assert.equal(unexpectedCalls, 0);
+});
+
+test('reconcileSetupOperation validates scopedEnvironment, key, and operationPath for lookup and close', async () => {
+  const key = '11111111-1111-4111-8111-111111111111';
+  let calls = 0;
+  const noTransport: typeof fetch = async () => {
+    calls++;
+    throw new Error('Unexpected transport');
+  };
+  for (const bad of [
+    { workspaceId: '../escape', key },
+    { workspaceId: '.', key },
+    { workspaceId: '..', key },
+    { workspaceId: 'one/two', key },
+    { workspaceId: 'one', key: 'not-a-uuid' },
+  ]) {
+    await assert.rejects(reconcileSetupOperation(env, bad, noTransport));
+    await assert.rejects(reconcileSetupOperation(env, { ...bad, close: true }, noTransport));
+  }
+  await assert.rejects(
+    reconcileSetupOperation({ ...env, CONSOLE_SESSION_TOKEN: undefined }, { workspaceId: 'one', key }, noTransport),
+  );
+  await assert.rejects(
+    reconcileSetupOperation({ ...env, CONSOLE_ALLOW_EDITS: 'false' }, { workspaceId: 'one', key, close: true }, noTransport),
+  );
+  assert.equal(calls, 0);
+
+  // Lookup passes explicit operationPath and handles committed / closed / not_observed.
+  const committed = await reconcileSetupOperation(
+    env,
+    { workspaceId: 'one', key },
+    async (url, init) => {
+      assert.equal(init?.method, 'GET');
+      const parsed = new URL(String(url));
+      assert.equal(parsed.pathname, `/v1/workspaces/one/operations/${key}`);
+      assert.equal(parsed.searchParams.get('operationPath'), '/v1/workspaces/one/bundle-setups');
+      return Response.json({
+        status: 'committed',
+        operationId: key,
+        path: '/v1/workspaces/one/bundle-setups',
+        result: {
+          bundle: { id: 'bundle-99' },
+          resolution: { channel: 'canary' },
+        },
+      });
+    },
+  );
+  assert.deepEqual(committed, {
+    status: 'committed',
+    selection: { workspaceId: 'one', bundleId: 'bundle-99', channel: 'canary' },
+  });
+
+  // Close sends POST /close with operationPath and handles closed or already-committed directly.
+  const closed = await reconcileSetupOperation(
+    env,
+    { workspaceId: 'one', key, close: true },
+    async (url, init) => {
+      assert.equal(init?.method, 'POST');
+      assert.equal(new URL(String(url)).pathname, `/v1/workspaces/one/operations/${key}/close`);
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        operationPath: '/v1/workspaces/one/bundle-setups',
+      });
+      assert.equal(new Headers(init?.headers).get('Idempotency-Key'), key);
+      return Response.json({ status: 'closed', operationId: key });
+    },
+  );
+  assert.deepEqual(closed, { status: 'closed' });
 });

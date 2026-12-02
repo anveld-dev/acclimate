@@ -1,10 +1,8 @@
 mod probe;
 mod provider;
 pub use provider::{KeyMismatch, ProviderKey, reset_provider_keys};
-mod queue;
 pub mod trials;
-pub use queue::queue_evaluation;
-pub(crate) use queue::settle_round;
+pub use crate::learning::evaluations::queue::queue_evaluation;
 
 use crate::{ApiResult, commands, db, digest, err};
 use axum::{

@@ -18,6 +18,7 @@ Other paths inside the package are private and can change in any Acclimate relea
 | | Compatibility: `compatibilityIssues`, `assertCompatible` |
 | | Skills and prompts: `extractBundleSkills`, `selectApprovedMemory`, `renderBundlePrompt`, `createSkillLookup` |
 | | Telemetry: `telemetryAttributes`, `telemetryMetadata` |
+| | Plugin helpers: `nativeSource` (and `nativeSource.prepareInProcess`) |
 | | Errors: `AcclimateError`, `AcclimateUsageError`, `TransportError`, `ApiError`, `DeliveryError`, `TaskExecutionError`, `InfrastructureError` |
 | `@anveld/acclimate-sdk/validation` | `validatePayload`, `fileKindForPath`, `DeliveryError`, `compatibilityIssues`, `assertCompatible`, for checking a payload without the client |
 | `@anveld/acclimate-sdk/native-files` | `prepareNativeFiles`, `nativeSource` and `transcriptTail`, for plugin authors |
@@ -39,27 +40,35 @@ const reply = await runAgent(systemPrompt(job.version.payload), request);
 
 Send `systemPrompt(job.version.payload)` as your system message: it is the message a [learning rollout](/docs#how-a-rollout-runs-your-bundle) sends, so the loop scores the prompt your jobs run with.
 
-`createAcclimate` ignores `ACCLIMATE_CONNECTION` and sends no delivery receipts. Use a machine token with read, plus write and promote if you call `release` or `rollback`. `createAcclimate(options?)` takes these options:
+`createAcclimate` ignores `ACCLIMATE_CONNECTION` by default, or pass `connectionId` when reading for a connection. Use a machine token with read (plus write and promote if you call `release` or `rollback`), or a connection credential with `connectionId`. `createAcclimate(options?)` takes these options:
 
 | Option | Default | Value |
 | --- | --- | --- |
 | `baseUrl` | `ACCLIMATE_URL` | Base URL of the API |
 | `workspaceId` | `ACCLIMATE_WORKSPACE` | Workspace ID |
 | `token` | `ACCLIMATE_TOKEN` | The credential |
-| `scope` | The workspace ID | Name that separates this application's cache entries |
+| `scope` | `connectionId` or the workspace ID | Name that separates this application's cache entries |
+| `connectionId` | None | Optional connection UUID for connection-scoped delivery and receipts |
 | `cacheDir` | `~/.cache/acclimate/typescript` | Cache directory |
 
 It also accepts the [client options](#options) `retries`, `timeoutMs`, `maxPayloadBytes`, `maxJsonResponseBytes` and `fetch`.
 
-On each call, `acclimate.job(bundleName, options)` lists every bundle in the workspace to find the bundle, then resolves the release, downloads the version if it is not cached and verifies its digest. It throws `AcclimateUsageError` when no bundle or more than one has that name.
+On each call, `acclimate.job(bundleName, options)` lists bundles in the workspace until it finds the bundle, then resolves the release, downloads the version if it is not cached and verifies its digest without writing a temporary directory. It throws `AcclimateUsageError` when no bundle or more than one has that name.
 
 | Option | Value |
 | --- | --- |
 | `channel` or `versionId` | Exactly one. `versionId` reruns a job on the version it first used. |
+| `reporter` | Optional receipt reporter from `createReceiptReporter` |
+| `offline` | Optional `{ pinnedVersionId }` for [offline fallback](#cache-and-offline-fallback) |
+| `maxCacheBytes` | Optional cache trim limit, default 20 MiB (at most 1 GiB) |
 
 | Job member | What it is |
 | --- | --- |
 | `version` | The verified version. Its metadata, with `id` and `digest`, is `version.version`, and its files are `version.payload.files`. |
+| `systemPrompt` | The whole bundle as one system message, as `systemPrompt()` renders it |
+| `instructions` | The instruction files only, joined by a blank line |
+| `reportStarted()` | Queues the job's start receipt once, or returns `null` without a reporter |
+| `cleanup()` | Idempotent cleanup hook so `job` can be passed straight to any plugin's `prepare(job)` |
 | `prepare(destination, options?)` | Writes the version's files into `destination` and returns `files` and `cleanup()` |
 | `prepare(nativePrepare)` | Passes the verified version to a plugin's `prepare` and returns its result |
 
@@ -87,14 +96,15 @@ Leave `sessionToken` unset. It exists for the console's own server. The client r
 
 ### Prepare a job
 
-`client.prepare(options)` resolves a version, verifies it and writes its files into a private directory.
+`client.prepare(options)` resolves a version, verifies it and writes its files into a private directory. Pass `materialize: false` when an in-process agent or a native plugin handles its own layout so no extra temporary directory is created.
 
 | Option | Default | Value |
 | --- | --- | --- |
 | `workspaceId`, `bundleId` | Required | The bundle to read |
 | `channel` or `versionId` | Required | Exactly one |
 | `cacheDir` | `~/.cache/acclimate/typescript` | Cache directory, separate for each SDK language |
-| `destination` | A new temporary directory | Directory for the job's files |
+| `materialize` | `true` | Set to `false` to return a `Delivery` without staging files on disk (cannot be combined with `destination`) |
+| `destination` | A new temporary directory | Directory for the job's files (when `materialize` is `true`) |
 | `offline` | `false` | `{ pinnedVersionId }` allows the [offline fallback](#cache-and-offline-fallback) |
 | `maxCacheBytes` | 20 MiB | Size the cache is trimmed to, at most 1 GiB |
 | `reporter` | None | A receipt reporter from `createReceiptReporter` |
@@ -104,10 +114,10 @@ Leave `sessionToken` unset. It exists for the console's own server. The client r
 | `version` | The verified version, with its metadata at `version.version` |
 | `systemPrompt` | The whole bundle as one system message, as `systemPrompt()` renders it |
 | `instructions` | The instruction files only, joined by a blank line |
-| `skillFiles`, `files` | The written skill files and all written files, each with `path`, `kind` and `absolutePath` |
-| `directory` | The job's private directory |
+| `skillFiles`, `files` | The written skill files and all written files, each with `path`, `kind` and `absolutePath` (`materialize: true` only) |
+| `directory` | The job's private directory (`materialize: true` only) |
 | `reportStarted()` | Queues the job's start receipt once, or returns `null` without a reporter |
-| `cleanup()` | Removes the written files. `await using` calls it for you. |
+| `cleanup()` | Removes the written files (`materialize: true`) or acts as a no-op (`materialize: false`). `await using` calls it for you. |
 
 ### Cache and offline fallback
 
@@ -164,8 +174,8 @@ Every method takes `workspaceId` first, then `bundleId` where the route has one.
 | `validatePayload(value)` | Check a bundle payload without calling the service |
 | `createReceiptReporter({ client, workspaceId, connectionId, maxPending? })` | Build the reporter that `client.prepare` takes. See [Report job starts](/docs/guides/deliver-content#report-job-starts). |
 | `compatibilityIssues(payload, target)` | List the rules a payload breaks for `codex`, `claude`, `pi` or `cursor`. `generic` has none. |
-| `assertCompatible(payload, target)` | Throw when `compatibilityIssues` finds any |
-| `prepareNativeFiles(version, { mapping, prefix, target })` | Write a version in another agent SDK's layout. See [Map an agent SDK without a plugin](/docs/guides/coding-agents#map-an-agent-sdk-without-a-plugin). |
+| `assertCompatible(payload, target)` | Throw `DeliveryError` (`invalid_payload`) when `compatibilityIssues` finds any |
+| `prepareNativeFiles(input, { mapping, prefix, target, overlay?, approvedMemoryPaths? })` | Write a verified version or `client.prepare()` delivery in another agent SDK's layout. See [Map an agent SDK without a plugin](/docs/guides/coding-agents#map-an-agent-sdk-without-a-plugin). |
 | `extractBundleSkills` | Parse `skills/<name>/SKILL.md` manifests and supporting files from a bundle payload |
 | `selectApprovedMemory` | Filter bundle memory files to an approved list (or return all when omitted) |
 | `renderBundlePrompt` | Render a system prompt with optional skill omission and approved memory filtering |

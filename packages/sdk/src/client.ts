@@ -1,5 +1,12 @@
-import { AcclimateError, AcclimateUsageError, TransportError } from './errors.js';
-import type { PrepareDeliveryOptions, PreparedDelivery } from './prepare.js';
+import { AcclimateError, AcclimateUsageError, ApiError, TransportError } from './errors.js';
+import {
+  prepareDelivery,
+  resolveDelivery,
+  type Delivery,
+  type PrepareDeliveryOptions,
+  type PreparedDelivery,
+  type ResolveDeliveryOptions,
+} from './prepare.js';
 import type {
   ApiErrorBody, Bundle, BundleSetup, BundleSetupRequest, Channel, ChannelResolution,
   Connection, ConnectionCredential, ConnectionCredentialKind, ConnectionObservation,
@@ -10,60 +17,8 @@ import type {
   LearningTaskRequest, LearningTaskEdit, LearningTaskPage, LearningTaskReceipt, LearningTaskRevision, LearningTrialReceipt, LearningTrial, LearningImport, LearningImportSummary, LearningTaskConfirmation, LearningTaskRecheck, BlockedLearningVersion, LearningUsage, LearningRollback, ModelProvider, ModelProviderRequest,
 } from './types.js';
 
-/** Error codes the Acclimate service returns, plus codes the client assigns to HTTP failures. */
-export type ApiErrorCode =
-  | 'already_adopted'
-  | 'already_member'
-  | 'base_conflict'
-  | 'credential_already_issued'
-  | 'denied'
-  | 'email_not_verified'
-  | 'email_unavailable'
-  | 'http_error'
-  | 'idempotency_conflict'
-  | 'invalid_compatibility'
-  | 'invalid_console_transport'
-  | 'invalid_content'
-  | 'invalid_cursor'
-  | 'invalid_session'
-  | 'learning_conflict'
-  | 'invitation_closed'
-  | 'invitation_exists'
-  | 'invitation_limit'
-  | 'last_admin'
-  | 'machine_principal_required'
-  | 'not_found'
-  | 'operation_closed'
-  | 'parent_conflict'
-  | 'payload_too_large'
-  | 'resend_unavailable'
-  | 'response_too_large'
-  | 'revision_conflict'
-  | 'unauthenticated'
-  | 'unavailable'
-  | 'workspace_owned'
-  // A newer service can return codes this SDK version does not list yet.
-  | (string & {});
-
-/** The service answered with a non-success HTTP status. */
-export class ApiError extends AcclimateError<ApiErrorCode> {
-  readonly status: number;
-  readonly requestId: string;
-  readonly details?: Record<string, unknown>;
-  constructor(
-    status: number,
-    code: ApiErrorCode,
-    message: string,
-    requestId: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(code, message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.requestId = requestId;
-    this.details = details;
-  }
-}
+export { ApiError } from './errors.js';
+export type { ApiErrorCode } from './errors.js';
 
 export interface ClientOptions {
   baseUrl: string;
@@ -101,9 +56,22 @@ export class AcclimateClient {
   private readonly timeoutMs: number;
   private readonly maxPayloadBytes: number;
   private readonly maxJsonResponseBytes: number;
+  /** Resolve a published channel or pinned version without staging files on disk. */
+  prepare(
+    options: ResolveDeliveryOptions & { materialize: false; destination?: never },
+  ): Promise<Delivery>;
   /** Resolve a published channel or pinned version and stage its verified content for one job. */
-  async prepare(options: PrepareDeliveryOptions): Promise<PreparedDelivery> {
-    const { prepareDelivery } = await import('./prepare.js');
+  prepare(options: PrepareDeliveryOptions & { materialize?: true }): Promise<PreparedDelivery>;
+  prepare(options: PrepareDeliveryOptions): Promise<Delivery | PreparedDelivery>;
+  async prepare(options: PrepareDeliveryOptions): Promise<Delivery | PreparedDelivery> {
+    if (options.materialize === false) {
+      if (options.destination !== undefined)
+        throw new AcclimateUsageError(
+          'destination cannot be used when materialize is false',
+          'destination',
+        );
+      return resolveDelivery(this, options);
+    }
     return prepareDelivery(this, options);
   }
   constructor(options: ClientOptions) {

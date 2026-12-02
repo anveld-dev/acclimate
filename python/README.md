@@ -43,10 +43,10 @@ Set the connection UUID in `ACCLIMATE_CONNECTION`. Each new job checks its conne
 - Method names, keyword arguments and attributes are snake_case. HTTP dictionaries keep the service's camelCase keys, described by the TypedDicts in `acclimate.types`.
 - Use the same idempotency key and request when retrying a mutation that accepts an explicit key.
 - `ApiError` has `status`, `code`, `request_id` and `details`. Transport failures raise `TransportError`.
-- The client rejects redirects, so the token never leaves the configured origin, and bounds every response.
+- The client rejects redirects, so the token never leaves the configured origin, and bounds every response. Pass `transport=` (`HttpTransport`) to substitute a custom HTTP transport in tests or custom stacks.
 - See the [Python SDK reference](https://acclimate.anveld.dev/docs/reference/python-sdk).
 
-The client and delivery helpers are synchronous.
+The core client and delivery helpers are synchronous; `AsyncAcclimateClient` / `AsyncAcclimate` wrap them for `asyncio`, and `acclimate.integrations` provides zero-dependency framework adapters.
 
 ## Report delivery
 

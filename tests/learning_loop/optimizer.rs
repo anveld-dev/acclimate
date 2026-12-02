@@ -1,5 +1,5 @@
 use super::*;
-use acclimate_service::{ModelFuture, OpenAiModel, OptimizerModel};
+use acclimate_service::{ModelFuture, ModelOutcome, OpenAiModel, OptimizerModel, OptimizerPrompt};
 use axum::{
     Json, Router,
     extract::State,
@@ -14,20 +14,23 @@ impl OptimizerModel for NoChangeModel {
     fn model(&self) -> &str {
         self.0
     }
-    fn propose<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
+    fn complete<'a>(&'a self, prompt: &'a OptimizerPrompt) -> ModelFuture<'a> {
+        assert!(
+            prompt
+                .system
+                .contains("Propose one focused, general change"),
+            "no samples changed"
+        );
         Box::pin(async {
-            Ok(proposal(
-                "Review the supplied diff and support every finding.\n",
-                "Review needs structure",
+            ModelOutcome::ok(
+                proposal(
+                    "Review the supplied diff and support every finding.\n",
+                    "Review needs structure",
+                )
+                .to_string(),
+                0,
             )
-            .to_string())
         })
-    }
-    fn screen<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
-        panic!("no samples changed")
-    }
-    fn select<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
-        panic!("no samples changed")
     }
 }
 
@@ -785,7 +788,13 @@ impl OptimizerModel for BlockFirstCall {
     fn model(&self) -> &str {
         "fixture"
     }
-    fn propose<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
+    fn complete<'a>(&'a self, prompt: &'a OptimizerPrompt) -> ModelFuture<'a> {
+        assert!(
+            prompt
+                .system
+                .contains("Propose one focused, general change"),
+            "no survivors were expected"
+        );
         Box::pin(async {
             if self
                 .requests
@@ -795,18 +804,15 @@ impl OptimizerModel for BlockFirstCall {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            Ok(proposal(
-                "Review the supplied diff and support every finding.\n",
-                "A fixture diagnosis",
+            ModelOutcome::ok(
+                proposal(
+                    "Review the supplied diff and support every finding.\n",
+                    "A fixture diagnosis",
+                )
+                .to_string(),
+                0,
             )
-            .to_string())
         })
-    }
-    fn screen<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
-        panic!("no survivors were expected")
-    }
-    fn select<'a>(&'a self, _: &'a Value) -> ModelFuture<'a> {
-        panic!("no survivors were expected")
     }
 }
 

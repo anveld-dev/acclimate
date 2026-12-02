@@ -1,5 +1,5 @@
 import type { BundleFile, BundlePayload } from './types.js';
-import { DeliveryError, validatePayload } from './cache.js';
+import { DeliveryError, validatePayload } from './validation.js';
 
 export interface BundleSkillFile {
   path: string;

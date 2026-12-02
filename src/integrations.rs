@@ -1,11 +1,11 @@
 //! Opt-in application observations; integration credentials never grant project access.
 const CONNECTION_HEADER: &str = "x-acclimate-connection-id";
-use crate::{ApiResult, AppState, db, err, path};
+use crate::{ApiResult, AppState, auth, db, err, path};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::StatusCode,
     response::Response,
     routing::{get, post},
 };
@@ -61,20 +61,6 @@ const NOT_PERMITTED: &str = "Integration credential does not permit this operati
 const NOT_RELEASED: &str = "This version was never released on the connection's channel";
 const NEVER_RELEASED: &str =
     "This version, revision and digest were never released together on the connection's channel";
-async fn admin(
-    s: &AppState,
-    h: &HeaderMap,
-    p: &str,
-    right: &str,
-) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let a = crate::auth::actor(h, s, p, if right == "admin" { "write" } else { "read" })?;
-    if right == "admin" && a.user_id.is_none() {
-        crate::auth::actor(h, s, p, "promote")?;
-    }
-    let mut tx = s.db.begin().await.map_err(db)?;
-    crate::auth::authorize_transaction(&mut tx, &a, p, right).await?;
-    Ok(tx)
-}
 fn integration(r: &sqlx::postgres::PgRow) -> Value {
     json!({"id":r.get::<Uuid,_>("id"),"workspaceId":r.get::<String,_>("project_id"),"bundleId":r.get::<Uuid,_>("bundle_id"),"channel":r.get::<String,_>("channel"),"displayName":r.get::<String,_>("display_name"),"enabled":r.get::<bool,_>("enabled"),"createdAt":r.get::<DateTime<Utc>,_>("created_at"),"credentials":r.try_get::<Value,_>("credentials").unwrap_or_else(|_|json!([]))})
 }
@@ -88,7 +74,7 @@ struct NewIntegration {
 async fn create(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
     let b: NewIntegration = serde_json::from_slice(&body).map_err(|e| {
@@ -104,10 +90,12 @@ async fn create(
     if !crate::channels::valid_channel(&b.channel) {
         return Err(invalid("Invalid channel"));
     }
-    let a = crate::auth::actor(&h, &s, &p, "write")?;
-    if a.user_id.is_none() {
-        crate::auth::actor(&h, &s, &p, "promote")?;
-    }
+    let a = auth::authorize_request(
+        &h,
+        &s,
+        &p,
+        auth::Policy::WorkspaceAdminOrMachineWritePromote,
+    )?;
     // Operation key: the canonical route, see commands::operation_path.
     let route = format!("/v1/workspaces/{p}/connections");
     let mut command =
@@ -140,10 +128,10 @@ struct Page {
 async fn observations(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = crate::auth::read_transaction(&s, &h, &p).await?;
+    let mut tx = auth::read_transaction(&s, &h, &p).await?;
     let limit = q.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(invalid(LIMIT));
@@ -192,10 +180,16 @@ async fn observations(
 async fn list(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &p, "admin").await?;
+    let (mut tx, _) = auth::open_transaction(
+        &s,
+        &h,
+        &p,
+        auth::Policy::WorkspaceAdminOrMachineWritePromote,
+    )
+    .await?;
     let limit = q.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(invalid(LIMIT));
@@ -213,9 +207,15 @@ async fn list(
 async fn revoke(
     State(s): State<AppState>,
     Path((p, i)): Path<(String, Uuid)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &p, "admin").await?;
+    let (mut tx, _) = auth::open_transaction(
+        &s,
+        &h,
+        &p,
+        auth::Policy::WorkspaceAdminOrMachineWritePromote,
+    )
+    .await?;
     let r = sqlx::query(
         "UPDATE integrations SET enabled=false WHERE project_id=$1 AND id=$2 RETURNING *",
     )
@@ -236,14 +236,20 @@ struct Credential {
 async fn issue(
     State(s): State<AppState>,
     Path((p, i)): Path<(String, Uuid)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let b: Credential = crate::json_body(&h, &body)?;
     if !matches!(b.kind.as_str(), "content-read" | "receipt-write") {
         return Err(invalid("kind must be content-read or receipt-write"));
     }
-    let a = crate::auth::actor(&h, &s, &p, "write")?;
+    let (mut tx, a) = auth::open_transaction(
+        &s,
+        &h,
+        &p,
+        auth::Policy::WorkspaceAdminOrMachineWritePromote,
+    )
+    .await?;
     let key = h
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -251,7 +257,6 @@ async fn issue(
             !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
         })
         .ok_or_else(|| invalid("Idempotency-Key must be 1 to 128 printable ASCII characters"))?;
-    let mut tx = admin(&s, &h, &p, "admin").await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("credential-issue:{p}:{i}:{}:{key}", a.principal))
         .execute(&mut *tx)
@@ -281,9 +286,15 @@ async fn issue(
 async fn revoke_credential(
     State(s): State<AppState>,
     Path((p, i, c)): Path<(String, Uuid, Uuid)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &p, "admin").await?;
+    let (mut tx, _) = auth::open_transaction(
+        &s,
+        &h,
+        &p,
+        auth::Policy::WorkspaceAdminOrMachineWritePromote,
+    )
+    .await?;
     let n=sqlx::query("UPDATE integration_credentials SET revoked_at=COALESCE(revoked_at,now()) WHERE project_id=$1 AND integration_id=$2 AND id=$3").bind(p).bind(i).bind(c).execute(&mut *tx).await.map_err(db)?.rows_affected();
     if n == 0 {
         return Err(err(
@@ -295,12 +306,11 @@ async fn revoke_credential(
     tx.commit().await.map_err(db)?;
     Ok(Json(json!({"revoked":true})))
 }
-async fn credential(s: &AppState, h: &HeaderMap) -> ApiResult<Option<sqlx::postgres::PgRow>> {
-    let token = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+async fn credential(
+    s: &AppState,
+    h: &auth::RequestAuth,
+) -> ApiResult<Option<sqlx::postgres::PgRow>> {
+    let token = h.bearer().unwrap_or("");
     if (s.grants.iter().any(|g| g.token == token) || s.access.console_token() == token)
         || !token.starts_with("aci_")
     {
@@ -311,7 +321,7 @@ async fn credential(s: &AppState, h: &HeaderMap) -> ApiResult<Option<sqlx::postg
 }
 pub(crate) async fn content_transaction<'a>(
     s: &'a AppState,
-    h: &HeaderMap,
+    h: &auth::RequestAuth,
     p: &str,
     b: &str,
     channel: Option<&str>,
@@ -327,21 +337,17 @@ pub(crate) async fn content_transaction<'a>(
                 .ok_or_else(|| invalid("X-Acclimate-Connection-Id must be a UUID"))
         })
         .transpose()?;
-    let token = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let token = h.bearer().unwrap_or("");
     let integration_token = token.starts_with("aci_")
         && !s.grants.iter().any(|g| g.token == token)
         && s.access.console_token() != token;
     if !integration_token && connection.is_none() {
-        return crate::auth::read_transaction(s, h, p).await;
+        return auth::read_transaction(s, h, p).await;
     }
     let mut tx = if integration_token {
         s.db.begin().await.map_err(db)?
     } else {
-        crate::auth::read_transaction(s, h, p).await?
+        auth::read_transaction(s, h, p).await?
     };
     let bundle = path(b)?;
     let source = if integration_token {
@@ -512,12 +518,12 @@ fn validate(b: &Receipt, now: DateTime<Utc>) -> ApiResult<Option<i64>> {
 async fn receive(
     State(s): State<AppState>,
     Path((p, i)): Path<(String, Uuid)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let Some(r) = credential(&s, &h).await? else {
         // Unknown bearer tokens get 401; any other credential cannot write receipts.
-        crate::auth::actor(&h, &s, &p, "read")?;
+        auth::actor(&h, &s, &p, "read")?;
         return Err(denied("Only a receipt credential can send receipts"));
     };
     if r.get::<String, _>("kind") != "receipt-write" {
@@ -576,11 +582,7 @@ async fn receive(
     let body = serde_json::to_value(&b).map_err(db)?;
     let fingerprint = crate::digest(&serde_json::to_vec(&body).map_err(db)?);
     let mut tx = s.db.begin().await.map_err(db)?;
-    let token = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let token = h.bearer().unwrap_or("");
     let still_valid=sqlx::query("SELECT c.id FROM integration_credentials c JOIN integrations i ON i.id=c.integration_id AND i.project_id=c.project_id WHERE c.secret_hash=$1 AND c.revoked_at IS NULL AND i.enabled AND i.id=$2 AND i.project_id=$3 AND c.kind='receipt-write' FOR SHARE OF c,i")
         .bind(crate::digest(token.as_bytes())).bind(i).bind(&p).fetch_optional(&mut *tx).await.map_err(db)?;
     if still_valid.is_none() {
@@ -632,10 +634,10 @@ fn receipt_row(r: &sqlx::postgres::PgRow) -> Value {
 async fn receipts(
     State(s): State<AppState>,
     Path((p, i)): Path<(String, Uuid)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &p, "read").await?;
+    let mut tx = auth::read_transaction(&s, &h, &p).await?;
     sqlx::query("DELETE FROM integration_receipts WHERE received_at<now()-interval '30 days'")
         .execute(&mut *tx)
         .await

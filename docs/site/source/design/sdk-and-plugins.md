@@ -4,7 +4,7 @@ Use **App setup** in the console to choose a workspace, bundle and channel and c
 
 ## Native SDK inputs
 
-The TypeScript plugins map verified bundle content to job-local files and options for the native SDK. The app chooses the job directory and collision policy, starts the native SDK and owns the lifetime of the resulting session.
+The TypeScript plugins map verified bundle content (or a `client.prepare({ ..., materialize: false })` delivery handle) to in-process framework inputs (Vercel AI SDK, LangChain, OpenAI Agents) or job-local files and options for coding agents (Codex, Claude Agent SDK, Pi, Cursor). The app chooses the job directory and collision policy, starts the native SDK and owns the lifetime of the resulting session.
 
 | Native SDK | Preparation |
 | --- | --- |

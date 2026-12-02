@@ -49,7 +49,7 @@ Each call is a durable row keyed by round, kind and sample. A claim re-renders t
 | `setting` | Pinned `{domain, benchmark, policyModel}`. The service sets `policyModel` to the loop's task model. |
 | `harness` | The incumbent bundle payload, with its version and digest |
 | `feedback` | The incumbent's evolve score, `meanTaskTokens`, empirical `noiseBand`, `bestScore`, `passingCaseIds`, `failingCaseIds`, and per-task input, pass count, mean score and five rollouts with their gateway logs. An `exact` task with a failing rollout also carries its expected answer, because an exact-match failure has no judge reasons to learn from. |
-| `regularization` | Stall detection (`stalled`), `untriedKinds` (`instruction`/`skill`/`memory`), `pruneCandidates` (file kinds whose recent adopted edits yielded non-positive score change), and recent `rejectedDirections` (screened-out or non-adopted candidates). |
+| `regularization` | Stall detection (`stalled`), `untriedKinds` (`instruction`/`skill`/`memory`), `pruneCandidates` (file kinds whose recent adopted edits yielded non-positive score change), and recent `rejectedDirections` (screened-out, `below-noise-floor`, `token-cost-exceeded`, or `not-selected` candidates). |
 | `history` | Earlier rounds with the same setting, as summaries without raw rollouts |
 | `improvementMemory` | The full memory at the pinned revision |
 | `candidates` | Screen and select only |
@@ -119,7 +119,7 @@ Memory write-back and history read the incumbent's evaluation from the current r
 
 ### Usage
 
-The gateway log gives the tokens of every task-model and judge call, and each optimizer call records its own. The service totals rounds, rollouts and tokens per bundle per day. The console shows them next to the loop, and `GET /usage` returns them.
+The gateway log gives the tokens of every task-model and judge call, and each optimizer call records its own across both successful and failed/retried attempts. The service totals rounds, rollouts and tokens per bundle per day. The console shows them next to the loop, and `GET /usage` returns them.
 
 ## After a release
 

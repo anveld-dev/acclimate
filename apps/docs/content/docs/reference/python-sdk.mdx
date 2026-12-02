@@ -16,7 +16,7 @@ Import everything from the root package.
 | Group | Names |
 | --- | --- |
 | Jobs | `Acclimate`, `Job` |
-| Client | `AcclimateClient` |
+| Client | `AcclimateClient`, `HttpRequest`, `HttpResponse`, `HttpTransport` |
 | Delivery | `system_prompt`, `resolve_and_cache`, `prepare_files`, `validate_payload`, `PreparedFiles`, `PreparedDelivery` |
 | Receipts | `DeliveryReporter`, `BoundDeliveryReporter` |
 | Errors | `AcclimateError`, `UsageError`, `ApiError`, `TransportError`, `DeliveryError` |
@@ -50,6 +50,8 @@ On each call, `job()`, `release()` and `rollback()` list the workspace's bundles
 | Job member | What it is |
 | --- | --- |
 | `version` | The verified version, with metadata at `version["version"]` and files at `version["payload"]["files"]` |
+| `system_prompt` | The whole bundle as one system message, as `system_prompt()` renders it |
+| `instructions` | The instruction files only, joined by a blank line |
 | `prepare(destination=None)` | Writes the version's files into a private directory and returns what `client.prepare` returns |
 
 ## Client
@@ -58,7 +60,8 @@ On each call, `job()`, `release()` and `rollback()` list the workspace's bundles
 
 ```python
 AcclimateClient(base_url, token, scope=None, *, retries=2, timeout=30, max_payload_bytes=1048576,
-                max_json_response_bytes=4194304, connection_id=None, session_token=None)
+                max_json_response_bytes=4194304, connection_id=None, session_token=None,
+                transport=None)
 ```
 
 The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#options) mean.
@@ -71,6 +74,7 @@ The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#
 | `max_payload_bytes`, `max_json_response_bytes` | Up to 2 MiB and 8 MiB |
 | `connection_id` | The connection's UUID, when reading for a connection |
 | `session_token` | Leave unset. It exists for the console's own server. |
+| `transport` | Optional `HttpTransport` callable `(HttpRequest) -> HttpResponse` replacing `urllib`. Must not follow redirects and should enforce `request.max_response_bytes`. |
 
 ### Prepare a job
 
@@ -103,7 +107,7 @@ Each method is the snake_case form of a [TypeScript method](/docs/reference/type
 - `report_delivery_receipt(workspace_id, connection_id, receipt)` takes no key. It uses the receipt's `eventId`.
 - `get_operation` and `close_operation` take `operation_path=` as a keyword.
 - `timeout` is in seconds, where TypeScript's `timeoutMs` is in milliseconds.
-- The TypeScript `fetch` option has no Python equivalent.
+- Pass `transport=` (an `HttpTransport` callable taking `HttpRequest` and returning `HttpResponse`) in place of TypeScript's `fetch` option.
 - `Acclimate.job` has no `version_id` argument.
 
 ## Learning

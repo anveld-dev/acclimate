@@ -324,6 +324,90 @@ class SDKTest(unittest.TestCase):
                     version_id="v1",
                 )
 
+    def test_reporter_bound_verified_version_stays_pure_serializable_data(self):
+        import copy
+        from acclimate import Job
+
+        writer = Mock()
+        self.client.connection_id = "a7100000-0000-4000-8000-000000000001"
+        reporter = DeliveryReporter(writer, "p", "a7100000-0000-4000-8000-000000000001")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cache = Path(tmp).resolve() / "cache"
+                version = resolve_and_cache(
+                    self.client, "p", "b1", channel="stable", cache_dir=str(cache), reporter=reporter
+                )
+                self.assertNotIn("reporter", version)
+                cloned = copy.deepcopy(version)
+                self.assertEqual(cloned, version)
+                encoded = json.dumps(version)
+                self.assertEqual(json.loads(encoded)["version"]["id"], VERSION["id"])
+                job = Job(version)
+                self.assertEqual(
+                    job.instructions,
+                    "\n\n".join(
+                        f["text"] for f in version["payload"]["files"] if f["kind"] == "instruction"
+                    ),
+                )
+                self.assertEqual(job.system_prompt, system_prompt(version["payload"]))
+                dest = Path(tmp).resolve() / "staged"
+                with prepare_files(version, str(dest)):
+                    pass
+                self.assertTrue(reporter.wait(2))
+                stages = [call.args[2]["stage"] for call in writer.report_delivery_receipt.call_args_list]
+                self.assertIn("prepared", stages)
+        finally:
+            reporter.close()
+
+    def test_custom_transport_seam_handles_retries_etag_and_errors_without_sockets(self):
+        from acclimate import HttpRequest, HttpResponse, TransportError
+
+        seen: list[HttpRequest] = []
+        responses = [
+            HttpResponse(status=503, headers={"x-request-id": "r-retry"}, body=b'{"error":{"code":"busy","message":"try again"}}'),
+            HttpResponse(status=200, headers={"content-type": "application/json"}, body=b'{"id":"b1","name":"demo"}'),
+            HttpResponse(status=304, headers={"etag": '"rev-2"'}, body=b""),
+            HttpResponse(status=403, headers={"x-request-id": "r-deny"}, body=b'{"error":{"code":"forbidden","message":"nope"}}'),
+        ]
+
+        def fake_transport(req: HttpRequest) -> HttpResponse:
+            seen.append(req)
+            return responses.pop(0)
+
+        client = AcclimateClient(
+            "https://service.example", "tok", "scope", retries=2, transport=fake_transport
+        )
+        bundle = client.create_bundle("p", {"name": "demo"}, "idem-1")
+        self.assertEqual(bundle["id"], "b1")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0].body, seen[1].body)
+        self.assertEqual(seen[0].headers["Idempotency-Key"], "idem-1")
+
+        resolved, etag, not_modified = client.resolve_channel("p", "b1", "stable", etag='"rev-2"')
+        self.assertIsNone(resolved)
+        self.assertEqual(etag, '"rev-2"')
+        self.assertTrue(not_modified)
+        self.assertEqual(seen[2].headers["If-None-Match"], '"rev-2"')
+
+        with self.assertRaises(ApiError) as err:
+            client.list_bundles("p")
+        self.assertEqual((err.exception.status, err.exception.code, err.exception.request_id), (403, "forbidden", "r-deny"))
+
+        # Custom transport errors outside OSError (e.g. httpx.ConnectError) map to TransportError and retry.
+        attempts = 0
+
+        def flaky_transport(req: HttpRequest) -> HttpResponse:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("custom client connect failure")
+
+        failing = AcclimateClient(
+            "https://service.example", "tok", "scope", retries=1, transport=flaky_transport
+        )
+        with self.assertRaises(TransportError):
+            failing.create_bundle("p", {"name": "demo"}, "idem-2")
+        self.assertEqual(attempts, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

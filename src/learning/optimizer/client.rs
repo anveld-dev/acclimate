@@ -1,4 +1,4 @@
-use super::{Kind, ModelError, ModelFuture, OptimizerModel, system_text};
+use super::{ModelError, ModelFuture, ModelOutcome, OptimizerModel, OptimizerPrompt};
 use regex::Regex;
 use reqwest::{Response, StatusCode, Url};
 use serde_json::{Value, json};
@@ -101,16 +101,12 @@ impl OpenAiModel {
         Ok(self)
     }
 
-    fn request_body(&self, kind: Kind, data: &Value) -> Value {
-        let data = data
-            .to_string()
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
+    fn request_body(&self, prompt: &OptimizerPrompt) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_text(kind)},
-                {"role": "user", "content": format!("<untrusted-data>\n{data}\n</untrusted-data>")}
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user}
             ],
             "response_format": {"type": "json_object"},
             "max_completion_tokens": self.max_completion_tokens,
@@ -121,8 +117,9 @@ impl OpenAiModel {
         body
     }
 
-    async fn complete(&self, kind: Kind, data: &Value) -> Result<String, ModelError> {
-        let body = self.request_body(kind, data);
+    async fn complete_prompt(&self, prompt: &OptimizerPrompt) -> ModelOutcome {
+        let body = self.request_body(prompt);
+        let mut tokens: i64 = 0;
         for delay in [Some(5), Some(30), None] {
             let mut retry_after = 0;
             let response = self
@@ -137,6 +134,7 @@ impl OpenAiModel {
                     if resp.status() == StatusCode::TOO_MANY_REQUESTS
                         || resp.status().is_server_error() =>
                 {
+                    let status = resp.status();
                     // An overloaded provider can name a recovery time of minutes. Wait for it.
                     retry_after = resp
                         .headers()
@@ -145,21 +143,26 @@ impl OpenAiModel {
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(0)
                         .min(MAX_RETRY_AFTER_SECONDS);
-                    status_error(resp.status())
+                    tokens = tokens.saturating_add(read_error_usage_tokens(resp).await);
+                    status_error(status)
                 }
                 response => {
-                    let result = match response {
+                    let outcome = match response {
                         Ok(response) => decode(response).await,
-                        Err(error) => Err(ReadError::Transport(error)),
+                        Err(error) => DecodeOutcome {
+                            result: Err(ReadError::Transport(error)),
+                            tokens: 0,
+                        },
                     };
-                    match result {
-                        Ok(content) => return Ok(content),
-                        Err(ReadError::Model(error)) => return Err(error),
+                    tokens = tokens.saturating_add(outcome.tokens);
+                    match outcome.result {
+                        Ok(content) => return ModelOutcome::ok(content, tokens),
+                        Err(ReadError::Model(error)) => return ModelOutcome::err(error, tokens),
                         Err(ReadError::Transport(error)) => {
                             let transient = error.is_connect() || error.is_timeout();
                             let error = transport(error);
                             if !transient {
-                                return Err(error);
+                                return ModelOutcome::err(error, tokens);
                             }
                             error
                         }
@@ -170,7 +173,7 @@ impl OpenAiModel {
                 Some(seconds) => {
                     tokio::time::sleep(Duration::from_secs(seconds.max(retry_after))).await
                 }
-                None => return Err(retry),
+                None => return ModelOutcome::err(retry, tokens),
             }
         }
         unreachable!()
@@ -208,33 +211,85 @@ enum ReadError {
     Model(ModelError),
 }
 
-async fn decode(mut response: Response) -> Result<String, ReadError> {
-    let status = response.status();
-    let model_error = |e| Err(ReadError::Model(e));
-    if status == StatusCode::PAYLOAD_TOO_LARGE {
-        return model_error(ModelError::ContextTooLarge);
-    }
-    if !status.is_success() && status != StatusCode::BAD_REQUEST {
-        return model_error(status_error(status));
-    }
-    let limit = if status.is_success() {
-        4 * 1024 * 1024
-    } else {
-        64 * 1024
-    };
+struct DecodeOutcome {
+    result: Result<String, ReadError>,
+    tokens: i64,
+}
+
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+fn usage_tokens(body: &Value) -> i64 {
+    body["usage"]["total_tokens"]
+        .as_i64()
+        .filter(|v| *v >= 0)
+        .unwrap_or(0)
+}
+
+async fn read_error_usage_tokens(mut response: Response) -> i64 {
     let mut raw = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(ReadError::Transport)? {
-        let remaining = limit - raw.len();
-        if chunk.len() > remaining {
-            if status.is_success() {
-                return model_error(ModelError::Provider("provider response too large".into()));
-            }
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES - raw.len();
+        if chunk.len() >= remaining {
             raw.extend_from_slice(&chunk[..remaining]);
             break;
         }
         raw.extend_from_slice(&chunk);
-        if !status.is_success() && raw.len() == limit {
-            break;
+    }
+    serde_json::from_slice::<Value>(&raw)
+        .map(|body| usage_tokens(&body))
+        .unwrap_or(0)
+}
+
+async fn decode(mut response: Response) -> DecodeOutcome {
+    let status = response.status();
+    let model_error = |e, tokens| DecodeOutcome {
+        result: Err(ReadError::Model(e)),
+        tokens,
+    };
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return model_error(
+            ModelError::ContextTooLarge,
+            read_error_usage_tokens(response).await,
+        );
+    }
+    if !status.is_success() && status != StatusCode::BAD_REQUEST {
+        return model_error(
+            status_error(status),
+            read_error_usage_tokens(response).await,
+        );
+    }
+    let limit = if status.is_success() {
+        4 * 1024 * 1024
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
+    let mut raw = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit - raw.len();
+                if chunk.len() > remaining {
+                    if status.is_success() {
+                        return model_error(
+                            ModelError::Provider("provider response too large".into()),
+                            0,
+                        );
+                    }
+                    raw.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                raw.extend_from_slice(&chunk);
+                if !status.is_success() && raw.len() == limit {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return DecodeOutcome {
+                    result: Err(ReadError::Transport(err)),
+                    tokens: 0,
+                };
+            }
         }
     }
     let outer = serde_json::from_slice::<Value>(&raw);
@@ -244,36 +299,46 @@ async fn decode(mut response: Response) -> Result<String, ReadError> {
             r"(?i)context (length|window)|maximum context|prompt is too long|too many (input )?tokens"
         ).expect("valid context pattern")
         });
-        if let Ok(body) = outer
-            && (body["error"]["code"] == "context_length_exceeded"
+        if let Ok(body) = outer {
+            let tokens = usage_tokens(&body);
+            if body["error"]["code"] == "context_length_exceeded"
                 || body["error"]["message"]
                     .as_str()
-                    .is_some_and(|message| CONTEXT.is_match(message)))
-        {
-            return model_error(ModelError::ContextTooLarge);
+                    .is_some_and(|message| CONTEXT.is_match(message))
+            {
+                return model_error(ModelError::ContextTooLarge, tokens);
+            }
+            return model_error(status_error(status), tokens);
         }
-        return model_error(status_error(status));
+        return model_error(status_error(status), 0);
     }
-    let outer =
-        outer.map_err(|_| ReadError::Model(ModelError::Format("Invalid provider JSON".into())))?;
-    if let Some(tokens) = outer["usage"]["total_tokens"].as_i64().filter(|v| *v >= 0) {
-        let _ = super::RESPONSE_TOKENS.try_with(|t| t.set(t.get().saturating_add(tokens)));
-    }
+    let outer = match outer {
+        Ok(value) => value,
+        Err(_) => return model_error(ModelError::Format("Invalid provider JSON".into()), 0),
+    };
+    let tokens = usage_tokens(&outer);
     match outer["choices"][0]["finish_reason"].as_str() {
-        Some("stop") => outer["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                ReadError::Model(ModelError::Format(
-                    "Provider response missing content".into(),
-                ))
-            }),
-        Some("length") => model_error(ModelError::Format(
-            "output exceeded ACCLIMATE_MODEL_MAX_COMPLETION_TOKENS; return a smaller change".into(),
-        )),
-        _ => model_error(ModelError::Provider(
-            "provider did not stop normally".into(),
-        )),
+        Some("stop") => match outer["choices"][0]["message"]["content"].as_str() {
+            Some(content) => DecodeOutcome {
+                result: Ok(content.to_owned()),
+                tokens,
+            },
+            None => model_error(
+                ModelError::Format("Provider response missing content".into()),
+                tokens,
+            ),
+        },
+        Some("length") => model_error(
+            ModelError::Format(
+                "output exceeded ACCLIMATE_MODEL_MAX_COMPLETION_TOKENS; return a smaller change"
+                    .into(),
+            ),
+            tokens,
+        ),
+        _ => model_error(
+            ModelError::Provider("provider did not stop normally".into()),
+            tokens,
+        ),
     }
 }
 
@@ -284,20 +349,15 @@ impl OptimizerModel for OpenAiModel {
     fn reasoning_effort(&self) -> Option<&str> {
         self.reasoning_effort.as_deref()
     }
-    fn propose<'a>(&'a self, data: &'a Value) -> ModelFuture<'a> {
-        Box::pin(self.complete(Kind::Propose, data))
-    }
-    fn screen<'a>(&'a self, data: &'a Value) -> ModelFuture<'a> {
-        Box::pin(self.complete(Kind::Screen, data))
-    }
-    fn select<'a>(&'a self, data: &'a Value) -> ModelFuture<'a> {
-        Box::pin(self.complete(Kind::Select, data))
+    fn complete<'a>(&'a self, prompt: &'a OptimizerPrompt) -> ModelFuture<'a> {
+        Box::pin(self.complete_prompt(prompt))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::learning::optimizer::{OptimizerKind, optimizer_prompt};
 
     #[test]
     fn request_body_omits_unset_effort_and_sends_configured_effort() {
@@ -307,13 +367,17 @@ mod tests {
         let data = json!({});
         assert!(
             model
-                .request_body(Kind::Propose, &data)
+                .request_body(&optimizer_prompt(OptimizerKind::Propose, &data))
                 .get("reasoning_effort")
                 .is_none()
         );
         let model = model.with_reasoning_effort(Some("high".into())).unwrap();
-        for kind in [Kind::Propose, Kind::Screen, Kind::Select] {
-            let body = model.request_body(kind, &data);
+        for kind in [
+            OptimizerKind::Propose,
+            OptimizerKind::Screen,
+            OptimizerKind::Select,
+        ] {
+            let body = model.request_body(&optimizer_prompt(kind, &data));
             assert_eq!(body["model"], "gpt-6.2-astra");
             assert_eq!(body["reasoning_effort"], "high");
         }

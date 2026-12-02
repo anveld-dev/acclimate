@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { Options, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { AcclimateClient, createReceiptReporter } from '@anveld/acclimate-sdk';
-import type { PreparedDelivery, VerifiedVersion } from '@anveld/acclimate-sdk';
+import type { NativeInput } from '@anveld/acclimate-sdk';
 import { prepare } from '@anveld/acclimate-claude-plugin';
 import { claudeSessionOptions } from '@anveld/acclimate-claude-plugin/native';
 
@@ -45,7 +45,7 @@ function requiredModel(): string {
  * inspection and the error propagates.
  */
 export async function runClaude(
-  input: VerifiedVersion | PreparedDelivery,
+  input: NativeInput,
   { prompt, model, signal }: { prompt: string; model: string; signal?: AbortSignal },
 ): Promise<ClaudeRun> {
   const prepared = await prepare(input);
@@ -122,6 +122,7 @@ async function main() {
     bundleId: ACCLIMATE_BUNDLE,
     channel: process.env.ACCLIMATE_CHANNEL ?? 'stable',
     cacheDir: process.env.ACCLIMATE_CACHE,
+    materialize: false,
     reporter,
   });
   try {

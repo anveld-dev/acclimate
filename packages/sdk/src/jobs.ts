@@ -1,25 +1,60 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { AcclimateClient, type ClientOptions } from './client.js';
-import { resolveAndCache } from './cache.js';
-import { defaultCacheDir, prepareFiles, type PrepareOptions } from './prepare.js';
+import type { OfflinePolicy } from './cache.js';
+import { NOTIFY_PREPARED, notifyDeliveryPrepared } from './delivery-source.js';
+import {
+  prepareFiles,
+  type Delivery,
+  type PrepareOptions,
+} from './prepare.js';
 import { AcclimateUsageError } from './errors.js';
-import { releasePayload, rollbackChannel, type ReleaseOptions, type ReleaseResult, type RollbackOptions } from './release.js';
+import {
+  releasePayload,
+  rollbackChannel,
+  type ReleaseOptions,
+  type ReleaseResult,
+  type RollbackOptions,
+} from './release.js';
+import type { DeliveryReporter } from './reporting.js';
 import type { Bundle, BundlePayload, VerifiedVersion } from './types.js';
 
-export async function findBundle(client: Pick<AcclimateClient, 'listBundles'>, workspaceId: string, name: string) {
+/** Scan paginated workspace bundles for exact name matches. */
+export async function findBundlesByName(
+  client: Pick<AcclimateClient, 'listBundles'>,
+  workspaceId: string,
+  name: string,
+  options: { maxMatches?: number } = {},
+): Promise<Bundle[]> {
+  const matches: Bundle[] = [];
   let cursor: string | undefined;
-  let match: Bundle | undefined;
   do {
     const page = await client.listBundles(workspaceId, { cursor, limit: 100 });
     for (const bundle of page.items) {
       if (bundle.name !== name) continue;
-      if (match)
-        throw new AcclimateUsageError('Multiple bundles share that name. Use a unique bundle name', 'bundle');
-      match = bundle;
+      matches.push(bundle);
+      if (options.maxMatches !== undefined && matches.length >= options.maxMatches) {
+        return matches;
+      }
     }
     cursor = page.nextCursor ?? undefined;
   } while (cursor);
-  if (!match) throw new AcclimateUsageError('No bundle with that name exists in the workspace', 'bundle');
-  return match;
+  return matches;
+}
+
+export async function findBundle(
+  client: Pick<AcclimateClient, 'listBundles'>,
+  workspaceId: string,
+  name: string,
+) {
+  const matches = await findBundlesByName(client, workspaceId, name, { maxMatches: 2 });
+  if (matches.length > 1)
+    throw new AcclimateUsageError(
+      'Multiple bundles share that name. Use a unique bundle name',
+      'bundle',
+    );
+  if (!matches.length)
+    throw new AcclimateUsageError('No bundle with that name exists in the workspace', 'bundle');
+  return matches[0]!;
 }
 
 export interface AcclimateOptions extends Partial<ClientOptions> {
@@ -27,11 +62,17 @@ export interface AcclimateOptions extends Partial<ClientOptions> {
   cacheDir?: string;
 }
 
-export type JobOptions =
+export type JobOptions = (
   | { channel: string; versionId?: never }
-  | { channel?: never; versionId: string };
+  | { channel?: never; versionId: string }
+) & {
+  /** Optional delivery receipt reporter bound explicitly to this job handle. */
+  reporter?: DeliveryReporter;
+  offline?: OfflinePolicy;
+  maxCacheBytes?: number;
+};
 
-export interface AcclimateJob {
+export interface AcclimateJob extends Delivery {
   version: VerifiedVersion;
   prepare<T>(nativePrepare: (version: VerifiedVersion) => T): T;
   prepare(destination: string, options?: PrepareOptions): ReturnType<typeof prepareFiles>;
@@ -47,7 +88,10 @@ export function createAcclimate(options: AcclimateOptions = {}) {
     ...clientOptions
   } = options;
   if (!baseUrl || !token || !workspaceId || !scope)
-    throw new AcclimateUsageError('Set ACCLIMATE_URL, ACCLIMATE_WORKSPACE and ACCLIMATE_TOKEN', 'configuration');
+    throw new AcclimateUsageError(
+      'Set ACCLIMATE_URL, ACCLIMATE_WORKSPACE and ACCLIMATE_TOKEN',
+      'configuration',
+    );
   const client = new AcclimateClient({ ...clientOptions, baseUrl, token, scope });
   return {
     /**
@@ -55,7 +99,11 @@ export function createAcclimate(options: AcclimateOptions = {}) {
      * A payload identical to the channel's current version changes nothing and returns it.
      * A channel that moved during the call is refused with `ApiError` code `revision_conflict`.
      */
-    async release(bundle: string, payload: BundlePayload, options: ReleaseOptions): Promise<ReleaseResult> {
+    async release(
+      bundle: string,
+      payload: BundlePayload,
+      options: ReleaseOptions,
+    ): Promise<ReleaseResult> {
       const { id } = await findBundle(client, workspaceId, bundle);
       return releasePayload(client, workspaceId, id, payload, options);
     },
@@ -65,27 +113,57 @@ export function createAcclimate(options: AcclimateOptions = {}) {
       return rollbackChannel(client, workspaceId, id, options);
     },
     async job(bundle: string, options: JobOptions): Promise<AcclimateJob> {
-      const { channel, versionId } = options;
+      const { channel, versionId, reporter, offline, maxCacheBytes } = options;
       const { id: bundleId } = await findBundle(client, workspaceId, bundle);
-      const target = { workspaceId, bundleId };
-      const version = await resolveAndCache(
-        client,
-        channel !== undefined ? { ...target, channel } : { ...target, versionId: versionId! },
-        { cacheDir: cacheDir ?? await defaultCacheDir() },
-      );
-      const verified = structuredClone(version);
+      const delivery = await client.prepare({
+        workspaceId,
+        bundleId,
+        ...(channel !== undefined ? { channel } : { versionId: versionId! }),
+        cacheDir,
+        reporter,
+        offline,
+        maxCacheBytes,
+        materialize: false,
+      });
+      const verified = structuredClone(delivery.version);
       function prepare<T>(nativePrepare: (version: VerifiedVersion) => T): T;
       function prepare(destination: string, options?: PrepareOptions): ReturnType<typeof prepareFiles>;
-      function prepare<T>(destination: string | ((version: VerifiedVersion) => T), options?: PrepareOptions) {
+      function prepare<T>(
+        destination: string | ((version: VerifiedVersion) => T),
+        prepareOptions?: PrepareOptions,
+      ) {
         const snapshot = structuredClone(verified);
-        return typeof destination === 'function'
-          ? destination(snapshot)
-          : prepareFiles(snapshot, destination, options);
+        if (typeof destination === 'function') {
+          const result = destination(snapshot);
+          if (result !== null && (typeof result === 'object' || typeof result === 'function') && 'then' in result && typeof (result as PromiseLike<unknown>).then === 'function') {
+            return Promise.resolve(result).then((resolved) => {
+              notifyDeliveryPrepared(delivery);
+              return resolved;
+            }) as T;
+          }
+          notifyDeliveryPrepared(delivery);
+          return result;
+        }
+        return prepareFiles(snapshot, destination, prepareOptions).then((prepared) => {
+          notifyDeliveryPrepared(delivery);
+          return prepared;
+        });
       }
-      return {
-        version,
+      const job: AcclimateJob = {
+        version: delivery.version,
+        instructions: delivery.instructions,
+        systemPrompt: delivery.systemPrompt,
+        reportStarted: delivery.reportStarted,
+        cleanup: delivery.cleanup,
+        [Symbol.asyncDispose]: delivery[Symbol.asyncDispose],
         prepare,
       };
+      Object.defineProperty(job, NOTIFY_PREPARED, {
+        value: () => notifyDeliveryPrepared(delivery),
+        enumerable: false,
+        configurable: false,
+      });
+      return job;
     },
   };
 }

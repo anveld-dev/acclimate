@@ -35,6 +35,7 @@ const delivery = await client.prepare({
   bundleId,
   channel: process.env.ACCLIMATE_CHANNEL ?? 'stable',
   cacheDir: process.env.ACCLIMATE_CACHE,
+  materialize: false,
   reporter,
 });
 const selected = process.env.ACCLIMATE_APPROVED_MEMORY_PATH;

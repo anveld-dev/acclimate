@@ -2,7 +2,7 @@ use crate::{ApiResult, AppState, auth, db, err};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -88,36 +88,10 @@ fn page(mut items: Vec<Value>, limit: i64, key: &str) -> Json<Value> {
     };
     Json(json!({"items":items,"nextCursor":next}))
 }
-pub(crate) fn identity(h: &HeaderMap) -> ApiResult<(Uuid, Uuid)> {
-    let parse = |k| {
-        h.get(k)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| Uuid::parse_str(v).ok())
-    };
-    Ok((
-        parse("x-acclimate-trusted-user").ok_or_else(|| {
-            err(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "Browser session required",
-            )
-        })?,
-        parse("x-acclimate-trusted-session").ok_or_else(|| {
-            err(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "Browser session required",
-            )
-        })?,
-    ))
-}
-fn machine(h: &HeaderMap, s: &AppState) -> ApiResult<()> {
-    let token = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+fn machine(h: &auth::RequestAuth, s: &AppState) -> ApiResult<()> {
+    let token = h.bearer();
     if token == Some(s.access.console_token()) {
-        identity(h)?;
+        h.browser_identity()?;
         return Ok(());
     }
     if h.contains_key("x-acclimate-session") {
@@ -127,9 +101,7 @@ fn machine(h: &HeaderMap, s: &AppState) -> ApiResult<()> {
             "Dedicated console transport required",
         ));
     }
-    if !s.grants.iter().any(|g| Some(g.token.as_str()) == token)
-        && crate::machine_tokens::trusted(h).is_none()
-    {
+    if !s.grants.iter().any(|g| Some(g.token.as_str()) == token) && h.machine().is_none() {
         return Err(err(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
@@ -140,31 +112,27 @@ fn machine(h: &HeaderMap, s: &AppState) -> ApiResult<()> {
 }
 async fn projects(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     machine(&h, &s)?;
     let (cursor, limit) = p.bounds()?;
     let mut tx = auth::session_read_transaction(&s, &h).await?;
     let rows = if h.contains_key("x-acclimate-session") {
-        let (user, _) = identity(&h)?;
-        sqlx::query("SELECT p.id,p.name,m.role FROM projects p JOIN project_memberships m ON m.project_id=p.id WHERE m.user_id=$1 AND p.id>$2 ORDER BY p.id LIMIT $3 FOR SHARE OF m").bind(user).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?
+        let browser = h.browser_identity()?;
+        sqlx::query("SELECT p.id,p.name,m.role FROM projects p JOIN project_memberships m ON m.project_id=p.id WHERE m.user_id=$1 AND p.id>$2 ORDER BY p.id LIMIT $3 FOR SHARE OF m").bind(browser.user_id).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?
     } else {
-        let token = h
-            .get("authorization")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .trim_start_matches("Bearer ");
-        let machine = crate::machine_tokens::trusted(&h)
+        let token = h.bearer().unwrap_or("");
+        let machine = h
+            .machine()
             .filter(|m| auth::rights_allow(&m.rights, "read"))
-            .map(|m| m.project_id);
+            .map(|m| m.project_id.as_str());
         let ids: Vec<&str> = s
             .grants
             .iter()
             .filter(|g| g.token == token && auth::rights_allow(&g.rights, "read"))
             .map(|g| g.project_id.as_str())
-            .chain(machine.as_deref())
+            .chain(machine)
             .collect();
         sqlx::query("SELECT id,name,'operator'::text AS role FROM projects WHERE id=ANY($1) AND id>$2 ORDER BY id LIMIT $3").bind(ids).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?
     };
@@ -172,14 +140,12 @@ async fn projects(
 }
 async fn bundles(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(project): Path<String>,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     id(&project)?;
-    let a = auth::actor(&h, &s, &project, "read")?;
-    let mut tx = s.db.begin().await.map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, &project, "read").await?;
+    let mut tx = auth::read_transaction(&s, &h, &project).await?;
     let (cursor, limit) = p.bounds()?;
     let rows=sqlx::query("SELECT id,name,created_at,origin,source_label,compatibility_target FROM bundles WHERE project_id=$1 AND id::text>$2 ORDER BY id::text LIMIT $3").bind(&project).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
@@ -187,15 +153,13 @@ async fn bundles(
 }
 async fn channels(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, bundle)): Path<(String, String)>,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     id(&project)?;
     let bundle = crate::path(&bundle)?;
-    let a = auth::actor(&h, &s, &project, "read")?;
-    let mut tx = s.db.begin().await.map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, &project, "read").await?;
+    let mut tx = auth::read_transaction(&s, &h, &project).await?;
     let (cursor, limit) = p.bounds()?;
     let rows = sqlx::query(
         "SELECT name, revision, version_id FROM channels
@@ -225,13 +189,10 @@ struct Login {
 }
 async fn login(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Json(v): Json<Login>,
 ) -> ApiResult<Json<Value>> {
-    let configured = s.access.login_token();
-    if h.get("authorization").and_then(|v| v.to_str().ok())
-        != Some(format!("Bearer {configured}").as_str())
-    {
+    if h.bearer() != Some(s.access.login_token()) {
         return Err(err(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
@@ -269,12 +230,12 @@ async fn login(
         json!({"sessionId":session,"userId":user,"secret":secret,"expiresAt":expiry}),
     ))
 }
-async fn session(State(s): State<AppState>, h: HeaderMap) -> ApiResult<Json<Value>> {
+async fn session(State(s): State<AppState>, h: auth::RequestAuth) -> ApiResult<Json<Value>> {
     machine(&h, &s)?;
-    let (user, session) = identity(&h)?;
+    let browser = h.browser_identity()?;
     let mut tx = auth::session_read_transaction(&s, &h).await?;
     let row = sqlx::query("SELECT issuer,subject,display_name FROM users WHERE id=$1")
-        .bind(user)
+        .bind(browser.user_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
@@ -282,19 +243,19 @@ async fn session(State(s): State<AppState>, h: HeaderMap) -> ApiResult<Json<Valu
     let subject = row.get::<String, _>("subject");
     Ok(Json(with_display_name(
         json!({
-            "userId":user,"sessionId":session,"issuer":issuer,"subject":subject,
+            "userId":browser.user_id,"sessionId":browser.session_id,"issuer":issuer,"subject":subject,
             "canCreateWorkspace":s.access.is_operator(&issuer, &subject)
         }),
         row.get("display_name"),
     )))
 }
 
-async fn logout(State(s): State<AppState>, h: HeaderMap) -> ApiResult<StatusCode> {
+async fn logout(State(s): State<AppState>, h: auth::RequestAuth) -> ApiResult<StatusCode> {
     machine(&h, &s)?;
-    let (user, session) = identity(&h)?;
+    let browser = h.browser_identity()?;
     let mut tx = s.db.begin().await.map_err(db)?;
     let revoked: Option<Uuid> = sqlx::query_scalar("UPDATE browser_sessions SET revoked_at=now() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now() RETURNING id")
-        .bind(session).bind(user).fetch_optional(&mut *tx).await.map_err(db)?;
+        .bind(browser.session_id).bind(browser.user_id).fetch_optional(&mut *tx).await.map_err(db)?;
     if revoked.is_none() {
         return Err(err(
             StatusCode::UNAUTHORIZED,
@@ -305,7 +266,7 @@ async fn logout(State(s): State<AppState>, h: HeaderMap) -> ApiResult<StatusCode
     audit(
         &mut tx,
         "",
-        user,
+        browser.user_id,
         &service(&h, &s),
         "/v1/auth/session/logout",
     )
@@ -320,7 +281,7 @@ struct NewProject {
 }
 async fn create_project(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Json(v): Json<NewProject>,
 ) -> ApiResult<Json<Value>> {
     machine(&h, &s)?;
@@ -328,9 +289,9 @@ async fn create_project(
     if v.name.trim().is_empty() || v.name.len() > 200 {
         return Err(invalid());
     }
-    let (user, session) = identity(&h)?;
+    let browser = h.browser_identity()?;
     let mut tx = s.db.begin().await.map_err(db)?;
-    require_operator(&s, &mut tx, user, session).await?;
+    require_operator(&s, &mut tx, browser.user_id, browser.session_id).await?;
     let inserted =
         sqlx::query("INSERT INTO projects(id,name) VALUES($1,$2) ON CONFLICT(id) DO NOTHING")
             .bind(&v.id)
@@ -347,11 +308,18 @@ async fn create_project(
     }
     sqlx::query("INSERT INTO project_memberships(project_id,user_id,role) VALUES($1,$2,'admin')")
         .bind(&v.id)
-        .bind(user)
+        .bind(browser.user_id)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    audit(&mut tx, &v.id, user, &service(&h, &s), "/v1/workspaces").await?;
+    audit(
+        &mut tx,
+        &v.id,
+        browser.user_id,
+        &service(&h, &s),
+        "/v1/workspaces",
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     Ok(Json(json!({"id":v.id,"name":v.name,"role":"admin"})))
 }
@@ -361,7 +329,7 @@ struct Membership {
 }
 async fn membership(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, user)): Path<(String, String)>,
     Json(v): Json<Membership>,
 ) -> ApiResult<StatusCode> {
@@ -372,35 +340,25 @@ async fn membership(
 }
 async fn remove_membership(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, user)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     change_membership(s, h, project, user, None).await
 }
 async fn change_membership(
     s: AppState,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     project: String,
     user: String,
     role: Option<String>,
 ) -> ApiResult<StatusCode> {
-    let a = auth::actor(&h, &s, &project, "read")?;
-    if a.user_id.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "Browser admin required",
-        ));
-    }
+    let policy = auth::Policy::BrowserAdmin {
+        membership_lock: true,
+        denied_message: "Browser admin required",
+    };
+    auth::authorize_request(&h, &s, &project, policy)?;
     let target = crate::path(&user)?;
-    let mut tx = s.db.begin().await.map_err(db)?;
-    // Serialize membership writers before caller/target locks to avoid crossed-admin cycles.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("membership:{project}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, &project, "admin").await?;
+    let (mut tx, a) = auth::open_transaction(&s, &h, &project, policy).await?;
     let previous = sqlx::query_scalar::<_, String>(
         "SELECT role FROM project_memberships WHERE project_id=$1 AND user_id=$2 FOR UPDATE",
     )
@@ -447,11 +405,8 @@ async fn change_membership(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn service(h: &HeaderMap, s: &AppState) -> String {
-    let token = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+fn service(h: &auth::RequestAuth, s: &AppState) -> String {
+    let token = h.bearer();
     s.grants
         .iter()
         .find(|g| Some(g.token.as_str()) == token)
@@ -473,25 +428,21 @@ pub(crate) async fn audit(
 
 async fn memberships(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(project): Path<String>,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     id(&project)?;
-    let a = auth::actor(&h, &s, &project, "read")?;
-    if a.user_id.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "Browser admin required",
-        ));
-    }
+    let policy = auth::Policy::BrowserAdmin {
+        membership_lock: false,
+        denied_message: "Browser admin required",
+    };
+    auth::authorize_request(&h, &s, &project, policy)?;
     let (cursor, limit) = p.bounds()?;
     if !cursor.is_empty() && Uuid::parse_str(&cursor).is_err() {
         return Err(invalid());
     }
-    let mut tx = s.db.begin().await.map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, &project, "admin").await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, policy).await?;
     let rows = sqlx::query("SELECT u.id,u.issuer,u.subject,u.display_name,m.role FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND u.id::text>$2 ORDER BY u.id::text LIMIT $3 FOR SHARE OF m")
         .bind(&project).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
     let items = rows.iter().map(|r| with_display_name(json!({"id":r.get::<Uuid,_>("id"),"issuer":r.get::<String,_>("issuer"),"subject":r.get::<String,_>("subject"),"role":r.get::<String,_>("role")}),r.get("display_name"))).collect();
@@ -501,20 +452,16 @@ async fn memberships(
 
 async fn verified_user(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, user)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let a = auth::actor(&h, &s, &project, "read")?;
-    if a.user_id.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "Browser admin required",
-        ));
-    }
+    let policy = auth::Policy::BrowserAdmin {
+        membership_lock: false,
+        denied_message: "Browser admin required",
+    };
+    auth::authorize_request(&h, &s, &project, policy)?;
     let user = crate::path(&user)?;
-    let mut tx = s.db.begin().await.map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, &project, "admin").await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, policy).await?;
     let row = sqlx::query("SELECT u.issuer,u.subject,u.display_name,m.role FROM users u LEFT JOIN project_memberships m ON m.user_id=u.id AND m.project_id=$2 WHERE u.id=$1")
         .bind(user).bind(&project)
         .fetch_optional(&mut *tx)
@@ -568,11 +515,12 @@ struct Adoption {
 }
 async fn adopt_workspace(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Json(v): Json<Adoption>,
 ) -> ApiResult<Json<Value>> {
     machine(&h, &s)?;
-    let (user, session) = identity(&h)?;
+    let browser = h.browser_identity()?;
+    let (user, session) = (browser.user_id, browser.session_id);
     id(&v.project_id)?;
     if v.reason.trim().is_empty() || v.reason.len() > 2000 {
         return Err(invalid());

@@ -1,25 +1,13 @@
 import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { nativeSource } from '../../sdk/src/native-files.js';
-import type { NativeInput } from '../../sdk/src/native-files.js';
 import {
-  createSkillLookup,
-  extractBundleSkills,
-  renderBundlePrompt,
-  selectApprovedMemory,
-  type BundleSkill,
-  type SkillLookup,
-  type SkillSummary,
-} from '../../sdk/src/skills.js';
-import { telemetryAttributes } from '../../sdk/src/telemetry.js';
+  nativeSource,
+  type NativeInput,
+  type PrepareInProcessOptions,
+  type StrictSkillToolJsonSchema,
+} from '../../sdk/src/plugin-prep.js';
+import type { BundleSkill, SkillSummary } from '../../sdk/src/skills.js';
 
-export interface PrepareOpenAiAgentsOptions {
-  /**
-   * Include skill files inline in the rendered instructions. Defaults to `true`.
-   * Set to `false` when registering `skillToolDefinitions` on the Agent.
-   */
-  includeSkillsInPrompt?: boolean;
-  /** Restrict memory files included in the rendered instructions and `memoryFiles`. */
-  approvedMemoryPaths?: readonly string[];
+export interface PrepareOpenAiAgentsOptions extends PrepareInProcessOptions {
   /** Automatically call `cleanup()` when `agent_end` / `hooks.onAgentEnd` runs. Defaults to `false`. */
   cleanupOnEnd?: boolean;
 }
@@ -27,12 +15,7 @@ export interface PrepareOpenAiAgentsOptions {
 export interface OpenAiAgentsToolDefinition<TArgs, TResult> {
   name: string;
   description: string;
-  parameters: {
-    type: 'object';
-    properties: Record<string, { type: string | string[]; description: string }>;
-    required: string[];
-    additionalProperties: false;
-  };
+  parameters: StrictSkillToolJsonSchema;
   execute(args: TArgs): Promise<TResult>;
 }
 
@@ -92,46 +75,28 @@ export function prepare(
   input: NativeInput,
   options: PrepareOpenAiAgentsOptions = {},
 ): PreparedOpenAiAgentsVersion {
-  const { version: verified, reportStarted, release } = nativeSource(input);
-  const systemPrompt = renderBundlePrompt(verified.payload, {
-    includeSkills: options.includeSkillsInPrompt ?? true,
-    approvedMemoryPaths: options.approvedMemoryPaths,
-  });
-  const memoryFiles = selectApprovedMemory(verified.payload, options.approvedMemoryPaths);
-  const skills = Object.freeze(extractBundleSkills(verified.payload));
-  let cachedLookup: SkillLookup | undefined;
-  const getLookup = () => (cachedLookup ??= createSkillLookup(verified.payload));
-  const rawTelemetry = telemetryAttributes(verified);
-  const traceMetadata: Record<string, string> = Object.fromEntries(
-    Object.entries(rawTelemetry).map(([key, value]) => [key, String(value)]),
-  );
+  const core = nativeSource.prepareInProcess(input, options);
+  const { listSkills, readSkill } = core.skillTools;
   const cleanupOnEnd = options.cleanupOnEnd ?? false;
-  let cleaned = false;
-
-  const cleanup = async () => {
-    if (cleaned) return;
-    await release();
-    cleaned = true;
-  };
 
   return {
-    versionId: verified.version.id,
-    digest: verified.version.digest,
-    systemPrompt,
+    versionId: core.versionId,
+    digest: core.digest,
+    systemPrompt: core.systemPrompt,
     instructions() {
-      reportStarted();
-      return systemPrompt;
+      core.reportStarted();
+      return core.systemPrompt;
     },
-    skills,
-    memoryFiles,
-    traceMetadata,
+    skills: core.skills,
+    memoryFiles: core.memoryFiles,
+    traceMetadata: core.stringTelemetry,
     attach(emitter: OpenAiAgentsEventEmitter) {
       const onStart = () => {
-        reportStarted();
+        core.reportStarted();
       };
       const onEnd = () => {
         if (cleanupOnEnd) {
-          void cleanup().catch(() => {});
+          void core.cleanup().catch(() => {});
         }
       };
       emitter.on('agent_start', onStart);
@@ -143,47 +108,27 @@ export function prepare(
     },
     hooks: {
       async onAgentStart() {
-        reportStarted();
+        core.reportStarted();
       },
       async onAgentEnd() {
-        if (cleanupOnEnd) await cleanup();
+        if (cleanupOnEnd) await core.cleanup();
       },
     },
     skillToolDefinitions: {
       listSkills: {
-        name: 'list_acclimate_skills',
-        description: 'List available Acclimate bundle skills with their names, descriptions, and supporting files.',
-        parameters: {
-          type: 'object',
-          properties: {},
-          required: [],
-          additionalProperties: false,
-        },
-        async execute() {
-          return getLookup().listSkills();
-        },
+        name: listSkills.name,
+        description: listSkills.description,
+        parameters: listSkills.strictSchema,
+        execute: listSkills.execute,
       },
       readSkill: {
-        name: 'read_acclimate_skill',
-        description: 'Read a skill manifest (SKILL.md) or a supporting file from a named Acclimate bundle skill.',
-        parameters: {
-          type: 'object',
-          properties: {
-            name: { type: 'string', description: 'Skill name from list_acclimate_skills.' },
-            filePath: {
-              type: ['string', 'null'],
-              description: 'Relative supporting file path inside the skill folder, or null for SKILL.md.',
-            },
-          },
-          required: ['name', 'filePath'],
-          additionalProperties: false,
-        },
-        async execute({ name, filePath }) {
-          return getLookup().readSkill(name, filePath ?? undefined);
-        },
+        name: readSkill.name,
+        description: readSkill.description,
+        parameters: readSkill.strictSchema,
+        execute: readSkill.execute,
       },
     },
-    reportStarted,
-    cleanup,
+    reportStarted: core.reportStarted,
+    cleanup: core.cleanup,
   };
 }

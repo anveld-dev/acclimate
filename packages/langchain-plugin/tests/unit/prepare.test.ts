@@ -88,6 +88,6 @@ test('langchain prepare builds runnableConfig, systemMessage, callbackHandler an
   assert.equal(JSON.parse(skillsJson)[0]?.name, 'billing');
   assert.ok((await prepared.skillTools.readSkill.func({ name: 'billing' })).includes('Verify invoice ID.'));
 
-  await prepared.cleanup();
+  await Promise.all([prepared.cleanup(), prepared.cleanup()]);
   assert.equal(cleaned, 1);
 });

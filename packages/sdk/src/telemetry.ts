@@ -1,5 +1,4 @@
-import type { NativeInput } from './native-files.js';
-import { nativeSource } from './native-files.js';
+import { extractNativeSource, type NativeInput } from './delivery-source.js';
 
 export interface AcclimateTelemetryAttributes {
   'acclimate.bundle_id': string;
@@ -16,7 +15,7 @@ export interface AcclimateTelemetryAttributes {
  * to correlate agent outcomes with bundle versions.
  */
 export function telemetryAttributes(input: NativeInput): AcclimateTelemetryAttributes {
-  const { version } = nativeSource(input);
+  const { version } = extractNativeSource(input);
   const attrs: AcclimateTelemetryAttributes = {
     'acclimate.bundle_id': version.version.bundleId,
     'acclimate.version_id': version.version.id,

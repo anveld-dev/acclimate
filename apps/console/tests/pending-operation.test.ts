@@ -7,12 +7,17 @@ import {
   freezePendingExact,
   loadPending,
   forgetPending,
+  tryForgetPending,
   resolvePending,
   clearPendingOperations,
+  runDurableOperation,
+  reconcileDurableOperation,
+  type PendingScope,
   type PendingStorage,
 } from '../src/lib/pending-operation';
-import { restoreRequest } from '../src/lib/content-operation';
+import { restoreRequest, setupOperationRequest } from '../src/lib/content-operation';
 import { exactOperation, closeOperation } from '../src/server/exact-operation';
+import { createSetup, setupFailure } from '../src/server/setup';
 class MemoryStorage implements PendingStorage {
   data = new Map<string, string>();
   get length() {
@@ -310,4 +315,244 @@ test('invalid operation targets never enter recovery storage or reach transport'
     );
   }
   assert.equal(calls, 0);
+});
+
+const libraryScope: PendingScope = {
+  owner: 'library',
+  actorScope: 'session-one',
+  serviceIdentity: 'service-one',
+  workspaceId: 'p',
+};
+
+const setupPayload = {
+  schemaVersion: 1 as const,
+  files: [{ path: 'AGENTS.md', kind: 'instruction' as const, text: 'Follow team rules.' }],
+};
+
+test('setup replay preserves the pending record when a retry fails definitively (e.g. edits disabled)', async () => {
+  const storage = new MemoryStorage();
+  const wire = setupOperationRequest(
+    {
+      name: 'Engineering guidelines',
+      channel: 'stable',
+      origin: 'created',
+      payload: setupPayload,
+      compatibilityTarget: 'generic',
+    },
+    'p',
+  );
+
+  // First submission loses network response -> uncertain -> pending record stays stored.
+  const first = await runDurableOperation({
+    storage,
+    scope: libraryScope,
+    current: null,
+    prepare: () => wire,
+    send: async (frozen) => {
+      try {
+        await createSetup(
+          env,
+          { workspaceId: 'p', key: frozen.key, body: frozen.body },
+          async () => {
+            throw new TypeError('connection dropped');
+          },
+        );
+        return { status: 'committed', value: true };
+      } catch (error) {
+        const failure = setupFailure(error);
+        if (failure.closed) return { status: 'closed', message: failure.message };
+        return { status: 'rejected', message: failure.message, uncertain: failure.uncertain };
+      }
+    },
+  });
+  assert.equal(first.status, 'rejected');
+  assert.equal(first.cleared, false);
+  assert.ok(first.operation);
+  const pendingKey = first.operation.key;
+  assert.equal(loadPending(storage, libraryScope)?.key, pendingKey);
+
+  // Edits are disabled before replay -> definitive validation error (!uncertain).
+  // Replay-clearance guard must NEVER clear the earlier uncertain pending record.
+  const retry = await runDurableOperation({
+    storage,
+    scope: libraryScope,
+    current: first.operation,
+    prepare: () => {
+      throw Error('prepare must not run during replay');
+    },
+    send: async (frozen) => {
+      try {
+        await createSetup(
+          { ...env, CONSOLE_ALLOW_EDITS: 'false' },
+          { workspaceId: 'p', key: frozen.key, body: frozen.body },
+          async () => {
+            throw Error('must not reach transport');
+          },
+        );
+        return { status: 'committed', value: true };
+      } catch (error) {
+        const failure = setupFailure(error);
+        assert.equal(failure.uncertain, false);
+        assert.equal(failure.closed, false);
+        return { status: 'rejected', message: failure.message, uncertain: failure.uncertain };
+      }
+    },
+  });
+  assert.equal(retry.status, 'rejected');
+  assert.equal(retry.cleared, false);
+  assert.equal(retry.operation?.key, pendingKey);
+  assert.equal(loadPending(storage, libraryScope)?.key, pendingKey);
+
+  // Contrast: a definitive rejection on a FIRST submission DOES clear the pending record.
+  const freshStorage = new MemoryStorage();
+  const initialRejected = await runDurableOperation({
+    storage: freshStorage,
+    scope: libraryScope,
+    current: null,
+    prepare: () => wire,
+    send: async () => ({ status: 'rejected', message: 'Editing is disabled.', uncertain: false }),
+  });
+  assert.equal(initialRejected.status, 'rejected');
+  assert.equal(initialRejected.cleared, true);
+  assert.equal(initialRejected.operation, null);
+  assert.equal(loadPending(freshStorage, libraryScope), null);
+});
+
+test('operation_closed maps to a definitive closed state on retry with a single GET and zero POSTs', async () => {
+  const storage = new MemoryStorage();
+  const wire = setupOperationRequest(
+    {
+      name: 'Engineering guidelines',
+      channel: 'stable',
+      origin: 'created',
+      payload: setupPayload,
+    },
+    'p',
+  );
+  const frozen = freezePendingExact(storage, libraryScope, wire.operationPath, wire.body, key);
+  const requests: Array<{ method: string; url: string }> = [];
+  const retry = await runDurableOperation({
+    storage,
+    scope: libraryScope,
+    current: frozen,
+    prepare: () => {
+      throw Error('prepare must not run on replay');
+    },
+    send: async (exact) => {
+      try {
+        await createSetup(
+          env,
+          { workspaceId: 'p', key: exact.key, body: exact.body },
+          async (url, init) => {
+            requests.push({ method: init?.method ?? 'GET', url: String(url) });
+            return Response.json({ status: 'closed', operationId: exact.key });
+          },
+        );
+        return { status: 'committed', value: true };
+      } catch (error) {
+        const failure = setupFailure(error);
+        if (failure.closed) return { status: 'closed', message: failure.message };
+        return { status: 'rejected', message: failure.message, uncertain: failure.uncertain };
+      }
+    },
+  });
+  assert.equal(retry.status, 'closed');
+  assert.equal(retry.operation, null);
+  assert.equal(retry.message, 'Earlier operation closed. Review a new creation.');
+  assert.equal(loadPending(storage, libraryScope), null);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'GET');
+  assert.match(requests[0].url, /\/operations\/33333333-3333-4333-8333-333333333333\?operationPath=/);
+});
+
+test('tryForgetPending guards storage errors consistently across releases and library flows', async () => {
+  const flows = [
+    {
+      flowScope: scope,
+      wire: restoreRequest({ versionId: version, expectedRevision: '2', reason: 'Rollback' }, scope),
+    },
+    {
+      flowScope: libraryScope,
+      wire: setupOperationRequest(
+        { name: 'Guidelines', channel: 'stable', origin: 'created', payload: setupPayload },
+        'p',
+      ),
+    },
+  ];
+  for (const { flowScope, wire } of flows) {
+    const storage = new MemoryStorage();
+    freezePendingExact(storage, flowScope, wire.operationPath, wire.body, key);
+    const originalSetItem = storage.setItem.bind(storage);
+    storage.setItem = () => {
+      throw Error('storage write blocked');
+    };
+    const failed = tryForgetPending(storage, flowScope);
+    assert.deepEqual(failed, { ok: false });
+    assert.equal(loadPending(storage, flowScope)?.body, wire.body);
+
+    storage.setItem = originalSetItem;
+    const forgotten = tryForgetPending(storage, flowScope);
+    assert.equal(forgotten.ok, true);
+    if (forgotten.ok) {
+      assert.equal(forgotten.operation?.key, key);
+      assert.equal(forgotten.operation?.body, undefined);
+    }
+    assert.equal(loadPending(storage, flowScope)?.body, undefined);
+
+    const reconciled = await reconcileDurableOperation({
+      storage,
+      scope: flowScope,
+      operation: loadPending(storage, flowScope)!,
+      check: async () => ({ status: 'closed' }),
+    });
+    assert.equal(reconciled.status, 'closed');
+    assert.equal(loadPending(storage, flowScope), null);
+  }
+});
+
+test('a late response for operation A never erases newer operation B frozen in the same slot', async () => {
+  const storage = new MemoryStorage();
+  const wireA = setupOperationRequest(
+    { name: 'First bundle', channel: 'stable', origin: 'created', payload: setupPayload },
+    'p',
+  );
+  const wireB = setupOperationRequest(
+    { name: 'Second bundle', channel: 'stable', origin: 'created', payload: setupPayload },
+    'p',
+  );
+  const keyB = '22222222-2222-4222-8222-222222222222';
+
+  let finishA!: (value: { status: 'committed'; value: { id: string } }) => void;
+  const inflightA = runDurableOperation<{ id: string }>({
+    storage,
+    scope: libraryScope,
+    current: null,
+    prepare: () => wireA,
+    send: () => new Promise((resolve) => { finishA = resolve; }),
+  });
+
+  // While A is still in flight, another view reconciles A and freezes B in the same slot.
+  const storedA = loadPending(storage, libraryScope);
+  assert.ok(storedA);
+  resolvePending(storage, libraryScope, storedA.key);
+  const frozenB = freezePendingExact(storage, libraryScope, wireB.operationPath, wireB.body, keyB);
+
+  // A's late response arrives: must NOT erase B from storage and must preserve B in result.operation.
+  finishA({ status: 'committed', value: { id: 'bundle-a' } });
+  const resultA = await inflightA;
+  assert.equal(resultA.status, 'committed');
+  assert.equal(resultA.operation?.key, keyB);
+  assert.equal(loadPending(storage, libraryScope)?.key, keyB);
+  assert.equal(loadPending(storage, libraryScope)?.body, frozenB.body);
+
+  // Same guarantee for a late reconcile response for A.
+  const lateReconcile = await reconcileDurableOperation({
+    storage,
+    scope: libraryScope,
+    operation: storedA,
+    check: async () => ({ status: 'closed' }),
+  });
+  assert.equal(lateReconcile.status, 'closed');
+  assert.equal(lateReconcile.operation?.key, keyB);
+  assert.equal(loadPending(storage, libraryScope)?.key, keyB);
 });

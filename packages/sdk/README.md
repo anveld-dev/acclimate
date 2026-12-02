@@ -27,7 +27,7 @@ const client = new AcclimateClient({
   scope: 'support-agent',
   connectionId: process.env.ACCLIMATE_CONNECTION!,
 });
-const prepared = await client.prepare({ workspaceId, bundleId, channel: 'stable' });
+const prepared = await client.prepare({ workspaceId, bundleId, channel: 'stable', materialize: false });
 try {
   // systemPrompt renders the bundle exactly as learning rollouts see it.
   await runAgent({ systemPrompt: prepared.systemPrompt });

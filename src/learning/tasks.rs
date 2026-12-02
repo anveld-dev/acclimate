@@ -129,7 +129,7 @@ struct New {
 pub(super) async fn create(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     raw: Body,
 ) -> Reply {
     let b = path(&b)?;
@@ -167,7 +167,7 @@ pub(super) struct Filter {
 pub(super) async fn list(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Query(f): Query<Filter>,
 ) -> Reply {
     read(s, p, path(&b)?, h, f, false).await
@@ -175,7 +175,7 @@ pub(super) async fn list(
 pub(super) async fn export(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     read(
         s,
@@ -190,7 +190,14 @@ pub(super) async fn export(
     )
     .await
 }
-async fn read(s: AppState, p: String, b: Uuid, h: HeaderMap, f: Filter, export: bool) -> Reply {
+async fn read(
+    s: AppState,
+    p: String,
+    b: Uuid,
+    h: auth::RequestAuth,
+    f: Filter,
+    export: bool,
+) -> Reply {
     let (mut tx, a) = actor_tx(&s, &h, &p, "read").await?;
     if export && a.user_id.is_none() {
         return Err(denied());
@@ -291,7 +298,7 @@ type TaskPath = Path<(String, String, String)>;
 pub(super) async fn edit(
     State(s): State<AppState>,
     Path((p, b, id)): TaskPath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     raw: Body,
 ) -> Reply {
     let patch = body(raw)?;
@@ -308,7 +315,7 @@ pub(super) async fn edit(
 pub(super) async fn retire(
     State(s): State<AppState>,
     Path((p, b, id)): TaskPath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     change(s, p, path(&b)?, id, h, None).await
 }
@@ -317,7 +324,7 @@ async fn change(
     p: String,
     b: Uuid,
     id: String,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     patch: Option<Value>,
 ) -> Reply {
     let (mut tx, a) = actor_tx(&s, &h, &p, "write").await?;
@@ -382,7 +389,7 @@ fn task_ids(value: &Value, required: bool) -> ApiResult<Option<Vec<String>>> {
 pub(super) async fn confirm(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     raw: Body,
 ) -> Reply {
     let b = path(&b)?;
@@ -451,7 +458,7 @@ async fn requeue(
 pub(super) async fn recheck(
     State(s): State<AppState>,
     Path((p, b, id)): TaskPath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let b = path(&b)?;
     let (mut tx, a) = actor_tx(&s, &h, &p, "write").await?;
@@ -481,7 +488,7 @@ pub(super) async fn recheck(
 pub(super) async fn recheck_all(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     raw: axum::body::Bytes,
 ) -> Reply {
     let b = path(&b)?;
@@ -575,8 +582,8 @@ mod tests {
             } else if !matches!(
                 path.strip_prefix(root).unwrap().to_str(),
                 Some(
-                    "executor/queue.rs"
-                        | "learning/controls.rs"
+                    "learning/evaluations/queue.rs"
+                        | "learning/schedule.rs"
                         | "learning/tasks.rs"
                         | "learning/imports.rs"
                 )

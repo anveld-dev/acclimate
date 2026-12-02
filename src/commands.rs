@@ -1,4 +1,8 @@
-use crate::{ApiResult, AppState, auth::Actor, db, err};
+use crate::{
+    ApiResult, AppState,
+    auth::{Actor, RequestAuth},
+    db, err,
+};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -84,7 +88,7 @@ async fn authorize(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     s: &AppState,
     a: &Actor,
-    h: &HeaderMap,
+    h: &RequestAuth,
     p: &str,
     path: &str,
 ) -> ApiResult<()> {
@@ -122,7 +126,7 @@ pub(crate) async fn begin_mutation<'a>(
     a: &Actor,
     project: &str,
     path: &str,
-    h: &HeaderMap,
+    h: &RequestAuth,
     body: &[u8],
 ) -> ApiResult<MutationStart<'a>> {
     begin_mutation_inner(s, a, project, path, h, body, false).await
@@ -133,7 +137,7 @@ pub(crate) async fn begin_admin_mutation<'a>(
     a: &Actor,
     project: &str,
     path: &str,
-    h: &HeaderMap,
+    h: &RequestAuth,
     body: &[u8],
 ) -> ApiResult<MutationStart<'a>> {
     begin_mutation_inner(s, a, project, path, h, body, true).await
@@ -144,7 +148,7 @@ async fn begin_mutation_inner<'a>(
     a: &Actor,
     project: &str,
     path: &str,
-    h: &HeaderMap,
+    h: &RequestAuth,
     body: &[u8],
     require_admin: bool,
 ) -> ApiResult<MutationStart<'a>> {
@@ -358,14 +362,14 @@ async fn operation(
     State(s): State<AppState>,
     Path((p, id)): Path<(String, String)>,
     Query(scope): Query<OperationScope>,
-    h: HeaderMap,
+    h: RequestAuth,
 ) -> ApiResult<Json<Value>> {
     outcome(s, p, id, scope, h, false).await
 }
 async fn close(
     State(s): State<AppState>,
     Path((p, id)): Path<(String, String)>,
-    h: HeaderMap,
+    h: RequestAuth,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let scope: OperationScope = crate::json_body(&h, &body)?;
@@ -383,7 +387,7 @@ async fn outcome(
     p: String,
     id: String,
     scope: OperationScope,
-    h: HeaderMap,
+    h: RequestAuth,
     closing: bool,
 ) -> ApiResult<Json<Value>> {
     validate_key(&id)?;

@@ -4,7 +4,13 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createAcclimate } from '../../src/index.js';
+import {
+  AcclimateClient,
+  createAcclimate,
+  createReceiptReporter,
+  nativeSource,
+  type DeliveryReceiptRequest,
+} from '../../src/index.js';
 
 test('job pins the verified version and prepares snapshots of it', async () => {
   const cacheDir = await mkdtemp(join(await realpath(tmpdir()), 'acclimate-job-test-'));
@@ -35,7 +41,89 @@ test('job pins the verified version and prepares snapshots of it', async () => {
       return verified.payload.files[0].text;
     }), 'Mutated.');
     assert.equal(job.prepare(verified => verified.payload.files[0].text), 'Do the job.');
+    assert.equal(job.reportStarted(), null);
+    await job.cleanup();
   } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('job preserves explicit receipt binding with optional reporter and snapshot isolation', async () => {
+  const cacheDir = await mkdtemp(join(await realpath(tmpdir()), 'acclimate-job-receipt-'));
+  const connectionId = 'a7100000-0000-4000-8000-000000000008';
+  const bytes = JSON.stringify({
+    schemaVersion: 1,
+    files: [{ kind: 'instruction', path: 'AGENTS.md', text: 'Report receipts.' }],
+  });
+  const version = {
+    id: 'version',
+    bundleId: 'bundle',
+    parentVersionId: null,
+    createdAt: 'now',
+    digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+  };
+  const events: DeliveryReceiptRequest[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/bundles'))
+      return Response.json({ items: [{ id: 'bundle', name: 'support' }], nextCursor: null });
+    if (url.pathname.endsWith('/channels/stable'))
+      return Response.json({ channel: 'stable', revision: '1', version });
+    if (url.pathname.endsWith('/payload')) return new Response(bytes);
+    if (url.pathname.endsWith('/receipts')) {
+      events.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const reporter = createReceiptReporter({
+    client: new AcclimateClient({
+      baseUrl: 'http://localhost',
+      token: 'receipt',
+      scope: 'test',
+      retries: 0,
+      fetch: fetcher,
+    }),
+    workspaceId: 'test',
+    connectionId,
+  });
+  try {
+    const acclimate = createAcclimate({
+      baseUrl: 'http://localhost',
+      token: 'fake',
+      workspaceId: 'test',
+      connectionId,
+      cacheDir,
+      retries: 0,
+      fetch: fetcher,
+    });
+    const job = await acclimate.job('support', { channel: 'stable', reporter });
+    assert.equal(
+      job.prepare((verified) => {
+        verified.payload.files[0]!.text = 'Mutated.';
+        return verified.payload.files[0]!.text;
+      }),
+      'Mutated.',
+    );
+    assert.equal(job.prepare((verified) => verified.payload.files[0]!.text), 'Report receipts.');
+    await reporter.flush();
+    assert.deepEqual(
+      events.map((event) => event.stage),
+      ['resolved', 'downloaded', 'verified', 'prepared'],
+    );
+    const prepared = nativeSource.prepareInProcess(job);
+    const receipt = prepared.reportStarted();
+    assert.ok(receipt);
+    assert.equal(receipt.stage, 'started');
+    assert.equal(job.reportStarted(), receipt);
+    await prepared.cleanup();
+    await reporter.flush();
+    assert.deepEqual(
+      events.map((event) => event.stage),
+      ['resolved', 'downloaded', 'verified', 'prepared', 'started'],
+    );
+  } finally {
+    reporter.close();
     await rm(cacheDir, { recursive: true, force: true });
   }
 });

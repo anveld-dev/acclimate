@@ -97,7 +97,7 @@ test('ai-sdk prepare builds middleware, telemetry, skillTools and forwards recei
   const skillText = await wrappedTools.read_acclimate_skill.execute({ name: 'returns', filePath: null });
   assert.ok(skillText.includes('Check receipt date.'));
 
-  await prepared.cleanup();
+  await Promise.all([prepared.cleanup(), prepared.cleanup(), prepared.cleanup()]);
   await prepared.cleanup();
   assert.equal(cleanedCount, 1);
 });

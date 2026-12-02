@@ -217,7 +217,7 @@ pub(super) async fn upload(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
     Query(q): Query<Upload>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: axum::body::Body,
 ) -> Reply {
     let b = path(&b)?;
@@ -619,7 +619,7 @@ async fn apply_conversion(
 pub(super) async fn list(
     State(s): State<AppState>,
     Path((p, b)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let b = path(&b)?;
     let (mut tx, actor) = actor_tx(&s, &h, &p, "read").await?;

@@ -12,6 +12,9 @@ _require_supported_python()
 from .client import (
     AcclimateClient as AcclimateClient,
     ApiError as ApiError,
+    HttpRequest as HttpRequest,
+    HttpResponse as HttpResponse,
+    HttpTransport as HttpTransport,
     TransportError as TransportError,
 )
 from .errors import (
@@ -65,6 +68,9 @@ __all__ = [
     "AcclimateError",
     "UsageError",
     "ApiError",
+    "HttpRequest",
+    "HttpResponse",
+    "HttpTransport",
     "TransportError",
     "DeliveryError",
     "PreparedFiles",

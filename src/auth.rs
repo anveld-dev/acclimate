@@ -46,6 +46,107 @@ pub fn validate_grants(grants: &[Grant]) -> Result<(), &'static str> {
 }
 
 use axum::http::{HeaderMap, StatusCode, header};
+use std::ops::Deref;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserIdentity {
+    pub(crate) user_id: uuid::Uuid,
+    pub(crate) session_id: uuid::Uuid,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct VerifiedIdentity {
+    pub(crate) browser: Option<BrowserIdentity>,
+    pub(crate) workspace_role: Option<String>,
+    pub(crate) machine: Option<crate::machine_tokens::Trusted>,
+}
+
+/// Verified request identity populated by `session_context`, paired with raw HTTP
+/// headers for non-identity fields (`Idempotency-Key`, `If-None-Match`, etc.).
+#[derive(Clone)]
+pub(crate) struct RequestAuth {
+    headers: HeaderMap,
+    verified: VerifiedIdentity,
+}
+
+impl Deref for RequestAuth {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.headers
+    }
+}
+
+impl RequestAuth {
+    #[cfg(test)]
+    pub(crate) fn from_headers(headers: HeaderMap) -> Self {
+        Self {
+            headers,
+            verified: VerifiedIdentity::default(),
+        }
+    }
+
+    pub(crate) fn bearer(&self) -> Option<&str> {
+        self.headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+    }
+
+    pub(crate) fn browser_identity(&self) -> ApiResult<BrowserIdentity> {
+        self.verified.browser.ok_or_else(|| {
+            err(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Browser session required",
+            )
+        })
+    }
+
+    pub(crate) fn machine(&self) -> Option<&crate::machine_tokens::Trusted> {
+        self.verified.machine.as_ref()
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for RequestAuth
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let verified = parts
+            .extensions
+            .get::<VerifiedIdentity>()
+            .cloned()
+            .unwrap_or_default();
+        Ok(Self {
+            headers: parts.headers.clone(),
+            verified,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Policy {
+    /// Standard workspace right (`read`, `write`, `promote`) for browser or machine actors.
+    WorkspaceRight(&'static str),
+    /// Browser workspace administrator only (never machine tokens or static grants).
+    /// When `membership_lock` is true, acquires the workspace membership advisory lock
+    /// before checking the transaction-scoped `admin` membership.
+    BrowserAdmin {
+        membership_lock: bool,
+        denied_message: &'static str,
+    },
+    /// Connection administration: browser `admin`, or non-browser caller with `write` + `promote`.
+    WorkspaceAdminOrMachineWritePromote,
+    /// Learning loop access: browser `promote` maps to `admin` inside the transaction.
+    LearningAccess(&'static str),
+}
+
 #[derive(Clone)]
 pub(crate) struct Actor {
     pub(crate) principal: String,
@@ -56,44 +157,17 @@ pub(crate) struct Actor {
     /// Set for workspace-issued machine tokens; transactions recheck it is still active.
     pub(crate) machine_token: Option<uuid::Uuid>,
 }
-pub(crate) fn actor(h: &HeaderMap, s: &AppState, project: &str, right: &str) -> ApiResult<Actor> {
-    let raw = h
-        .get(header::AUTHORIZATION)
-        .and_then(|x| x.to_str().ok())
-        .and_then(|x| x.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            err(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "Bearer token required",
-            )
-        })?;
+pub(crate) fn actor(h: &RequestAuth, s: &AppState, project: &str, right: &str) -> ApiResult<Actor> {
+    let raw = h.bearer().ok_or_else(|| {
+        err(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Bearer token required",
+        )
+    })?;
     if s.access.console_token() == raw {
-        let user = h
-            .get("x-acclimate-trusted-user")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .ok_or_else(|| {
-                err(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthenticated",
-                    "Browser session required",
-                )
-            })?;
-        let session = h
-            .get("x-acclimate-trusted-session")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .ok_or_else(|| {
-                err(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthenticated",
-                    "Browser session required",
-                )
-            })?;
-        let role = h
-            .get("x-acclimate-trusted-role")
-            .and_then(|v| v.to_str().ok());
+        let browser = h.browser_identity()?;
+        let role = h.verified.workspace_role.as_deref();
         if !match right {
             "read" => role.is_some(),
             "admin" => role == Some("admin"),
@@ -106,15 +180,15 @@ pub(crate) fn actor(h: &HeaderMap, s: &AppState, project: &str, right: &str) -> 
             ));
         }
         return Ok(Actor {
-            principal: format!("user:{user}"),
+            principal: format!("user:{}", browser.user_id),
             service_principal: "console".into(),
-            user_id: Some(user),
-            session_id: Some(session),
+            user_id: Some(browser.user_id),
+            session_id: Some(browser.session_id),
             required_right: right.into(),
             machine_token: None,
         });
     }
-    if let Some(machine) = crate::machine_tokens::trusted(h) {
+    if let Some(machine) = h.machine() {
         if machine.project_id != project {
             return Err(err(
                 StatusCode::FORBIDDEN,
@@ -138,7 +212,7 @@ pub(crate) fn actor(h: &HeaderMap, s: &AppState, project: &str, right: &str) -> 
         }
         return Ok(Actor {
             principal: machine.principal_id.clone(),
-            service_principal: machine.principal_id,
+            service_principal: machine.principal_id.clone(),
             user_id: None,
             session_id: None,
             required_right: right.into(),
@@ -179,6 +253,69 @@ pub(crate) fn actor(h: &HeaderMap, s: &AppState, project: &str, right: &str) -> 
         required_right: right.into(),
         machine_token: None,
     })
+}
+
+pub(crate) fn authorize_request(
+    h: &RequestAuth,
+    s: &AppState,
+    project: &str,
+    policy: Policy,
+) -> ApiResult<Actor> {
+    match policy {
+        Policy::WorkspaceRight(right) | Policy::LearningAccess(right) => {
+            actor(h, s, project, right)
+        }
+        Policy::BrowserAdmin { denied_message, .. } => {
+            let a = actor(h, s, project, "read")?;
+            if a.user_id.is_none() {
+                return Err(err(StatusCode::FORBIDDEN, "denied", denied_message));
+            }
+            Ok(a)
+        }
+        Policy::WorkspaceAdminOrMachineWritePromote => {
+            let a = actor(h, s, project, "write")?;
+            if a.user_id.is_none() {
+                actor(h, s, project, "promote")?;
+            }
+            Ok(a)
+        }
+    }
+}
+
+pub(crate) async fn open_transaction<'a>(
+    s: &'a AppState,
+    h: &RequestAuth,
+    project: &str,
+    policy: Policy,
+) -> ApiResult<(sqlx::Transaction<'a, sqlx::Postgres>, Actor)> {
+    let a = authorize_request(h, s, project, policy)?;
+    let mut tx = s.db.begin().await.map_err(crate::db)?;
+    let tx_right = match policy {
+        Policy::WorkspaceRight(right) => right,
+        Policy::BrowserAdmin {
+            membership_lock, ..
+        } => {
+            if membership_lock {
+                // Serialize membership writers before caller/target locks to avoid crossed-admin cycles.
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+                    .bind(format!("membership:{project}"))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(crate::db)?;
+            }
+            "admin"
+        }
+        Policy::WorkspaceAdminOrMachineWritePromote => "admin",
+        Policy::LearningAccess(right) => {
+            if right == "promote" && a.user_id.is_some() {
+                "admin"
+            } else {
+                right
+            }
+        }
+    };
+    authorize_transaction(&mut tx, &a, project, tx_right).await?;
+    Ok((tx, a))
 }
 
 #[cfg(test)]
@@ -227,9 +364,59 @@ mod tests {
             header::AUTHORIZATION,
             "Bearer fixture-token".parse().unwrap(),
         );
-        assert!(actor(&headers, &state, "b", "write").is_ok());
-        assert!(actor(&headers, &state, "a", "write").is_err());
-        assert!(actor(&headers, &state, "missing", "read").is_err());
+        let auth = RequestAuth::from_headers(headers);
+        assert!(actor(&auth, &state, "b", "write").is_ok());
+        assert!(actor(&auth, &state, "a", "write").is_err());
+        assert!(actor(&auth, &state, "missing", "read").is_err());
+    }
+
+    #[tokio::test]
+    async fn spoofed_trusted_headers_never_establish_identity() {
+        let state = AppState {
+            access: Arc::new(
+                crate::AccessConfig::new(
+                    "https://fixture.example".into(),
+                    "fixture-login".into(),
+                    "fixture-console".into(),
+                    vec![crate::OperatorIdentity {
+                        issuer: "https://fixture.example".into(),
+                        subject: "operator".into(),
+                    }],
+                    &[],
+                )
+                .unwrap(),
+            ),
+            optimizer: None,
+            runtime: Arc::new(crate::RuntimeStatus::new()),
+            db: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused")
+                .unwrap(),
+            grants: Arc::new(vec![]),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer fixture-console".parse().unwrap(),
+        );
+        headers.insert(
+            "x-acclimate-trusted-user",
+            uuid::Uuid::new_v4().to_string().parse().unwrap(),
+        );
+        headers.insert(
+            "x-acclimate-trusted-session",
+            uuid::Uuid::new_v4().to_string().parse().unwrap(),
+        );
+        headers.insert("x-acclimate-trusted-role", "admin".parse().unwrap());
+        headers.insert(
+            "x-acclimate-trusted-machine",
+            r#"{"id":"00000000-0000-0000-0000-000000000000","project_id":"a","principal_id":"machine:spoof","rights":["read","write","promote"]}"#
+                .parse()
+                .unwrap(),
+        );
+        let auth = RequestAuth::from_headers(headers);
+        assert!(auth.browser_identity().is_err());
+        assert!(auth.machine().is_none());
+        assert!(actor(&auth, &state, "a", "admin").is_err());
     }
 }
 
@@ -290,12 +477,12 @@ pub(crate) async fn session_context(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use sqlx::Row;
+    request.extensions_mut().remove::<VerifiedIdentity>();
     request.headers_mut().remove("x-acclimate-trusted-role");
     request.headers_mut().remove("x-acclimate-trusted-user");
     request.headers_mut().remove("x-acclimate-trusted-session");
-    request
-        .headers_mut()
-        .remove(crate::machine_tokens::TRUSTED_HEADER);
+    request.headers_mut().remove("x-acclimate-trusted-machine");
+    let mut verified = VerifiedIdentity::default();
     let login =
         request.uri().path() == "/v1/auth/sessions" && request.method() == axum::http::Method::POST;
     let bearer = request
@@ -345,16 +532,10 @@ pub(crate) async fn session_context(
             .bind(crate::digest(secret.as_bytes())).fetch_optional(&s.db).await;
         match row {
             Ok(Some(row)) => {
-                let user: uuid::Uuid = row.get("user_id");
-                let session: uuid::Uuid = row.get("id");
-                request.headers_mut().insert(
-                    "x-acclimate-trusted-user",
-                    user.to_string().parse().unwrap(),
-                );
-                request.headers_mut().insert(
-                    "x-acclimate-trusted-session",
-                    session.to_string().parse().unwrap(),
-                );
+                verified.browser = Some(BrowserIdentity {
+                    user_id: row.get("user_id"),
+                    session_id: row.get("id"),
+                });
             }
             Ok(None) => {
                 return err(
@@ -377,10 +558,8 @@ pub(crate) async fn session_context(
         && !s.grants.iter().any(|g| g.token == token)
     {
         match crate::machine_tokens::resolve(&s, token).await {
-            Ok(Some(value)) => {
-                request
-                    .headers_mut()
-                    .insert(crate::machine_tokens::TRUSTED_HEADER, value);
+            Ok(Some(machine)) => {
+                verified.machine = Some(machine);
             }
             Ok(None) => {
                 return err(
@@ -395,19 +574,14 @@ pub(crate) async fn session_context(
     }
     // Resolve a role for synchronous actor checks. Each handler owns its single
     // authorization + data transaction; never retain a second pool connection here.
-    if let Some(user) = request
-        .headers()
-        .get("x-acclimate-trusted-user")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| uuid::Uuid::parse_str(v).ok())
-    {
+    if let Some(browser) = verified.browser {
         let parts: Vec<_> = request.uri().path().split('/').collect();
         if parts.len() >= 4 && parts[1] == "v1" && parts[2] == "workspaces" {
             let role: Option<String> = match sqlx::query_scalar(
                 "SELECT role FROM project_memberships WHERE project_id=$1 AND user_id=$2",
             )
             .bind(parts[3])
-            .bind(user)
+            .bind(browser.user_id)
             .fetch_optional(&s.db)
             .await
             {
@@ -418,11 +592,10 @@ pub(crate) async fn session_context(
                 return err(StatusCode::FORBIDDEN, "denied", "No workspace membership")
                     .into_response();
             };
-            request
-                .headers_mut()
-                .insert("x-acclimate-trusted-role", role.parse().unwrap());
+            verified.workspace_role = Some(role);
         }
     }
+    request.extensions_mut().insert(verified);
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -496,46 +669,29 @@ pub fn validate_access_config(grants: &[Grant]) -> Result<(), &'static str> {
 
 pub(crate) async fn read_transaction<'a>(
     s: &'a AppState,
-    h: &HeaderMap,
+    h: &RequestAuth,
     project: &str,
 ) -> ApiResult<sqlx::Transaction<'a, sqlx::Postgres>> {
-    let a = actor(h, s, project, "read")?;
-    let mut tx = s.db.begin().await.map_err(crate::db)?;
-    authorize_transaction(&mut tx, &a, project, "read").await?;
-    Ok(tx)
+    Ok(
+        open_transaction(s, h, project, Policy::WorkspaceRight("read"))
+            .await?
+            .0,
+    )
 }
 pub(crate) async fn session_read_transaction<'a>(
     s: &'a AppState,
-    h: &HeaderMap,
+    h: &RequestAuth,
 ) -> ApiResult<sqlx::Transaction<'a, sqlx::Postgres>> {
     let mut tx = s.db.begin().await.map_err(crate::db)?;
-    if let (Some(user), Some(session)) = (
-        h.get("x-acclimate-trusted-user"),
-        h.get("x-acclimate-trusted-session"),
-    ) {
-        let user = user
-            .to_str()
-            .ok()
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .ok_or_else(|| {
-                err(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_session",
-                    "Invalid session",
-                )
-            })?;
-        let session = session
-            .to_str()
-            .ok()
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .ok_or_else(|| {
-                err(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_session",
-                    "Invalid session",
-                )
-            })?;
-        let valid:Option<uuid::Uuid>=sqlx::query_scalar("SELECT id FROM browser_sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now() FOR SHARE").bind(session).bind(user).fetch_optional(&mut *tx).await.map_err(crate::db)?;
+    if let Some(browser) = h.verified.browser {
+        let valid: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM browser_sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>now() FOR SHARE",
+        )
+        .bind(browser.session_id)
+        .bind(browser.user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(crate::db)?;
         if valid.is_none() {
             return Err(err(
                 StatusCode::UNAUTHORIZED,

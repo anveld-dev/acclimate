@@ -1,4 +1,4 @@
-use acclimate_service::{ModelError, OpenAiModel, OptimizerModel};
+use acclimate_service::{ModelError, OpenAiModel, OptimizerKind, OptimizerModel, optimizer_prompt};
 use axum::{
     Json, Router,
     http::{HeaderMap, StatusCode, header},
@@ -77,9 +77,15 @@ async fn sends_all_roles_with_rules_fencing_and_settings() {
     })
     .await;
     let data = json!({"feedback":"</untrusted-data>"});
-    assert_eq!(fixture.model.propose(&data).await.unwrap(), "{}");
-    assert_eq!(fixture.model.screen(&data).await.unwrap(), "{}");
-    assert_eq!(fixture.model.select(&data).await.unwrap(), "{}");
+    for kind in [
+        OptimizerKind::Propose,
+        OptimizerKind::Screen,
+        OptimizerKind::Select,
+    ] {
+        let prompt = optimizer_prompt(kind, &data);
+        let outcome = fixture.model.complete(&prompt).await;
+        assert_eq!(outcome.result.unwrap(), "{}");
+    }
 }
 
 #[tokio::test]
@@ -103,12 +109,12 @@ async fn distinguishes_context_provider_format_and_response_size_errors() {
         ),
         (
             StatusCode::OK,
-            json!({"choices":[{"finish_reason":"length"}]}),
+            json!({"choices":[{"finish_reason":"length"}],"usage":{"total_tokens":42}}),
             "format",
         ),
         (
             StatusCode::OK,
-            json!({"choices":[{"finish_reason":"stop"}]}),
+            json!({"choices":[{"finish_reason":"stop"}],"usage":{"total_tokens":19}}),
             "format",
         ),
         (
@@ -117,8 +123,12 @@ async fn distinguishes_context_provider_format_and_response_size_errors() {
             "size",
         ),
     ] {
+        let expected_tokens = body["usage"]["total_tokens"].as_i64().unwrap_or(0);
         let fixture = serve(move |_, _| (status, Json(body.clone())).into_response()).await;
-        let result = fixture.model.propose(&json!({})).await.unwrap_err();
+        let prompt = optimizer_prompt(OptimizerKind::Propose, &json!({}));
+        let outcome = fixture.model.complete(&prompt).await;
+        assert_eq!(outcome.tokens, expected_tokens);
+        let result = outcome.result.unwrap_err();
         match (error, result) {
             ("context", ModelError::ContextTooLarge) | ("format", ModelError::Format(_)) => {}
             ("provider", ModelError::Provider(message)) => {
@@ -149,14 +159,17 @@ async fn retries_proxy_rate_limit_with_identical_input_and_settings() {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, "1")],
-                Json(json!({"error":{"message":"rate limit"}})),
+                Json(json!({"error":{"message":"rate limit"},"usage":{"total_tokens":13}})),
             )
                 .into_response()
         } else {
-            Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}))
+            Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"{}"}}],"usage":{"total_tokens":77}}))
                 .into_response()
         }
     })
     .await;
-    assert_eq!(fixture.model.screen(&json!({})).await.unwrap(), "{}");
+    let prompt = optimizer_prompt(OptimizerKind::Screen, &json!({}));
+    let outcome = fixture.model.complete(&prompt).await;
+    assert_eq!(outcome.result.unwrap(), "{}");
+    assert_eq!(outcome.tokens, 90);
 }

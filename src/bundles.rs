@@ -66,7 +66,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::Response,
 };
 use chrono::{DateTime, Utc};
@@ -76,7 +76,7 @@ use uuid::Uuid;
 pub(crate) async fn create_bundle(
     State(s): State<AppState>,
     Path(project): Path<String>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &project, "write")?;
@@ -144,7 +144,7 @@ pub(crate) async fn create_bundle(
 pub(crate) async fn create_version(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &project, "write")?;
@@ -181,7 +181,7 @@ pub(crate) async fn create_version(
 pub(crate) async fn get_version(
     State(s): State<AppState>,
     Path((p, b, v)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
 ) -> ApiResult<Json<VersionMetadata>> {
     let mut tx =
         crate::integrations::content_transaction(&s, &h, &p, &b, None, Some(crate::path(&v)?))
@@ -192,7 +192,7 @@ pub(crate) async fn get_version(
 pub(crate) async fn get_payload(
     State(s): State<AppState>,
     Path((p, b, v)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
 ) -> ApiResult<Response> {
     let mut tx =
         crate::integrations::content_transaction(&s, &h, &p, &b, None, Some(crate::path(&v)?))
@@ -265,7 +265,7 @@ fn source_label(s: Option<String>) -> ApiResult<Option<String>> {
 pub(crate) async fn create_setup(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &p, "write")?;

@@ -19,7 +19,10 @@ pub mod executor;
 mod integrations;
 mod invitations;
 mod learning;
-pub use learning::optimizer::{ModelError, ModelFuture, OpenAiModel, OptimizerModel};
+pub use learning::optimizer::{
+    ModelError, ModelFuture, ModelOutcome, OpenAiModel, OptimizerKind, OptimizerModel,
+    OptimizerPrompt, optimizer_prompt,
+};
 pub use learning::worker::learning_worker;
 mod machine_tokens;
 pub mod mail;

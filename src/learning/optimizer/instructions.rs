@@ -1,4 +1,4 @@
-use super::Kind;
+use super::OptimizerKind;
 
 const PROPOSE_INSTRUCTION: &str = r#"You improve a harness: the instruction, skill and memory files that an agent runs with the policy model in setting. harness is the current version. feedback is its result on the evolve split: each case's input, passingCaseIds and failingCaseIds, empirical noiseBand, bestScore, meanTaskTokens, and five rollouts per case with score, passed, the gateway log and any reasons written by the judge. A case graded by exact match that failed also carries expected, the answer it required. A judged rollout is judged three times. Its score is the share of its criteria met across those judgments, and passed means at least two of them found every criterion met. history lists every earlier round in the current setting: its feedback summary, each candidate's changes, diagnosis, screen verdict and evolve result, and the selector's decision. regularization summarizes search state for the current setting: noiseBand, bestScore, incumbentMeanTaskTokens, costBudget, whether progress has stalled, untriedKinds (instruction, skill or memory), pruneCandidates (previously adopted kinds whose recent edits yielded no gain) and recent rejectedDirections. improvementMemory is described below.
 
@@ -27,11 +27,11 @@ const PROPOSE_FORMAT: &str = r#"Return JSON with exactly schemaVersion (2), rati
 const SCREEN_FORMAT: &str = r#"Return exactly {"samples":[{"sample":1,"verdict":"evaluate","reason":"…"}]}. Include each input sample exactly once. verdict is evaluate or skip. Reasons must be 1–1024 bytes after trimming."#;
 const SELECT_FORMAT: &str = r#"Return exactly {"decision":"adopt","sample":1,"reason":"…"} or {"decision":"keep","reason":"…"}. Adopt only a sample listed in candidates (admissible samples). The reason must be 1–1024 bytes after trimming."#;
 
-pub(super) fn system_text(kind: Kind) -> String {
+pub(super) fn system_text(kind: OptimizerKind) -> String {
     let (role, format) = match kind {
-        Kind::Propose => (PROPOSE_INSTRUCTION, PROPOSE_FORMAT),
-        Kind::Screen => (SCREEN_INSTRUCTION, SCREEN_FORMAT),
-        Kind::Select => (SELECT_INSTRUCTION, SELECT_FORMAT),
+        OptimizerKind::Propose => (PROPOSE_INSTRUCTION, PROPOSE_FORMAT),
+        OptimizerKind::Screen => (SCREEN_INSTRUCTION, SCREEN_FORMAT),
+        OptimizerKind::Select => (SELECT_INSTRUCTION, SELECT_FORMAT),
     };
     [role, EIGHT_RULES, format, FENCE_INSTRUCTION].join("\n\n")
 }

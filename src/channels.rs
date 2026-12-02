@@ -12,7 +12,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub(crate) async fn resolve(
     State(s): State<AppState>,
     Path((p, b, c)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
 ) -> ApiResult<Response> {
     let mut tx = crate::integrations::content_transaction(&s, &h, &p, &b, Some(&c), None).await?;
     if !valid_channel(&c) {
@@ -48,7 +48,7 @@ pub(crate) async fn resolve(
 pub(crate) async fn list_promotions(
     State(s): State<AppState>,
     Path((p, b, c)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Json<PromotionPage>> {
     let mut tx = crate::auth::read_transaction(&s, &h, &p).await?;
@@ -140,7 +140,7 @@ pub(crate) async fn list_promotions(
 pub(crate) async fn promote(
     State(s): State<AppState>,
     Path((p, b, c)): Path<(String, String, String)>,
-    h: HeaderMap,
+    h: crate::auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &p, "promote")?;

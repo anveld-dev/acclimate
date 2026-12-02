@@ -1,7 +1,7 @@
 use super::{
     Tx,
     evaluations::{CaseReport, Report, case_passes, mean_score, passed_rollouts},
-    history, memory, regularization,
+    memory, regularization,
 };
 use crate::{
     AppState, BundlePayload,
@@ -19,6 +19,7 @@ use std::{
 use uuid::Uuid;
 
 mod client;
+pub(super) mod context;
 mod instructions;
 pub use client::OpenAiModel;
 use instructions::system_text;
@@ -30,29 +31,14 @@ pub enum ModelError {
     Format(String),
 }
 
-// Scoped to a durable call so parser retries are charged to the same bundle.
-tokio::task_local! { static RESPONSE_TOKENS: std::cell::Cell<i64>; }
-
-pub type ModelFuture<'a> = Pin<Box<dyn Future<Output = Result<String, ModelError>> + Send + 'a>>;
-
-pub trait OptimizerModel: Send + Sync {
-    fn model(&self) -> &str;
-    fn reasoning_effort(&self) -> Option<&str> {
-        None
-    }
-    fn propose<'a>(&'a self, data: &'a Value) -> ModelFuture<'a>;
-    fn screen<'a>(&'a self, data: &'a Value) -> ModelFuture<'a>;
-    fn select<'a>(&'a self, data: &'a Value) -> ModelFuture<'a>;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizerKind {
     Propose,
     Screen,
     Select,
 }
 
-impl Kind {
+impl OptimizerKind {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Propose => "propose",
@@ -60,6 +46,57 @@ impl Kind {
             Self::Select => "select",
         }
     }
+}
+
+pub(super) type Kind = OptimizerKind;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizerPrompt {
+    pub system: String,
+    pub user: String,
+}
+
+pub fn optimizer_prompt(kind: OptimizerKind, data: &Value) -> OptimizerPrompt {
+    let escaped = data
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    OptimizerPrompt {
+        system: system_text(kind),
+        user: format!("<untrusted-data>\n{escaped}\n</untrusted-data>"),
+    }
+}
+
+#[derive(Debug)]
+pub struct ModelOutcome {
+    pub result: Result<String, ModelError>,
+    pub tokens: i64,
+}
+
+impl ModelOutcome {
+    pub fn ok(content: String, tokens: i64) -> Self {
+        Self {
+            result: Ok(content),
+            tokens,
+        }
+    }
+
+    pub fn err(error: ModelError, tokens: i64) -> Self {
+        Self {
+            result: Err(error),
+            tokens,
+        }
+    }
+}
+
+pub type ModelFuture<'a> = Pin<Box<dyn Future<Output = ModelOutcome> + Send + 'a>>;
+
+pub trait OptimizerModel: Send + Sync {
+    fn model(&self) -> &str;
+    fn reasoning_effort(&self) -> Option<&str> {
+        None
+    }
+    fn complete<'a>(&'a self, prompt: &'a OptimizerPrompt) -> ModelFuture<'a>;
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +270,10 @@ async fn render_feedback(
 struct Input {
     data: Value,
     parent: BundlePayload,
+    known_problem_ids: BTreeSet<String>,
+    evolve_case_ids: BTreeSet<String>,
+    candidate_samples: BTreeSet<i16>,
+    admissible_samples: BTreeSet<i16>,
 }
 
 async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx::Error> {
@@ -245,7 +286,8 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         .filter(|evaluation| evaluation.scored(round.evolve_revision))
         .ok_or_else(|| invariant("Missing scored incumbent"))?;
     let mut feedback = render_feedback(tx, round, &incumbent).await?;
-    let history = history::render_history(tx, round).await?;
+    let prior_rounds = context::load_prior_rounds(tx, round).await?;
+    let history = context::render_history_json(&prior_rounds);
     let memory = memory::render_memory(
         tx,
         &round.project_id,
@@ -253,8 +295,23 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         round.memory_revision,
     )
     .await?;
+    let known_problem_ids: BTreeSet<String> = memory["problems"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let evolve_case_ids: BTreeSet<String> = incumbent
+        .report
+        .cases
+        .iter()
+        .map(|case| case.case_id.clone())
+        .collect();
     let incumbent_score = incumbent.score.unwrap_or(0.0);
-    let lineage = load_lineage_rounds(tx, round).await?;
+    let lineage = context::lineage_rounds_for(&prior_rounds, round);
     let best_score = regularization::retained_best_score(
         &lineage,
         round.parent_version_id,
@@ -262,7 +319,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         incumbent_score,
     );
     let signals = regularization::compute_signals(
-        &history,
+        &prior_rounds,
         &parent.files,
         round.evolve_revision,
         incumbent_score,
@@ -271,6 +328,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         incumbent.mean_task_tokens,
     );
     let (passing_cases, failing_cases) = regularization::case_split(&incumbent.report);
+    let previously_passing: BTreeSet<&str> = passing_cases.iter().map(String::as_str).collect();
     feedback["noiseBand"] = json!(signals.noise_band);
     feedback["bestScore"] = json!(signals.best_score);
     feedback["passingCaseIds"] = json!(passing_cases);
@@ -280,17 +338,29 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         "history": history, "regularization": signals.to_json(), "improvementMemory": memory,
     });
     let status = match kind {
-        Kind::Propose => return Ok(Input { data, parent }),
+        Kind::Propose => {
+            return Ok(Input {
+                data,
+                parent,
+                known_problem_ids,
+                evolve_case_ids,
+                candidate_samples: BTreeSet::new(),
+                admissible_samples: BTreeSet::new(),
+            });
+        }
         Kind::Screen => "generated",
         Kind::Select => "evaluated",
     };
     let mut entries = Vec::new();
     let mut inadmissible_entries = Vec::new();
+    let mut candidate_samples = BTreeSet::new();
+    let mut admissible_samples = BTreeSet::new();
     for candidate in candidates(tx, round.id)
         .await?
         .into_iter()
         .filter(|c| c.status == status)
     {
+        candidate_samples.insert(candidate.sample);
         let mut entry = json!({
             "sample": candidate.sample, "rationale": candidate.rationale,
             "diagnosis": candidate.diagnosis, "changes": candidate.changes,
@@ -314,18 +384,13 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
             let mut evolve = evaluation.summary(true);
             evolve["fixed"] = json!(outcome.fixed);
             evolve["missed"] = json!(outcome.missed);
-            let previously_passing: BTreeSet<_> = incumbent
-                .report
-                .cases
-                .iter()
-                .filter(|case| case_passes(case))
-                .map(|case| &case.case_id)
-                .collect();
             let regressed: BTreeSet<_> = evaluation
                 .report
                 .cases
                 .iter()
-                .filter(|case| !case_passes(case) && previously_passing.contains(&case.case_id))
+                .filter(|case| {
+                    !case_passes(case) && previously_passing.contains(case.case_id.as_str())
+                })
                 .map(|case| &case.case_id)
                 .collect();
             let adm = regularization::admissibility(
@@ -346,6 +411,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
             entry["evolve"] = evolve;
             entry["screen"] = json!(candidate.screen);
             if adm.admissible {
+                admissible_samples.insert(candidate.sample);
                 entries.push(entry);
             } else {
                 inadmissible_entries.push(entry);
@@ -358,40 +424,14 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
     if matches!(kind, Kind::Select) && !inadmissible_entries.is_empty() {
         data["inadmissibleCandidates"] = json!(inadmissible_entries);
     }
-    Ok(Input { data, parent })
-}
-
-async fn load_lineage_rounds(
-    tx: &mut Tx<'_>,
-    round: &Pins,
-) -> Result<Vec<regularization::LineageRound>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT r.parent_version_id, r.adopted_version_id, r.channel_revision, r.decision, r.reverted,
-                (SELECT e.score FROM learning_evaluations e
-                 WHERE e.round_id=r.id AND e.role='incumbent' AND e.split='evolve' AND e.status='scored'
-                 LIMIT 1) AS incumbent_score,
-                (SELECT e.score FROM learning_evaluations e
-                 WHERE e.round_id=r.id AND e.role='candidate' AND e.split='evolve' AND e.status='scored'
-                   AND e.sample=r.adopted_sample
-                 LIMIT 1) AS adopted_score
-         FROM learning_rounds r
-         WHERE (r.project_id, r.bundle_id) = ($1, $2)
-           AND r.number < $3
-           AND r.setting = $4
-           AND r.task_revision = $5
-           AND r.runtime IS NOT DISTINCT FROM $6
-           AND r.channel = $7
-         ORDER BY r.number DESC",
-    )
-    .bind(&round.project_id)
-    .bind(round.bundle_id)
-    .bind(round.number)
-    .bind(&round.setting)
-    .bind(round.evolve_revision)
-    .bind(&round.runtime)
-    .bind(&round.channel)
-    .fetch_all(&mut **tx)
-    .await
+    Ok(Input {
+        data,
+        parent,
+        known_problem_ids,
+        evolve_case_ids,
+        candidate_samples,
+        admissible_samples,
+    })
 }
 
 pub(super) async fn enqueue_select_if_admissible(
@@ -399,10 +439,7 @@ pub(super) async fn enqueue_select_if_admissible(
     round: &Pins,
 ) -> Result<bool, sqlx::Error> {
     let input = render(tx, round, Kind::Select).await?;
-    let has_admissible = input.data["candidates"]
-        .as_array()
-        .is_some_and(|entries| !entries.is_empty());
-    if !has_admissible {
+    if input.admissible_samples.is_empty() {
         return Ok(false);
     }
     sqlx::query("INSERT INTO learning_optimizer_calls(round_id,kind,sample,input_digest) VALUES($1,$2,$3,$4)")
@@ -513,15 +550,14 @@ fn trim(text: &mut String, max: usize, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_diagnosis(diagnosis: &mut Diagnosis, data: &Value) -> Result<(), String> {
+fn validate_diagnosis(
+    diagnosis: &mut Diagnosis,
+    known_problem_ids: &BTreeSet<String>,
+    evolve_case_ids: &BTreeSet<String>,
+) -> Result<(), String> {
     match &mut diagnosis.problem {
         DiagnosisProblem::Id(id) => {
-            if !data["improvementMemory"]["problems"]
-                .as_array()
-                .expect("problem array")
-                .iter()
-                .any(|problem| problem["id"].as_str() == Some(id))
-            {
+            if !known_problem_ids.contains(id) {
                 return Err("Unknown problem ID".into());
             }
         }
@@ -534,13 +570,10 @@ fn validate_diagnosis(diagnosis: &mut Diagnosis, data: &Value) -> Result<(), Str
         .predicted
         .windows(2)
         .any(|pair| pair[0] == pair[1])
-        || diagnosis.predicted.iter().any(|id| {
-            !data["feedback"]["cases"]
-                .as_array()
-                .expect("feedback cases")
-                .iter()
-                .any(|case| case["caseId"].as_str() == Some(id))
-        })
+        || diagnosis
+            .predicted
+            .iter()
+            .any(|id| !evolve_case_ids.contains(id))
     {
         return Err("Prediction has duplicate or unknown case IDs".into());
     }
@@ -562,7 +595,11 @@ fn validate_proposal(
         files: proposal.files,
     };
     let candidate = reconstruct(&input.parent, &changes, target)?;
-    validate_diagnosis(&mut proposal.diagnosis, &input.data)?;
+    validate_diagnosis(
+        &mut proposal.diagnosis,
+        &input.known_problem_ids,
+        &input.evolve_case_ids,
+    )?;
     let changes = json!(changes);
     if has_nul(&changes) {
         return Err("Changes contain a NUL character".into());
@@ -621,24 +658,23 @@ async fn call_with_retry<T>(
     kind: Kind,
     data: &Value,
     validate: impl Fn(&str) -> Result<T, String>,
-) -> Result<T, ModelError> {
+) -> (Result<T, ModelError>, i64) {
     let mut retry_data = None;
+    let mut total_tokens: i64 = 0;
     loop {
-        let input = retry_data.as_ref().unwrap_or(data);
-        let result = match kind {
-            Kind::Propose => model.propose(input),
-            Kind::Screen => model.screen(input),
-            Kind::Select => model.select(input),
-        }
-        .await
-        .and_then(|content| validate(&content).map_err(ModelError::Format));
+        let prompt = optimizer_prompt(kind, retry_data.as_ref().unwrap_or(data));
+        let outcome = model.complete(&prompt).await;
+        total_tokens = total_tokens.saturating_add(outcome.tokens);
+        let result = outcome
+            .result
+            .and_then(|content| validate(&content).map_err(ModelError::Format));
         match result {
             Err(ModelError::Format(error)) if retry_data.is_none() => {
                 let mut retry = data.clone();
                 retry["parserError"] = json!(error);
                 retry_data = Some(retry);
             }
-            _ => return result,
+            _ => return (result, total_tokens),
         }
     }
 }
@@ -693,36 +729,32 @@ async fn request(
     kind: Kind,
     input: &Input,
     target: &str,
-) -> Result<CallOutput, ModelError> {
+) -> (Result<CallOutput, ModelError>, i64) {
     let data = &input.data;
     if matches!(kind, Kind::Propose) {
-        let (changes, candidate, diagnosis, rationale) =
-            call_with_retry(model, kind, data, |content| {
-                validate_proposal(content, input, target)
-            })
-            .await?;
-        return Ok(scan_proposal(
-            &input.parent,
-            changes,
-            candidate,
-            diagnosis,
-            rationale,
-        ));
+        let (result, tokens) = call_with_retry(model, kind, data, |content| {
+            validate_proposal(content, input, target)
+        })
+        .await;
+        return (
+            result.map(|(changes, candidate, diagnosis, rationale)| {
+                scan_proposal(&input.parent, changes, candidate, diagnosis, rationale)
+            }),
+            tokens,
+        );
     }
-    let samples = data["candidates"]
-        .as_array()
-        .expect("candidate array")
-        .iter()
-        .filter(|entry| !matches!(kind, Kind::Select) || entry["evolve"]["admissible"] == true)
-        .map(|entry| entry["sample"].as_i64().expect("sample number") as i16)
-        .collect();
-    let output = call_with_retry(model, kind, data, |content| match kind {
-        Kind::Screen => validate_screen(content, &samples).map(|output| json!(output)),
-        Kind::Select => validate_select(content, &samples).map(|output| json!(output)),
+    let samples = match kind {
+        Kind::Screen => &input.candidate_samples,
+        Kind::Select => &input.admissible_samples,
+        Kind::Propose => unreachable!(),
+    };
+    let (result, tokens) = call_with_retry(model, kind, data, |content| match kind {
+        Kind::Screen => validate_screen(content, samples).map(|output| json!(output)),
+        Kind::Select => validate_select(content, samples).map(|output| json!(output)),
         Kind::Propose => unreachable!(),
     })
-    .await?;
-    Ok(CallOutput::Clean(output))
+    .await;
+    (result.map(CallOutput::Clean), tokens)
 }
 
 pub(super) async fn run_call(s: &AppState, key: CallKey) -> Result<(), sqlx::Error> {
@@ -738,28 +770,24 @@ pub(super) async fn run_call(s: &AppState, key: CallKey) -> Result<(), sqlx::Err
     let target = round.target(&mut tx).await?;
     tx.commit().await?;
     let data = &input.data;
-    let mut tokens = 0;
-    let result = if digest(data) != input_digest
+    let (result, tokens) = if digest(data) != input_digest
         || round.history_digest.as_deref() != Some(&digest(&data["history"]))
         || round.memory_digest.as_deref() != Some(&digest(&data["improvementMemory"]))
     {
-        Err(ModelError::Provider("input drift".into()))
+        (Err(ModelError::Provider("input drift".into())), 0)
     } else if let Some(model) = &s.optimizer {
         if Some(model.model()) != round.optimizer_model.as_deref() {
-            Err(ModelError::Provider("model changed".into()))
+            (Err(ModelError::Provider("model changed".into())), 0)
         } else if model.reasoning_effort() != round.optimizer_reasoning_effort.as_deref() {
-            Err(ModelError::Provider("reasoning effort changed".into()))
+            (
+                Err(ModelError::Provider("reasoning effort changed".into())),
+                0,
+            )
         } else {
-            RESPONSE_TOKENS
-                .scope(std::cell::Cell::new(0), async {
-                    let result = request(model.as_ref(), key.kind, &input, &target).await;
-                    tokens = RESPONSE_TOKENS.with(|t| t.get());
-                    result
-                })
-                .await
+            request(model.as_ref(), key.kind, &input, &target).await
         }
     } else {
-        Err(ModelError::Provider("optimizer unavailable".into()))
+        (Err(ModelError::Provider("optimizer unavailable".into())), 0)
     };
     let (status, output, code, error) = match result {
         Ok(CallOutput::Clean(output)) => ("succeeded", Some(output), None, None),
@@ -805,19 +833,24 @@ pub(super) async fn run_call(s: &AppState, key: CallKey) -> Result<(), sqlx::Err
 mod tests {
     use super::*;
 
-    fn diagnosis_data() -> Value {
-        json!({"improvementMemory":{"problems":[{"id":"P1"}]},"feedback":{"cases":[{"caseId":"a"},{"caseId":"b"}]}})
+    fn known_problems() -> BTreeSet<String> {
+        BTreeSet::from(["P1".into()])
+    }
+
+    fn known_cases() -> BTreeSet<String> {
+        BTreeSet::from(["a".into(), "b".into()])
     }
 
     #[test]
     fn diagnosis_requires_exactly_one_known_problem_or_a_valid_new_cause() {
-        let data = diagnosis_data();
+        let problems = known_problems();
+        let cases = known_cases();
         for content in [
             r#"{"problem":{"id":"P1"},"predicted":[]}"#,
             r#"{"problem":{"new":" a  b "},"predicted":["b","a"]}"#,
         ] {
             let mut diagnosis = parse(content).unwrap();
-            validate_diagnosis(&mut diagnosis, &data).unwrap();
+            validate_diagnosis(&mut diagnosis, &problems, &cases).unwrap();
         }
         for content in [
             r#"{"problem":{"id":"P9"},"predicted":[]}"#,
@@ -828,19 +861,13 @@ mod tests {
             r#"{"problem":{"id":"P1"},"predicted":["outsider"]}"#,
             r#"{"problem":{"id":"P1"},"predicted":[],"extra":"secret"}"#,
         ] {
-            let error =
-                parse(content).and_then(|mut diagnosis| validate_diagnosis(&mut diagnosis, &data));
+            let error = parse(content)
+                .and_then(|mut diagnosis| validate_diagnosis(&mut diagnosis, &problems, &cases));
             assert!(error.is_err(), "{content}");
             assert!(!error.unwrap_err().contains("secret"));
         }
         let mut diagnosis = parse(r#"{"problem":{"id":"P1"},"predicted":[]}"#).unwrap();
-        assert!(
-            validate_diagnosis(
-                &mut diagnosis,
-                &json!({"improvementMemory":{"problems":[]}})
-            )
-            .is_err()
-        );
+        assert!(validate_diagnosis(&mut diagnosis, &BTreeSet::new(), &cases).is_err());
     }
 
     #[test]
@@ -884,8 +911,12 @@ mod tests {
     #[test]
     fn obsolete_or_extended_proposal_envelopes_are_invalid() {
         let input = Input {
-            data: diagnosis_data(),
+            data: json!({}),
             parent: serde_json::from_value(json!({"schemaVersion":1,"files":[{"kind":"instruction","path":"guide.md","text":"old"}]})).unwrap(),
+            known_problem_ids: known_problems(),
+            evolve_case_ids: known_cases(),
+            candidate_samples: BTreeSet::new(),
+            admissible_samples: BTreeSet::new(),
         };
         let mut proposal = json!({"schemaVersion":2,"rationale":"Reason","edits":[],
             "files":[{"op":"write","path":"guide.md","text":"new"}],"diagnosis":{"problem":{"id":"P1"},"predicted":["a"]}});

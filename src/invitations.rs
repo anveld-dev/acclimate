@@ -1,18 +1,20 @@
 //! Email addresses select invitation recipients; issuer + subject still identify accounts.
-use crate::{
-    ApiResult, AppState, auth, db, err,
-    workspaces::{audit, identity},
-};
+use crate::{ApiResult, AppState, auth, db, err, workspaces::audit};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
+
+const ADMIN_POLICY: auth::Policy = auth::Policy::BrowserAdmin {
+    membership_lock: true,
+    denied_message: "Browser administrator required",
+};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -49,35 +51,12 @@ fn unavailable() -> crate::ApiErr {
 fn item(row: &PgRow) -> Value {
     json!({"id":row.get::<Uuid,_>("id"),"email":row.get::<String,_>("email"),"role":row.get::<String,_>("role"),"status":row.get::<String,_>("status"),"deliveryStatus":row.get::<String,_>("delivery_status"),"expiresAt":row.get::<chrono::DateTime<chrono::Utc>,_>("expires_at"),"sentAt":row.get::<Option<chrono::DateTime<chrono::Utc>>,_>("sent_at")})
 }
-async fn admin(
-    s: &AppState,
-    h: &HeaderMap,
-    project: &str,
-) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
-    let a = auth::actor(h, s, project, "read")?;
-    if a.user_id.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "Browser administrator required",
-        ));
-    }
-    let mut tx = s.db.begin().await.map_err(db)?;
-    // Same lock order as ordinary membership changes and invitation acceptance.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("membership:{project}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, project, "admin").await?;
-    Ok(tx)
-}
 async fn list(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(project): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &project).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, ADMIN_POLICY).await?;
     let rows=sqlx::query("SELECT * FROM workspace_invitations WHERE project_id=$1 AND status='pending' ORDER BY created_at DESC LIMIT 200").bind(project).fetch_all(&mut *tx).await.map_err(db)?;
     Ok(Json(
         json!({"available":s.access.mail.is_some(),"items":rows.iter().map(item).collect::<Vec<_>>()}),
@@ -91,7 +70,7 @@ struct Invite {
 }
 async fn create(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(project): Path<String>,
     Json(v): Json<Invite>,
 ) -> ApiResult<Json<Value>> {
@@ -109,7 +88,7 @@ async fn create(
             "Invalid role",
         ));
     }
-    let mut tx = admin(&s, &h, &project).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, ADMIN_POLICY).await?;
     if s.access.mail.is_none() {
         return Err(unavailable());
     }
@@ -153,7 +132,7 @@ async fn create(
             "Revoke old invitations before sending more",
         ));
     }
-    let (user, _) = identity(&h)?;
+    let user = h.browser_identity()?.user_id;
     let row=sqlx::query("INSERT INTO workspace_invitations(id,project_id,email,role,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *").bind(Uuid::new_v4()).bind(&project).bind(email).bind(v.role).bind(user).fetch_one(&mut *tx).await.map_err(db)?;
     audit(&mut tx, &project, user, "console", "invitation:create").await?;
     tx.commit().await.map_err(db)?;
@@ -161,10 +140,10 @@ async fn create(
 }
 async fn revoke(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, invite)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let mut tx = admin(&s, &h, &project).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, ADMIN_POLICY).await?;
     let result=sqlx::query("UPDATE workspace_invitations SET status='revoked' WHERE project_id=$1 AND id=$2 AND status='pending'").bind(&project).bind(crate::path(&invite)?).execute(&mut *tx).await.map_err(db)?;
     if result.rows_affected() == 0 {
         return Err(missing());
@@ -172,7 +151,7 @@ async fn revoke(
     audit(
         &mut tx,
         &project,
-        identity(&h)?.0,
+        h.browser_identity()?.user_id,
         "console",
         "invitation:revoke",
     )
@@ -182,10 +161,10 @@ async fn revoke(
 }
 async fn resend(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path((project, invite)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = admin(&s, &h, &project).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &project, ADMIN_POLICY).await?;
     if s.access.mail.is_none() {
         return Err(unavailable());
     }
@@ -193,7 +172,7 @@ async fn resend(
     audit(
         &mut tx,
         &project,
-        identity(&h)?.0,
+        h.browser_identity()?.user_id,
         "console",
         "invitation:resend",
     )
@@ -224,11 +203,16 @@ async fn recipient(
 }
 async fn preview(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(invite): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = auth::session_read_transaction(&s, &h).await?;
-    let email = recipient(&mut tx, identity(&h)?.0, s.access.oidc_issuer()).await?;
+    let email = recipient(
+        &mut tx,
+        h.browser_identity()?.user_id,
+        s.access.oidc_issuer(),
+    )
+    .await?;
     let row=sqlx::query("SELECT i.*,p.name AS project_name FROM workspace_invitations i JOIN projects p ON p.id=i.project_id WHERE i.id=$1 AND i.email=$2").bind(crate::path(&invite)?).bind(email).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(missing)?;
     let mut value = item(&row);
     value["workspaceId"] = json!(row.get::<String, _>("project_id"));
@@ -237,12 +221,12 @@ async fn preview(
 }
 async fn accept(
     State(s): State<AppState>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     Path(invite): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let invite = crate::path(&invite)?;
     let mut tx = auth::session_read_transaction(&s, &h).await?;
-    let (user, _) = identity(&h)?;
+    let user = h.browser_identity()?.user_id;
     let email = recipient(&mut tx, user, s.access.oidc_issuer()).await?;
     let project: String =
         sqlx::query_scalar("SELECT project_id FROM workspace_invitations WHERE id=$1 AND email=$2")

@@ -1,4 +1,7 @@
-use super::evaluations::{Report, case_passes};
+use super::{
+    evaluations::{Report, case_passes},
+    optimizer::context::HistoryRound,
+};
 use crate::{BundleFile, proposal_edits::file_kind_for_path};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,10 +249,10 @@ fn candidate_kinds(
     kinds
 }
 
-/// Compute RRSI-inspired search regularization signals from same-setting history, lineage baseline
-/// and current incumbent evaluation.
+/// Compute RRSI-inspired search regularization signals from typed same-setting history, lineage
+/// baseline and current incumbent evaluation.
 pub(super) fn compute_signals(
-    history: &Value,
+    rounds: &[HistoryRound],
     harness_files: &[BundleFile],
     task_revision: i64,
     incumbent_score: f64,
@@ -259,14 +262,13 @@ pub(super) fn compute_signals(
 ) -> Signals {
     let delta = noise_band(incumbent_report);
     let declared = declared_kind_map(harness_files);
-    let rounds = history.as_array().map(Vec::as_slice).unwrap_or(&[]);
 
     // Track score trajectory over completed rounds on the current task revision.
     let mut trajectory: Vec<f64> = Vec::new();
     for round in rounds {
-        if round["evolveRevision"].as_i64() == Some(task_revision)
-            && round["state"].as_str() == Some("completed")
-            && let Some(inc) = round["incumbent"]["score"].as_f64()
+        if round.evolve_revision == task_revision
+            && round.state == "completed"
+            && let Some(inc) = round.incumbent.as_ref().and_then(|e| e.score)
         {
             trajectory.push(inc);
         }
@@ -278,7 +280,7 @@ pub(super) fn compute_signals(
     let completed_indices: Vec<usize> = rounds
         .iter()
         .enumerate()
-        .filter_map(|(idx, round)| (round["state"].as_str() == Some("completed")).then_some(idx))
+        .filter_map(|(idx, round)| (round.state == "completed").then_some(idx))
         .collect();
     let recent_completed: BTreeSet<usize> = completed_indices
         .iter()
@@ -293,25 +295,46 @@ pub(super) fn compute_signals(
     let mut rejected: Vec<Value> = Vec::new();
 
     for (idx, round) in rounds.iter().enumerate() {
-        let round_num = round["round"].as_i64().unwrap_or(0);
-        let inc_score = round["incumbent"]["score"].as_f64();
-        let inc_tokens = round["incumbent"]["meanTaskTokens"].as_f64();
-        let decision = round["decision"].as_str();
-        let round_reason = round["reason"].as_str();
+        let round_num = i64::from(round.number);
+        let inc_score = round.incumbent.as_ref().and_then(|e| e.score);
+        let inc_tokens = round.incumbent.as_ref().and_then(|e| e.mean_task_tokens);
+        let inc_delta = round.incumbent.as_ref().map_or(0.0, |e| e.noise_band);
+        let decision = round.decision.as_deref();
+        let round_reason = round.reason.as_deref();
         let adopted_sample = if decision == Some("adopted") {
-            round["selection"]["sample"].as_i64()
+            round.selection_sample()
         } else {
             None
         };
-        let Some(cands) = round["candidates"].as_array() else {
-            continue;
-        };
-        for cand in cands {
-            let sample = cand["sample"].as_i64().unwrap_or(0);
-            let status = cand["status"].as_str().unwrap_or("");
-            let kinds = candidate_kinds(&cand["changes"], &declared);
-            let cand_score = cand["evolve"]["score"].as_f64();
-            let cand_tokens = cand["evolve"]["meanTaskTokens"].as_f64();
+        let round_best = inc_score.map(|is| {
+            let prefix_lineage: Vec<LineageRound> = rounds[..idx]
+                .iter()
+                .rev()
+                .filter(|prev| {
+                    prev.evolve_revision == round.evolve_revision
+                        && prev.runtime == round.runtime
+                        && prev.channel == round.channel
+                })
+                .map(HistoryRound::to_lineage_round)
+                .collect();
+            retained_best_score(
+                &prefix_lineage,
+                round.parent_version_id,
+                round.channel_revision,
+                is,
+            )
+        });
+
+        for cand in &round.candidates {
+            let sample = i64::from(cand.sample);
+            let status = cand.status.as_str();
+            let kinds = cand
+                .changes
+                .as_ref()
+                .map(|c| candidate_kinds(c, &declared))
+                .unwrap_or_default();
+            let cand_score = cand.evolve.as_ref().and_then(|e| e.score);
+            let cand_tokens = cand.evolve.as_ref().and_then(|e| e.mean_task_tokens);
             let is_adopted = adopted_sample == Some(sample);
 
             if let (Some(cs), Some(is)) = (cand_score, inc_score) {
@@ -341,20 +364,25 @@ pub(super) fn compute_signals(
                     (Some(cs), Some(is)) => Some(cs - is),
                     _ => None,
                 };
-                let cost_exceeded = match (inc_tokens, cand_tokens, ds) {
-                    (Some(inc), Some(cand), Some(d)) if inc >= 0.0 && cand >= 0.0 => {
-                        (cand - inc) > allowed_token_increase(inc, d) + EPS
+                let guardrail_reason = match (cand_score, inc_score, round_best) {
+                    (Some(cs), Some(is), Some(best)) => {
+                        admissibility(is, best, cs, inc_delta, inc_tokens, cand_tokens)
+                            .guardrail_reason
                     }
-                    _ => false,
+                    _ => None,
                 };
                 let reason = if status == "screened_out" {
-                    cand["screen"]["reason"].clone()
-                } else if cost_exceeded {
-                    json!("token-cost-exceeded")
+                    cand.screen
+                        .as_ref()
+                        .and_then(|s| s.get("reason"))
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else if let Some(guardrail) = guardrail_reason {
+                    json!(guardrail)
                 } else if decision == Some("adopted") {
                     json!("not-selected")
-                } else if !round["selection"]["reason"].is_null() {
-                    round["selection"]["reason"].clone()
+                } else if let Some(sel_reason) = round.selection_reason() {
+                    sel_reason.clone()
                 } else if round_reason == Some("no-admissible-candidates") {
                     json!("below-noise-floor")
                 } else {
@@ -365,7 +393,7 @@ pub(super) fn compute_signals(
                     "sample": sample,
                     "status": status,
                     "kinds": kinds.into_iter().collect::<Vec<_>>(),
-                    "rationale": cand["rationale"],
+                    "rationale": cand.rationale,
                     "deltaScore": ds,
                     "reason": reason,
                 }));
@@ -412,7 +440,10 @@ pub(super) fn compute_signals(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::learning::evaluations::CaseReport;
+    use crate::learning::{
+        evaluations::CaseReport,
+        optimizer::context::{HistoryCandidate, HistoryEvaluation},
+    };
 
     fn report_from(rows: &[(&str, &[f64])]) -> Report {
         Report {
@@ -573,91 +604,173 @@ mod tests {
             },
         ];
 
-        let history = json!([
-            {
-                "round": 1,
-                "state": "completed",
-                "decision": "adopted",
-                "evolveRevision": 1,
-                "incumbent": {"score": 0.4, "meanTaskTokens": 3000.0},
-                "selection": {"decision": "adopt", "sample": 1, "reason": "Winner rationale."},
-                "candidates": [
-                    {
-                        "sample": 1, "status": "evaluated", "rationale": "Add instruction rule.",
-                        "changes": {"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "x"}]},
-                        "evolve": {"score": 0.5, "meanTaskTokens": 3100.0}
-                    },
-                    {
-                        "sample": 2, "status": "evaluated", "rationale": "Try different phrasing.",
-                        "changes": {"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "y"}]},
-                        "evolve": {"score": 0.45, "meanTaskTokens": 3050.0}
-                    }
-                ]
-            },
-            {
-                "round": 2,
-                "state": "completed",
-                "decision": "kept",
-                "reason": "no-admissible-candidates",
-                "evolveRevision": 1,
-                "incumbent": {"score": 0.5, "meanTaskTokens": 3100.0},
-                "selection": null,
-                "candidates": [
-                    {
-                        "sample": 1, "status": "evaluated", "rationale": "Bloated memory note.",
-                        "changes": {"edits": [], "files": [{"op": "write", "path": "notes.md", "text": "z"}]},
-                        "evolve": {"score": 0.5, "meanTaskTokens": 4500.0}
-                    }
-                ]
-            },
-            {
-                "round": 3,
-                "state": "completed",
-                "decision": "kept",
-                "reason": "channel-moved",
-                "evolveRevision": 1,
-                "incumbent": {"score": 0.5, "meanTaskTokens": 3100.0},
-                "selection": {"decision": "adopt", "sample": 1, "reason": "Would have adopted."},
-                "candidates": [
-                    {
-                        "sample": 1, "status": "evaluated", "rationale": "Ignored channel-moved.",
-                        "changes": {"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "m"}]},
-                        "evolve": {"score": 0.55, "meanTaskTokens": 3100.0}
-                    }
-                ]
-            },
-            {
-                "round": 4,
-                "state": "completed",
-                "decision": "kept",
-                "reason": "selector-kept",
-                "evolveRevision": 1,
-                "incumbent": {"score": 0.5, "meanTaskTokens": 3100.0},
-                "selection": {"decision": "keep", "reason": "Still flat."},
-                "candidates": [
-                    {
-                        "sample": 1, "status": "screened_out", "rationale": "Hardcoded case.",
-                        "changes": {"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "w"}]},
-                        "screen": {"verdict": "skip", "reason": "Hard-codes case."}
-                    }
-                ]
-            }
-        ]);
+        let v0 = Uuid::from_u128(10);
+        let v1 = Uuid::from_u128(11);
+        let eval = |score: f64, tokens: f64, nb: f64| HistoryEvaluation {
+            score: Some(score),
+            mean_task_tokens: Some(tokens),
+            noise_band: nb,
+            summary: json!({"score": score, "meanTaskTokens": tokens, "cases": []}),
+        };
+        let make_round = |number,
+                          decision: Option<&str>,
+                          reason: Option<&str>,
+                          parent,
+                          adopted,
+                          adopted_sample,
+                          rev,
+                          selection,
+                          inc,
+                          candidates| HistoryRound {
+            number,
+            state: "completed".into(),
+            decision: decision.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+            parent_version_id: parent,
+            adopted_version_id: adopted,
+            adopted_sample,
+            channel: "learning".into(),
+            channel_revision: rev,
+            reverted: false,
+            setting: json!({}),
+            evolve_revision: 1,
+            runtime: None,
+            optimizer_model: None,
+            optimizer_reasoning_effort: None,
+            selection,
+            incumbent: Some(inc),
+            candidates,
+        };
+        let make_cand =
+            |sample, status: &str, rationale: &str, path: &str, screen, evolve| HistoryCandidate {
+                sample,
+                status: status.into(),
+                drop_reason: None,
+                rationale: Some(rationale.into()),
+                diagnosis: None,
+                changes: Some(
+                    json!({"edits": [], "files": [{"op": "write", "path": path, "text": "x"}]}),
+                ),
+                screen,
+                evolve,
+            };
+
+        let history = vec![
+            make_round(
+                1,
+                Some("adopted"),
+                None,
+                v0,
+                Some(v1),
+                Some(1),
+                1,
+                Some(json!({"decision": "adopt", "sample": 1, "reason": "Winner rationale."})),
+                eval(0.4, 3000.0, 0.02),
+                vec![
+                    make_cand(
+                        1,
+                        "evaluated",
+                        "Add instruction rule.",
+                        "AGENTS.md",
+                        None,
+                        Some(eval(0.5, 3100.0, 0.02)),
+                    ),
+                    make_cand(
+                        2,
+                        "evaluated",
+                        "Try different phrasing.",
+                        "AGENTS.md",
+                        None,
+                        Some(eval(0.45, 3050.0, 0.02)),
+                    ),
+                    make_cand(
+                        3,
+                        "evaluated",
+                        "Regressing instruction.",
+                        "AGENTS.md",
+                        None,
+                        Some(eval(0.30, 3000.0, 0.02)),
+                    ),
+                ],
+            ),
+            make_round(
+                2,
+                Some("kept"),
+                Some("no-admissible-candidates"),
+                v1,
+                None,
+                None,
+                2,
+                None,
+                eval(0.5, 3100.0, 0.0),
+                vec![make_cand(
+                    1,
+                    "evaluated",
+                    "Bloated memory note.",
+                    "notes.md",
+                    None,
+                    Some(eval(0.5, 4500.0, 0.0)),
+                )],
+            ),
+            make_round(
+                3,
+                Some("kept"),
+                Some("channel-moved"),
+                v1,
+                None,
+                None,
+                2,
+                Some(json!({"decision": "adopt", "sample": 1, "reason": "Would have adopted."})),
+                eval(0.5, 3100.0, 0.0),
+                vec![make_cand(
+                    1,
+                    "evaluated",
+                    "Ignored channel-moved.",
+                    "AGENTS.md",
+                    None,
+                    Some(eval(0.55, 3100.0, 0.0)),
+                )],
+            ),
+            make_round(
+                4,
+                Some("kept"),
+                Some("selector-kept"),
+                v1,
+                None,
+                None,
+                2,
+                Some(json!({"decision": "keep", "reason": "Still flat."})),
+                eval(0.5, 3100.0, 0.0),
+                vec![make_cand(
+                    1,
+                    "screened_out",
+                    "Hardcoded case.",
+                    "AGENTS.md",
+                    Some(json!({"verdict": "skip", "reason": "Hard-codes case."})),
+                    None,
+                )],
+            ),
+        ];
         let signals = compute_signals(&history, &harness, 1, 0.5, 0.5, &report, Some(3100.0));
         assert_eq!(signals.best_score, 0.5);
         assert!(signals.stalled);
         // notes.md has declared kind "memory", so only "skill" remains untried.
         assert_eq!(signals.untried_kinds, ["skill"]);
         assert!(signals.prune_candidates.is_empty());
-        // Channel-moved round is excluded; 3 rejected directions remain.
-        assert_eq!(signals.rejected_directions.len(), 3);
-        // Losing sibling in adopted round does NOT inherit "Winner rationale.".
+        // Channel-moved round is excluded; 4 rejected directions remain.
+        assert_eq!(signals.rejected_directions.len(), 4);
+        // Admissible losing sibling in adopted round does NOT inherit "Winner rationale.".
         assert_eq!(signals.rejected_directions[0]["reason"], "not-selected");
-        // Bloated candidate in no-admissible-candidates round surfaces token-cost-exceeded.
+        // Inadmissible below-noise-floor sibling in adopted round is labeled below-noise-floor, not not-selected.
         assert_eq!(
             signals.rejected_directions[1]["reason"],
+            "below-noise-floor"
+        );
+        // Bloated candidate in no-admissible-candidates round surfaces token-cost-exceeded.
+        assert_eq!(
+            signals.rejected_directions[2]["reason"],
             "token-cost-exceeded"
         );
-        assert_eq!(signals.rejected_directions[2]["status"], "screened_out");
+        assert_eq!(signals.rejected_directions[3]["status"], "screened_out");
     }
 }

@@ -3,7 +3,15 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::types::Json as DbJson;
 
+pub(crate) mod queue;
+
 pub(super) const PASS_COUNT: usize = 3;
+
+#[derive(FromRow)]
+pub(super) struct Measurement {
+    pub score: f64,
+    pub report: DbJson<Report>,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -143,4 +151,197 @@ pub(super) fn passed_rollouts(case: &CaseReport) -> usize {
 
 pub(super) fn case_passes(case: &CaseReport) -> bool {
     passed_rollouts(case) >= PASS_COUNT
+}
+
+struct NewEvaluation<'a> {
+    round: Uuid,
+    role: &'a str,
+    split: &'a str,
+    version: Uuid,
+    digest: &'a str,
+    evolve_revision: Option<i64>,
+    sample: Option<i16>,
+}
+
+async fn insert_evaluation(tx: &mut Tx<'_>, eval: NewEvaluation<'_>) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO learning_evaluations(id,round_id,role,split,version_id,digest,evolve_revision,sample)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(id)
+        .bind(eval.round)
+        .bind(eval.role)
+        .bind(eval.split)
+        .bind(eval.version)
+        .bind(eval.digest)
+        .bind(eval.evolve_revision)
+        .bind(eval.sample)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id)
+}
+
+/// Only original rollout measurements supply a score. A previous copy resolves to the
+/// same original measurement because the digest, task revision and runtime must match.
+async fn reuse_score(tx: &mut Tx<'_>, evaluation: Uuid) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("WITH measurement AS (
+        SELECT e.report,e.score,e.mean_task_tokens FROM learning_evaluations dest
+        JOIN learning_rounds current ON current.id=dest.round_id
+        JOIN learning_rounds previous ON (previous.project_id,previous.bundle_id)=(current.project_id,current.bundle_id)
+            AND previous.number<current.number AND previous.task_revision=current.task_revision
+            AND previous.runtime=current.runtime
+        JOIN learning_evaluations e ON e.round_id=previous.id AND e.digest=dest.digest AND e.split=dest.split
+        WHERE dest.id=$1 AND e.status='scored' AND e.measurement='initial'
+          AND EXISTS(SELECT FROM learning_rollouts l WHERE l.evaluation_id=e.id AND l.status='scored')
+        ORDER BY previous.number DESC,e.created_at DESC,e.id LIMIT 1
+    ) UPDATE learning_evaluations dest SET status='scored',report=m.report,score=m.score,mean_task_tokens=m.mean_task_tokens,started_at=now()
+      FROM measurement m WHERE dest.id=$1")
+        .bind(evaluation)
+        .execute(&mut **tx)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Insert an incumbent evolve evaluation, reusing an identical prior measurement when eligible or
+/// queueing fresh rollouts otherwise. Returns whether the score was reused.
+pub(super) async fn queue_or_reuse_incumbent(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    version: Uuid,
+    digest: &str,
+    evolve_revision: i64,
+) -> Result<bool, sqlx::Error> {
+    let id = insert_evaluation(
+        tx,
+        NewEvaluation {
+            round,
+            role: "incumbent",
+            split: "evolve",
+            version,
+            digest,
+            evolve_revision: Some(evolve_revision),
+            sample: None,
+        },
+    )
+    .await?;
+    if reuse_score(tx, id).await? {
+        Ok(true)
+    } else {
+        queue::queue_evaluation(tx, id).await?;
+        Ok(false)
+    }
+}
+
+/// Insert a candidate evolve evaluation and immediately queue its rollouts.
+pub(super) async fn queue_candidate(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    version: Uuid,
+    digest: &str,
+    evolve_revision: i64,
+    sample: i16,
+) -> Result<Uuid, sqlx::Error> {
+    let id = insert_evaluation(
+        tx,
+        NewEvaluation {
+            round,
+            role: "candidate",
+            split: "evolve",
+            version,
+            digest,
+            evolve_revision: Some(evolve_revision),
+            sample: Some(sample),
+        },
+    )
+    .await?;
+    queue::queue_evaluation(tx, id).await?;
+    Ok(id)
+}
+
+/// Insert a retained held-out evaluation, optionally reusing an identical prior measurement.
+pub(super) async fn queue_retained(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    version: Uuid,
+    digest: &str,
+    allow_reuse: bool,
+) -> Result<Uuid, sqlx::Error> {
+    let id = insert_evaluation(
+        tx,
+        NewEvaluation {
+            round,
+            role: "retained",
+            split: "held_out",
+            version,
+            digest,
+            evolve_revision: None,
+            sample: None,
+        },
+    )
+    .await?;
+    if !allow_reuse || !reuse_score(tx, id).await? {
+        queue::queue_evaluation(tx, id).await?;
+    }
+    Ok(id)
+}
+
+/// Ensure a follow-up held-out measurement (`baseline-parent`, `confirm-parent`, `confirm-adoption`)
+/// is scored, retrying a failed measurement or queueing a fresh one if absent.
+pub(super) async fn ensure_measurement(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    version: Uuid,
+    kind: &str,
+) -> Result<Option<Measurement>, sqlx::Error> {
+    let existing: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,status FROM learning_evaluations WHERE round_id=$1 AND measurement=$2 AND role='retained'",
+    )
+    .bind(round)
+    .bind(kind)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match existing {
+        Some((id, status)) if status == "scored" => Ok(Some(
+            sqlx::query_as("SELECT score,report FROM learning_evaluations WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?,
+        )),
+        Some((id, status)) if status == "failed" => {
+            sqlx::query("UPDATE learning_rollouts SET status='queued',attempts=0,error_code=NULL,error_message=NULL,lease_token_hash=NULL WHERE evaluation_id=$1 AND status IN ('failed','cancelled')")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE learning_evaluations SET measurement_retries=measurement_retries+1,status='running',error=NULL,started_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            Ok(None)
+        }
+        Some(_) => Ok(None),
+        None => {
+            let id: Uuid = sqlx::query_scalar("INSERT INTO learning_evaluations(id,round_id,role,split,version_id,digest,measurement) SELECT gen_random_uuid(),$1,'retained','held_out',id,digest,$2 FROM versions WHERE id=$3 RETURNING id")
+                .bind(round)
+                .bind(kind)
+                .bind(version)
+                .fetch_one(&mut **tx)
+                .await?;
+            queue::queue_evaluation(tx, id).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Cancel open follow-up (`measurement <> 'initial'`) held-out evaluations and their active rollouts.
+pub(super) async fn cancel_follow_up_measurements(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("WITH cancelled AS (UPDATE learning_evaluations SET status='cancelled',error=COALESCE($2,error) WHERE round_id=$1 AND measurement<>'initial' AND status IN ('queued','running') RETURNING id)
+        UPDATE learning_rollouts SET status='cancelled',lease_token_hash=NULL WHERE evaluation_id IN (SELECT id FROM cancelled) AND status IN ('queued','running','grading')")
+        .bind(round)
+        .bind(error)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }

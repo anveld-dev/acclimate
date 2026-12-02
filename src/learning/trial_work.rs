@@ -148,7 +148,7 @@ type RoutePath = Path<(String, String, String)>;
 pub(super) async fn try_task(
     State(s): State<AppState>,
     Path((p, b, id)): RoutePath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let b = path(&b)?;
     let (mut tx, a) = actor_tx(&s, &h, &p, "write").await?;
@@ -210,7 +210,7 @@ pub(super) async fn try_task(
 pub(super) async fn read(
     State(s): State<AppState>,
     Path((p, b, id)): RoutePath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let (b, id) = (path(&b)?, path(&id)?);
     let (mut tx, a) = actor_tx(&s, &h, &p, "read").await?;
@@ -231,7 +231,7 @@ pub(super) async fn read(
 pub(super) async fn import_status(
     State(s): State<AppState>,
     Path((p, b, id)): RoutePath,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> Reply {
     let (mut tx, actor) = actor_tx(&s, &h, &p, "read").await?;
     let doc=sqlx::query_scalar("SELECT jsonb_build_object('importId',id,'rows',row_count,'converted',converted_rows,'setAsideCount',set_aside_rows,'setAside',CASE WHEN $4 THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('row',row_number,'source',i.source,'reason',reason) ORDER BY row_number),'[]') FROM learning_task_import_rows WHERE import_id=i.id AND status='set-aside') ELSE '[]'::jsonb END,'message',failure,'pending',row_count-converted_rows-set_aside_rows,'status',CASE WHEN failure IS NOT NULL THEN 'failed' WHEN row_count=converted_rows+set_aside_rows THEN 'completed' ELSE 'pending' END) FROM learning_task_imports i WHERE (project_id,bundle_id,id)=($1,$2,$3)").bind(p).bind(path(&b)?).bind(path(&id)?).bind(actor.user_id.is_some()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(||missing("Import not found"))?;

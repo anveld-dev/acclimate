@@ -8,22 +8,26 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
-pub(crate) const TRUSTED_HEADER: &str = "x-acclimate-trusted-machine";
 const PREFIX: &str = "acm_";
 const DEFAULT_DAYS: i64 = 90;
 const MAX_DAYS: i64 = 365;
 const MAX_OVERLAP_SECONDS: i64 = 7 * 86_400;
 const MAX_ACTIVE_PER_WORKSPACE: i64 = 100;
+
+const ADMIN_POLICY: auth::Policy = auth::Policy::BrowserAdmin {
+    membership_lock: false,
+    denied_message: "Workspace administrator required",
+};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -43,8 +47,8 @@ pub(crate) fn is_machine_token(token: &str) -> bool {
     token.starts_with(PREFIX) && token.len() <= 256
 }
 
-/// Resolved by the session middleware after it strips any caller-supplied copy.
-#[derive(Serialize, Deserialize)]
+/// Resolved by the session middleware into the typed `VerifiedIdentity` request extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Trusted {
     pub(crate) id: Uuid,
     pub(crate) project_id: String,
@@ -52,11 +56,7 @@ pub(crate) struct Trusted {
     pub(crate) rights: Vec<String>,
 }
 
-pub(crate) fn trusted(h: &HeaderMap) -> Option<Trusted> {
-    serde_json::from_slice(h.get(TRUSTED_HEADER)?.as_bytes()).ok()
-}
-
-pub(crate) async fn resolve(s: &AppState, token: &str) -> ApiResult<Option<HeaderValue>> {
+pub(crate) async fn resolve(s: &AppState, token: &str) -> ApiResult<Option<Trusted>> {
     let Some(row) = sqlx::query(
         "SELECT id,project_id,principal_id,rights,last_used_at>now()-interval '60 seconds' AS fresh
          FROM machine_tokens WHERE secret_hash=$1 AND revoked_at IS NULL AND expires_at>now()",
@@ -74,37 +74,16 @@ pub(crate) async fn resolve(s: &AppState, token: &str) -> ApiResult<Option<Heade
         sqlx::query("UPDATE machine_tokens SET last_used_at=now() WHERE id=$1 AND (last_used_at IS NULL OR last_used_at<=now()-interval '60 seconds')")
             .bind(id).execute(&s.db).await.map_err(db)?;
     }
-    let trusted = Trusted {
+    Ok(Some(Trusted {
         id,
         project_id: row.get("project_id"),
         principal_id: row.get("principal_id"),
         rights: row.get("rights"),
-    };
-    let value = serde_json::to_string(&trusted).map_err(db)?;
-    Ok(Some(HeaderValue::from_str(&value).map_err(db)?))
+    }))
 }
 
 fn invalid(message: &str) -> crate::ApiErr {
     err(StatusCode::BAD_REQUEST, "invalid_content", message)
-}
-
-/// Token administration is a browser workspace-admin action, never a machine one.
-async fn admin<'a>(
-    s: &'a AppState,
-    h: &HeaderMap,
-    project: &str,
-) -> ApiResult<(sqlx::Transaction<'a, sqlx::Postgres>, auth::Actor)> {
-    let a = auth::actor(h, s, project, "read")?;
-    if a.user_id.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "denied",
-            "Workspace administrator required",
-        ));
-    }
-    let mut tx = s.db.begin().await.map_err(db)?;
-    auth::authorize_transaction(&mut tx, &a, project, "admin").await?;
-    Ok((tx, a))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -262,7 +241,7 @@ async fn event(
 async fn issue(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<axum::response::Response> {
     let q: Issue = serde_json::from_slice(&body).map_err(|_| invalid("Malformed request"))?;
@@ -284,7 +263,7 @@ async fn issue(
     if !valid_reason(&q.reason) {
         return Err(invalid("Reason must be nonempty and at most 1024 bytes"));
     }
-    let (mut tx, a) = admin(&s, &h, &p).await?;
+    let (mut tx, a) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
     let (row, secret) = insert(&mut tx, &p, &q.name, &rights, days, &a.principal, None).await?;
     let id: Uuid = row.get("id");
     event(
@@ -307,9 +286,9 @@ async fn issue(
 async fn list(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> ApiResult<axum::response::Response> {
-    let (mut tx, _) = admin(&s, &h, &p).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
     let rows = sqlx::query(
         "SELECT * FROM machine_tokens WHERE project_id=$1 ORDER BY created_at DESC,id DESC LIMIT 200",
     )
@@ -327,9 +306,9 @@ async fn list(
 async fn events(
     State(s): State<AppState>,
     Path(p): Path<String>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
 ) -> ApiResult<axum::response::Response> {
-    let (mut tx, _) = admin(&s, &h, &p).await?;
+    let (mut tx, _) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
     let rows = sqlx::query(
         "SELECT e.*,t.name FROM machine_token_events e JOIN machine_tokens t ON (t.project_id,t.id)=(e.project_id,e.token_id)
          WHERE e.project_id=$1 ORDER BY e.id DESC LIMIT 200",
@@ -385,7 +364,7 @@ struct Revoke {
 async fn revoke(
     State(s): State<AppState>,
     Path((p, id)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<axum::response::Response> {
     let q: Revoke = serde_json::from_slice(&body).map_err(|_| invalid("Malformed request"))?;
@@ -394,7 +373,7 @@ async fn revoke(
             "Revocation reason must be nonempty and at most 1024 bytes",
         ));
     }
-    let (mut tx, a) = admin(&s, &h, &p).await?;
+    let (mut tx, a) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
     let row = locked(&mut tx, &p, &id).await?;
     // Revocation is idempotent; the first reason is retained.
     if row.get::<Option<DateTime<Utc>>, _>("revoked_at").is_some() {
@@ -434,7 +413,7 @@ struct Rotate {
 async fn rotate(
     State(s): State<AppState>,
     Path((p, id)): Path<(String, String)>,
-    h: HeaderMap,
+    h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<axum::response::Response> {
     let q: Rotate = if body.is_empty() {
@@ -457,7 +436,7 @@ async fn rotate(
     if !valid_reason(&q.reason) {
         return Err(invalid("Reason must be nonempty and at most 1024 bytes"));
     }
-    let (mut tx, a) = admin(&s, &h, &p).await?;
+    let (mut tx, a) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
     let previous = locked(&mut tx, &p, &id).await?;
     let previous_id: Uuid = previous.get("id");
     let active: bool = sqlx::query_scalar(
@@ -550,21 +529,5 @@ mod tests {
         assert_eq!(secret.len(), PREFIX.len() + 64);
         assert_ne!(secret, new_secret());
         assert!(!is_machine_token("aci_integration"));
-    }
-
-    #[test]
-    fn trusted_header_round_trips() {
-        let mut h = HeaderMap::new();
-        let value = serde_json::to_string(&Trusted {
-            id: Uuid::nil(),
-            project_id: "p".into(),
-            principal_id: "machine:ci".into(),
-            rights: vec!["read".into()],
-        })
-        .unwrap();
-        h.insert(TRUSTED_HEADER, HeaderValue::from_str(&value).unwrap());
-        let parsed = trusted(&h).unwrap();
-        assert_eq!(parsed.principal_id, "machine:ci");
-        assert_eq!(parsed.rights, vec!["read".to_string()]);
     }
 }

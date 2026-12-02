@@ -40,7 +40,7 @@ pub async fn queue_evaluation(
     Ok(count)
 }
 
-pub(crate) async fn settle_round(
+pub(in crate::learning) async fn settle_round(
     tx: &mut Transaction<'_, Postgres>,
     round: Uuid,
 ) -> Result<(), sqlx::Error> {

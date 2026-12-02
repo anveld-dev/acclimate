@@ -241,7 +241,7 @@ pub(super) struct MemoryQuery {
 pub(super) async fn get(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
-    headers: HeaderMap,
+    headers: auth::RequestAuth,
     query: Result<Query<MemoryQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Reply {
     let Query(query) = query.map_err(|_| invalid("Invalid memory revision"))?;

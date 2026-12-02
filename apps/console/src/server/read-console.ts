@@ -1,9 +1,5 @@
-import {
-  requestEnvironment,
-  bundleEnvironment,
-  storeSelection,
-  type BundleScope,
-} from './selection';
+import type { BundleScope } from './selection';
+import { releaseOperationPath } from '../lib/content-operation';
 import { createServerFn } from '@tanstack/react-start';
 import { setResponseHeader } from '@tanstack/react-start/server';
 
@@ -11,6 +7,7 @@ export const readConsole = createServerFn({ method: 'GET' })
   .validator((input: { scope: BundleScope }) => input)
   .handler(async ({ data }) => {
     setResponseHeader('Cache-Control', 'private, no-store');
+    const { requestEnvironment, bundleEnvironment, storeSelection } = await import('./selection');
     const { readChannel } = await import('./channel');
     const env = bundleEnvironment(await requestEnvironment(), data.scope);
     const state = await readChannel(env);
@@ -22,6 +19,7 @@ export const readStoredVersion = createServerFn({ method: 'GET' })
   .validator((input: { versionId: string; scope: BundleScope }) => input)
   .handler(async ({ data }) => {
     setResponseHeader('Cache-Control', 'private, no-store');
+    const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { readVersion } = await import('./release-history');
     return readVersion(bundleEnvironment(await requestEnvironment(), data.scope), data);
   });
@@ -30,6 +28,7 @@ export const readReleaseHistory = createServerFn({ method: 'GET' })
   .validator((input: { beforeRevision: string; scope: BundleScope }) => input)
   .handler(async ({ data }) => {
     setResponseHeader('Cache-Control', 'private, no-store');
+    const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { readHistory } = await import('./release-history');
     return readHistory(bundleEnvironment(await requestEnvironment(), data.scope), data);
   });
@@ -39,14 +38,23 @@ export const runReleaseOperation = createServerFn({ method: 'POST' })
   .validator((input: { scope: BundleScope; key: string; body: string }) => input)
   .handler(async ({ data }) => {
     setResponseHeader('Cache-Control', 'private, no-store');
+    const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { exactOperation } = await import('./exact-operation');
     const { ApiError } = await import('@anveld/acclimate-sdk');
     try {
       const env = bundleEnvironment(await requestEnvironment(), data.scope);
       if (env.CONSOLE_ALLOW_EDITS !== 'true')
-        return { ok: false as const, message: 'Editing is disabled.', uncertain: false };
+        return {
+          ok: false as const,
+          closed: false as const,
+          message: 'Editing is disabled.',
+          uncertain: false,
+        };
       const body = JSON.parse(data.body);
       if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
         typeof body.versionId !== 'string' ||
         typeof body.expectedRevision !== 'string' ||
         typeof body.unevaluatedReason !== 'string' ||
@@ -56,8 +64,13 @@ export const runReleaseOperation = createServerFn({ method: 'POST' })
           (k) => !['versionId', 'expectedRevision', 'unevaluatedReason'].includes(k),
         )
       )
-        return { ok: false as const, message: 'Invalid release request.', uncertain: false };
-      const root = `/v1/workspaces/${encodeURIComponent(data.scope.workspaceId)}/bundles/${encodeURIComponent(data.scope.bundleId)}/channels/${encodeURIComponent(data.scope.channel)}/releases`;
+        return {
+          ok: false as const,
+          closed: false as const,
+          message: 'Invalid release request.',
+          uncertain: false,
+        };
+      const root = releaseOperationPath(data.scope);
       const promotion = await exactOperation<import('@anveld/acclimate-sdk').Release>(env, {
         workspaceId: data.scope.workspaceId,
         operationPath: root,
@@ -66,15 +79,24 @@ export const runReleaseOperation = createServerFn({ method: 'POST' })
       });
       return { ok: true as const, promotion };
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.code === 'operation_closed')
+        return {
+          ok: false as const,
+          closed: true as const,
+          message: 'Operation closed. Review a new restore request.',
+          uncertain: false,
+        };
       if (error instanceof ApiError && error.status === 409 && error.code === 'revision_conflict')
         return {
           ok: false as const,
+          closed: false as const,
           message: 'The release changed since you opened this restore.',
           revisionChanged: true as const,
           uncertain: false,
         };
       return {
         ok: false as const,
+        closed: false as const,
         message: 'The release could not be confirmed. Reconcile or retry this exact operation.',
         // This endpoint also handles replay; an authorization denial cannot settle an earlier write.
         uncertain: true,
@@ -85,10 +107,11 @@ export const reconcileReleaseOperation = createServerFn({ method: 'POST' })
   .validator((input: { scope: BundleScope; key: string; close?: boolean }) => input)
   .handler(async ({ data }) => {
     setResponseHeader('Cache-Control', 'private, no-store');
+    const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { lookupOperation, closeOperation } = await import('./exact-operation');
     try {
       const env = bundleEnvironment(await requestEnvironment(), data.scope);
-      const operationPath = `/v1/workspaces/${encodeURIComponent(data.scope.workspaceId)}/bundles/${encodeURIComponent(data.scope.bundleId)}/channels/${encodeURIComponent(data.scope.channel)}/releases`;
+      const operationPath = releaseOperationPath(data.scope);
       const operation = await (data.close ? closeOperation : lookupOperation)(env, {
         workspaceId: data.scope.workspaceId,
         operationPath,

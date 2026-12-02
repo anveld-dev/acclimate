@@ -39,7 +39,7 @@ import {
   readCredentialRecovery,
   saveCredentialRecovery,
   type CredentialRecovery,
-} from '../server/credential-recovery';
+} from '../lib/credential-recovery';
 import { readConnections, runConnectionCommand } from '../server/integration-actions';
 import type {
   ConnectionCommand,

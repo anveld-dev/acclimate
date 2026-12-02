@@ -2,7 +2,7 @@ import { ReceiptTime } from './receipt-time';
 import { StatusBadge } from './status-badge';
 import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
 import { useRouter, useRouterState } from '@tanstack/react-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, GitCommitHorizontal } from 'lucide-react';
 import { ChangeRecordDetails } from './change-record-details';
 import { SyntaxCode } from './syntax-code';
@@ -23,14 +23,7 @@ import { VersionInspector } from './version-inspector';
 import { consoleDestination } from './console-link';
 import { CopyButton } from './copy-button';
 import { bundleHref, releaseRevision } from '../navigation';
-import {
-  freezePendingExact,
-  loadPending,
-  resolvePending,
-  forgetPending,
-  type PendingScope,
-  type PendingOperation,
-} from '../lib/pending-operation';
+import { useOperationRecovery } from './use-operation-recovery';
 import { matchesRelease } from '../lib/release-search';
 import { restoreRequest } from '../lib/content-operation';
 import {
@@ -43,11 +36,14 @@ import type { ConsoleState } from '../server/channel';
 export function BundleReleases({ state }: { state: Extract<ConsoleState, { status: 'ready' }> }) {
   const router = useRouter();
   const restoreReturnRef = useRef<HTMLElement | null>(null);
-  const scope = {
-    workspaceId: state.workspaceId,
-    bundleId: state.bundleId,
-    channel: state.channel,
-  };
+  const scope = useMemo(
+    () => ({
+      workspaceId: state.workspaceId,
+      bundleId: state.bundleId,
+      channel: state.channel,
+    }),
+    [state.workspaceId, state.bundleId, state.channel],
+  );
   const [hydrated, setHydrated] = useState(false);
   useEffect(() => setHydrated(true), []);
   const [page, setPage] = useState(state.history);
@@ -87,7 +83,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
     return () => {
       ignore = true;
     };
-  }, [fragment, linkedRelease, page, state.workspaceId, state.bundleId, state.channel]);
+  }, [fragment, linkedRelease, page, scope]);
   useEffect(() => {
     if (linkedRelease && fragment === '#revision-' + linkedRelease.revision) {
       document.getElementById(fragment.slice(1))?.focus();
@@ -131,22 +127,25 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
   const [staleReview, setStaleReview] = useState('');
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const recoveryScope: PendingScope = {
-    owner: 'releases',
-    actorScope: state.actorScope,
-    serviceIdentity: state.serviceIdentity,
-    workspaceId: state.workspaceId,
-    bundleId: state.bundleId,
-    channel: state.channel,
-  };
-  const [operation, setOperation] = useState<PendingOperation | null>(null);
-  useEffect(() => {
-    try {
-      setOperation(loadPending(sessionStorage, recoveryScope));
-    } catch {
-      setError('Recovery storage unavailable. Enable session storage before restoring.');
-    }
-  }, [state.actorScope, state.serviceIdentity, state.workspaceId, state.bundleId, state.channel]);
+  const {
+    operation,
+    submit: submitOperation,
+    reconcile: reconcileOperation,
+    forget: forgetOperation,
+  } = useOperationRecovery(
+    {
+      owner: 'releases',
+      actorScope: state.actorScope,
+      serviceIdentity: state.serviceIdentity,
+      workspaceId: state.workspaceId,
+      bundleId: state.bundleId,
+      channel: state.channel,
+    },
+    {
+      onStorageUnavailable: () =>
+        setError('Recovery storage unavailable. Enable session storage before restoring.'),
+    },
+  );
 
   async function loadMore() {
     if (!page.nextBeforeRevision || loading) return;
@@ -180,33 +179,40 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
     setError('');
     setStatus('');
     try {
-      const result = await reconcileReleaseOperation({
-        data: { scope, key: operation.key, close },
+      const outcome = await reconcileOperation(async (pending) => {
+        const result = await reconcileReleaseOperation({
+          data: { scope, key: pending.key, close },
+        });
+        if (!result.ok) return { status: 'failed', message: result.message };
+        if (result.operation.status === 'committed')
+          return { status: 'committed', value: result.operation };
+        if (result.operation.status === 'closed') return { status: 'closed' };
+        return { status: 'not_observed' };
       });
-      if (!result.ok) setError(result.message);
-      else if (result.operation.status !== 'not_observed') {
-        resolvePending(sessionStorage, recoveryScope);
-        setOperation(null);
+      if (!outcome) return;
+      if (outcome.status === 'committed' || outcome.status === 'closed') {
         setTarget(null);
         setReason('');
-        setStatus(
-          result.operation.status === 'committed'
+        const text =
+          outcome.status === 'committed'
             ? 'Restore confirmed.'
-            : 'Operation closed. Review a new restore request.',
-        );
-        if (result.operation.status === 'committed') toast.success('Restore confirmed.');
-        else toast.success('Operation closed. Review a new restore request.');
+            : 'Operation closed. Review a new restore request.';
+        setStatus(text);
+        toast.success(text);
         await router.invalidate().catch(() => {
           setError(
             'The operation is confirmed, but release history could not refresh. Reload this page.',
           );
         });
-      } else
+      } else if (outcome.status === 'not_observed') {
         setError(
           'No result observed. Execution remains uncertain. Check again or review recovery details.',
         );
-    } catch {
-      setError('Recovery outcome unknown. Keep this operation pending.');
+      } else if (outcome.status === 'failed') {
+        setError(outcome.message);
+      } else {
+        setError('Recovery outcome unknown. Keep this operation pending.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -218,58 +224,55 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
     setError('');
     setStatus('');
     try {
-      let frozen = operation ? loadPending(sessionStorage, recoveryScope) : null;
-      const replayingUncertain = Boolean(operation);
-      if (operation && !frozen?.body) {
-        setOperation(frozen || { ...operation, body: undefined });
-        setError('Submitted text was forgotten or expired. Reconcile or close this operation.');
-        return;
-      }
-      if (!frozen) {
-        const wire = restoreRequest(
-          { versionId: target!.versionId, expectedRevision: target!.reviewedRevision, reason },
-          scope,
-        );
-        frozen = freezePendingExact(sessionStorage, recoveryScope, wire.operationPath, wire.body);
-        setOperation(frozen);
-      }
-      if (!frozen.body) {
-        setError(
-          'Submitted text is unavailable. Reconcile or close this operation before a new restore.',
-        );
-        return;
-      }
-      const result = await runReleaseOperation({
-        data: { scope, key: frozen.key, body: frozen.body },
+      const outcome = await submitOperation({
+        prepare: () =>
+          restoreRequest(
+            { versionId: target!.versionId, expectedRevision: target!.reviewedRevision, reason },
+            scope,
+          ),
+        send: async (frozen) => {
+          const result = await runReleaseOperation({
+            data: { scope, key: frozen.key, body: frozen.body },
+          });
+          if (result.ok) return { status: 'committed', value: result.promotion };
+          if (result.closed) return { status: 'closed', message: result.message };
+          return {
+            status: 'rejected',
+            message: result.message,
+            uncertain: result.uncertain,
+            details: 'revisionChanged' in result && result.revisionChanged ? true : undefined,
+          };
+        },
       });
-      if (!result.ok) {
-        setError(result.message);
-        if (!replayingUncertain && !result.uncertain) {
-          resolvePending(sessionStorage, recoveryScope);
-          setOperation(null);
-          if ('revisionChanged' in result && result.revisionChanged) setStaleReview(result.message);
-        }
-      } else {
-        toast.success(`Restored as revision ${result.promotion.revision}`);
-        setStatus(`Restored as revision ${result.promotion.revision}.`);
-        resolvePending(sessionStorage, recoveryScope);
-        setOperation(null);
+      if (outcome.status === 'body_unavailable') {
+        setError('Submitted text was forgotten or expired. Reconcile or close this operation.');
+      } else if (outcome.status === 'committed') {
+        toast.success(`Restored as revision ${outcome.value.revision}`);
+        setStatus(`Restored as revision ${outcome.value.revision}.`);
         setTarget(null);
         setReason('');
         await router.invalidate().catch(() => {
           setError('Restore confirmed, but release history could not refresh. Reload this page.');
         });
+      } else if (outcome.status === 'closed') {
+        const text = outcome.message || 'Operation closed. Review a new restore request.';
+        toast.success(text);
+        setStatus(text);
+        setTarget(null);
+        setReason('');
+        await router.invalidate().catch(() => {
+          setError(
+            'The operation is confirmed, but release history could not refresh. Reload this page.',
+          );
+        });
+      } else if (outcome.status === 'rejected') {
+        setError(outcome.message);
+        if (outcome.cleared && outcome.details) setStaleReview(outcome.message);
+      } else {
+        setError(
+          'The restore could not be confirmed. Resolve this operation before another restore.',
+        );
       }
-    } catch {
-      // A failed text-storage write can still leave unresolved metadata. Keep it visible.
-      try {
-        setOperation(loadPending(sessionStorage, recoveryScope));
-      } catch {
-        // The storage error remains visible and no new request can bypass freezing.
-      }
-      setError(
-        'The restore could not be confirmed. Resolve this operation before another restore.',
-      );
     } finally {
       setSubmitting(false);
     }
@@ -359,9 +362,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
                   disabled={submitting}
                   variant="outline"
                   onClick={() => {
-                    try {
-                      setOperation(forgetPending(sessionStorage, recoveryScope));
-                    } catch {
+                    if (!forgetOperation()) {
                       setError(
                         'Submitted text could not be forgotten. The restore remains unresolved.',
                       );

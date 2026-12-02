@@ -1,8 +1,9 @@
 import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import { ApiError, validatePayload } from '@anveld/acclimate-sdk';
-import { exactOperation } from './exact-operation';
-import { setupRequest } from '../lib/content-operation';
+import { closeOperation, exactOperation, lookupOperation } from './exact-operation';
+import { setupOperationPath, setupRequest } from '../lib/content-operation';
+import { isOperationKey, MAX_OPERATION_BYTES } from '../lib/pending-operation';
 import type { BundleSetup, CompatibilityTarget, BundlePayload } from '@anveld/acclimate-sdk';
 import {
   actorScope,
@@ -10,8 +11,43 @@ import {
   requireSession,
   SessionRequiredError,
   scopedEnvironment,
+  type BundleScope,
   type Environment,
 } from './selection';
+
+const COMPATIBILITY_TARGETS = new Set<string>(['generic', 'codex', 'claude', 'pi', 'cursor']);
+const SETUP_BODY_KEYS = new Set([
+  'name',
+  'channel',
+  'origin',
+  'payload',
+  'compatibilityTarget',
+  'reason',
+]);
+
+export type SetupStructuredInput = {
+  workspaceId: string;
+  compatibilityTarget?: CompatibilityTarget;
+  name: string;
+  channel: string;
+  origin: 'created' | 'imported';
+  payload?: BundlePayload;
+  key: string;
+};
+
+export type SetupFrozenInput = {
+  workspaceId: string;
+  key: string;
+  body: string;
+};
+
+export type SetupInput = SetupStructuredInput | SetupFrozenInput;
+
+export type SetupReconcileOutcome =
+  | { status: 'committed'; selection: BundleScope }
+  | { status: 'closed' }
+  | { status: 'not_observed' };
+
 export function setupClient(env: Environment, fetcher: typeof fetch = fetch) {
   requireSession(env);
   return consoleClient(env, fetcher);
@@ -76,59 +112,130 @@ export async function listSetup(
     };
   }
 }
+
+function validateSetupBody(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Invalid setup request.');
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !SETUP_BODY_KEYS.has(key)))
+    throw new Error('Invalid setup request.');
+  if (typeof record.channel !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(record.channel))
+    throw new Error('Use a channel name with letters, numbers, hyphens or underscores.');
+  if (
+    typeof record.name !== 'string' ||
+    !record.name.trim() ||
+    record.name.length > 200 ||
+    /[\x00-\x1f\x7f]/.test(record.name)
+  )
+    throw new Error('Invalid setup request.');
+  if (record.origin !== 'created' && record.origin !== 'imported')
+    throw new Error('Invalid origin.');
+  if (
+    record.compatibilityTarget !== undefined &&
+    (typeof record.compatibilityTarget !== 'string' ||
+      !COMPATIBILITY_TARGETS.has(record.compatibilityTarget))
+  )
+    throw new Error('Invalid setup request.');
+  if (
+    typeof record.reason !== 'string' ||
+    !record.reason.trim() ||
+    record.reason.length > 1100
+  )
+    throw new Error('Invalid setup request.');
+  validatePayload(record.payload);
+}
+
 export async function createSetup(
   env: Environment,
-  input: {
-    workspaceId: string;
-    compatibilityTarget?: CompatibilityTarget;
-    name: string;
-    channel: string;
-    origin: 'created' | 'imported';
-    payload?: BundlePayload;
-    key: string;
-  },
+  input: SetupInput,
   fetcher: typeof fetch = fetch,
 ) {
-  let body: ReturnType<typeof setupRequest>;
+  let scoped: Environment;
+  let exactBody: string;
   try {
     setupClient(env, fetcher);
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.channel))
-      throw new Error('Use a channel name with letters, numbers, hyphens or underscores.');
     if (env.CONSOLE_ALLOW_EDITS !== 'true') throw new Error('Editing is disabled.');
-    if (
-      !input.name.trim() ||
-      input.name.length > 200 ||
-      /[\x00-\x1f\x7f]/.test(input.name) ||
-      !/^[a-f0-9-]{36}$/i.test(input.key)
-    )
-      throw new Error('Invalid setup request.');
-    if (!['created', 'imported'].includes(input.origin)) throw new Error('Invalid origin.');
-    body = setupRequest(input);
-    validatePayload(body.payload);
+    if (!isOperationKey(input.key)) throw new Error('Invalid setup request.');
+    scoped = scopedEnvironment(env, { workspaceId: input.workspaceId });
+    if ('body' in input) {
+      if (
+        typeof input.body !== 'string' ||
+        new TextEncoder().encode(input.body).length > MAX_OPERATION_BYTES
+      )
+        throw new Error('Invalid setup request.');
+      validateSetupBody(JSON.parse(input.body));
+      exactBody = input.body;
+    } else {
+      const request = setupRequest(input);
+      validateSetupBody(request);
+      exactBody = JSON.stringify(request);
+    }
   } catch (error) {
     throw new SetupValidationError(
       error instanceof Error ? error.message : 'Invalid setup request.',
     );
   }
   return exactOperation<BundleSetup>(
-    scopedEnvironment(env, { workspaceId: input.workspaceId }),
+    scoped,
     {
       workspaceId: input.workspaceId,
       key: input.key,
-      operationPath: `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/bundle-setups`,
-      body: JSON.stringify(body),
+      operationPath: setupOperationPath(input.workspaceId),
+      body: exactBody,
     },
     fetcher,
   );
 }
 
+export async function reconcileSetupOperation(
+  env: Environment,
+  input: { workspaceId: string; key: string; close?: boolean },
+  fetcher: typeof fetch = fetch,
+): Promise<SetupReconcileOutcome> {
+  const scoped = scopedEnvironment(env, { workspaceId: input.workspaceId });
+  const operationPath = setupOperationPath(input.workspaceId);
+  const operation = await (input.close ? closeOperation : lookupOperation)(
+    scoped,
+    { workspaceId: input.workspaceId, key: input.key, operationPath },
+    fetcher,
+  );
+  if (
+    operation.status === 'committed' &&
+    operation.result &&
+    typeof operation.result === 'object' &&
+    'bundle' in operation.result &&
+    typeof operation.result.bundle?.id === 'string' &&
+    typeof operation.result.resolution?.channel === 'string'
+  ) {
+    return {
+      status: 'committed',
+      selection: {
+        workspaceId: input.workspaceId,
+        bundleId: operation.result.bundle.id,
+        channel: operation.result.resolution.channel,
+      },
+    };
+  }
+  if (operation.status === 'closed') return { status: 'closed' };
+  return { status: 'not_observed' };
+}
+
 export class SetupValidationError extends Error {}
 export function setupFailure(error: unknown) {
+  if (error instanceof ApiError && error.status === 409 && error.code === 'operation_closed') {
+    return {
+      ok: false as const,
+      closed: true as const,
+      message: 'Earlier operation closed. Review a new creation.',
+      uncertain: false,
+    };
+  }
   const definitive =
     error instanceof SetupValidationError ||
     (error instanceof ApiError && [400, 413, 422].includes(error.status));
   return {
     ok: false as const,
+    closed: false as const,
     message: error instanceof SetupValidationError ? error.message : setupError(error),
     uncertain: !definitive,
   };

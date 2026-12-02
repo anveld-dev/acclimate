@@ -6,7 +6,7 @@ import {
   credentialRecoveryKey,
   readCredentialRecovery,
   saveCredentialRecovery,
-} from '../src/server/credential-recovery';
+} from '../src/lib/credential-recovery';
 const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const original = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const key = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';

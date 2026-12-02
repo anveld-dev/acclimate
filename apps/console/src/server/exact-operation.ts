@@ -1,4 +1,9 @@
-import { validateOperationTarget } from '../lib/operation-target';
+import {
+  isOperationKey,
+  MAX_OPERATION_BYTES,
+  validateOperationTarget,
+} from '../lib/pending-operation';
+import { setupOperationPath } from '../lib/content-operation';
 import { createHash } from 'node:crypto';
 import { ApiError } from '@anveld/acclimate-sdk';
 import { requireSession, type Environment } from './selection';
@@ -24,9 +29,8 @@ function canonical(env: Environment, workspaceId: string, path: string) {
     channel: env.CONSOLE_CHANNEL,
   });
 }
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function validateKey(key: string) {
-  if (!UUID.test(key)) throw Error('Invalid operation ID.');
+  if (!isOperationKey(key)) throw Error('Invalid operation ID.');
 }
 function edits(env: Environment) {
   if (env.CONSOLE_ALLOW_EDITS !== 'true')
@@ -72,11 +76,7 @@ export async function lookupOperation(
   fetcher: typeof fetch = fetch,
 ): Promise<OperationOutcome> {
   validateKey(input.key);
-  canonical(
-    env,
-    input.workspaceId,
-    input.operationPath || `/v1/workspaces/${input.workspaceId}/bundle-setups`,
-  );
+  canonical(env, input.workspaceId, input.operationPath || setupOperationPath(input.workspaceId));
   return request(
     env,
     `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/operations/${encodeURIComponent(input.key)}${input.operationPath ? `?operationPath=${encodeURIComponent(input.operationPath)}` : ''}`,
@@ -93,11 +93,7 @@ export async function closeOperation(
 ): Promise<OperationOutcome> {
   edits(env);
   validateKey(input.key);
-  canonical(
-    env,
-    input.workspaceId,
-    input.operationPath || `/v1/workspaces/${input.workspaceId}/bundle-setups`,
-  );
+  canonical(env, input.workspaceId, input.operationPath || setupOperationPath(input.workspaceId));
   return request(
     env,
     `/v1/workspaces/${encodeURIComponent(input.workspaceId)}/operations/${encodeURIComponent(input.key)}/close`,
@@ -115,9 +111,9 @@ export async function exactOperation<T>(
   edits(env);
   canonical(env, input.workspaceId, input.operationPath);
   if (
-    !/^[a-f0-9-]{36}$/i.test(input.key) ||
+    !isOperationKey(input.key) ||
     typeof input.body !== 'string' ||
-    new TextEncoder().encode(input.body).length > 2 * 1024 * 1024
+    new TextEncoder().encode(input.body).length > MAX_OPERATION_BYTES
   )
     throw Error('Invalid frozen request.');
   JSON.parse(input.body);

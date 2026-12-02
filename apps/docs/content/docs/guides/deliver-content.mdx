@@ -79,9 +79,9 @@ The IDs, job input, agent call and result storage are your application's. Send `
 
 Clean up only after the job has stopped and its result is saved. For background work, keep the prepared object and call `cleanup()` when the job stops.
 
-To run an exact version instead of the channel's current one, pass `versionId` (`version_id` in Python) in place of `channel`.
+To run an exact version instead of the channel's current one, pass `versionId` (`version_id` in Python) in place of `channel`. In TypeScript, pass `materialize: false` if your agent only reads `systemPrompt` or `instructions` in memory and does not need staged files on disk.
 
-`createAcclimate().job()` (`Acclimate.from_env().job()` in Python) finds a bundle by name and pins its released version. It does not work with a connection. It needs a machine token with read, and sends no start receipts. See Jobs in the [TypeScript SDK](/docs/reference/typescript-sdk#jobs) and [Python SDK](/docs/reference/python-sdk#jobs) references, and [Support agent](/docs/tutorials/support-agent) for an application built on it.
+`createAcclimate().job()` (`Acclimate.from_env().job()` in Python) finds a bundle by name and pins its released version. In TypeScript, you can also pass `connectionId` to `createAcclimate()` and `reporter`, `offline` or `maxCacheBytes` to `job()`. In Python, `Acclimate.from_env().job()` uses a workspace machine token with read and sends no start receipts. See Jobs in the [TypeScript SDK](/docs/reference/typescript-sdk#jobs) and [Python SDK](/docs/reference/python-sdk#jobs) references, and [Support agent](/docs/tutorials/support-agent) for an application built on it.
 
 ## Serve jobs from a long-running service
 

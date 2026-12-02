@@ -18,7 +18,7 @@ import { AcclimateClient } from '@anveld/acclimate-sdk';
 import { prepare } from '@anveld/acclimate-claude-plugin';
 import { claudeSessionOptions } from '@anveld/acclimate-claude-plugin/native';
 
-const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', reporter });
+const delivery = await client.prepare({ workspaceId, bundleId, channel: 'stable', materialize: false, reporter });
 const prepared = await prepare(delivery); // or prepare(verifiedVersion) from resolveAndCache
 const abortController = new AbortController();
 try {

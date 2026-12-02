@@ -1,14 +1,9 @@
 import { Codex } from '@openai/codex-sdk';
 import { resolve } from 'node:path';
-import { AcclimateClient, defaultCacheDir, resolveAndCache } from '@anveld/acclimate-sdk';
+import { AcclimateClient } from '@anveld/acclimate-sdk';
 import { prepare } from '@anveld/acclimate-codex-plugin';
 import { withNativeSessionInputs } from './native-session-lifetime.js';
-import {
-  optionalReceipts,
-  observeOptional,
-  observeStartOnce,
-  settleOptional,
-} from './optional-receipts.js';
+import { optionalReceipts, observeStartOnce, settleOptional } from './optional-receipts.js';
 
 if (!process.argv.includes('--live'))
   throw new Error('Pass --live to request a paid Luna session.');
@@ -39,20 +34,15 @@ const client = new AcclimateClient({
   scope,
   connectionId,
 });
-const verified = await resolveAndCache(
-  client,
-  {
-    workspaceId,
-    bundleId,
-    channel: process.env.ACCLIMATE_CHANNEL ?? 'stable',
-  },
-  {
-    reporter,
-    cacheDir: resolve(process.env.ACCLIMATE_CACHE ?? (await defaultCacheDir())),
-  },
-);
-const prepared = await prepare(verified);
-observeOptional(() => reporter?.reportPrepared(verified));
+const delivery = await client.prepare({
+  workspaceId,
+  bundleId,
+  channel: process.env.ACCLIMATE_CHANNEL ?? 'stable',
+  cacheDir: process.env.ACCLIMATE_CACHE ? resolve(process.env.ACCLIMATE_CACHE) : undefined,
+  materialize: false,
+  reporter,
+});
+const prepared = await prepare(delivery);
 try {
   await withNativeSessionInputs(prepared, async () => {
     const thread = new Codex().startThread({
@@ -72,7 +62,7 @@ try {
     });
     const observeStart = observeStartOnce(
       (event) => event.type === 'turn.started',
-      () => reporter?.reportStarted(verified),
+      () => prepared.reportStarted(),
     );
     let response = '';
     for await (const event of turn.events) {
@@ -87,8 +77,8 @@ try {
       JSON.stringify(
         {
           model,
-          versionId: verified.version.id,
-          digest: verified.version.digest,
+          versionId: prepared.versionId,
+          digest: prepared.digest,
           response,
         },
         null,

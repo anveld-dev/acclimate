@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .client import AcclimateClient
-from .delivery import PreparedDelivery, _stage_delivery, resolve_and_cache, validate_payload
+from .delivery import PreparedDelivery, _stage_delivery, resolve_and_cache, system_prompt, validate_payload
 from .errors import UsageError
 from .types import BundlePayload, ReleaseResult, VerifiedVersion
 
@@ -128,6 +128,18 @@ class Job:
     @property
     def version(self) -> VerifiedVersion:
         return deepcopy(self._version)
+
+    @property
+    def instructions(self) -> str:
+        """The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it."""
+        return "\n\n".join(
+            f["text"] for f in self._version["payload"]["files"] if f["kind"] == "instruction"
+        )
+
+    @property
+    def system_prompt(self) -> str:
+        """The full bundle rendered as the system prompt the learning loop scores."""
+        return system_prompt(self._version["payload"])
 
     def prepare(self, destination: str | Path | None = None) -> PreparedDelivery:
         """Stage the pinned payload using the SDK's delivery context manager."""

@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import json
 import re
 import socket
@@ -7,32 +11,54 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 from .types import *
+from .delivery import (
+    PreparedDelivery,
+    _resolve_and_cache_with_binding,
+    _stage_delivery,
+)
 from .receipts import DeliveryReporter
-from .errors import AcclimateError, UsageError
+from .errors import AcclimateError, ApiError, TransportError, UsageError
 
 
-class ApiError(AcclimateError):
-    """An HTTP error response from the service.
+@dataclass(frozen=True)
+class HttpRequest:
+    """An outbound HTTP request passed to a custom ``AcclimateClient`` transport.
 
-    ``status`` is the HTTP status, ``code`` the stable error code, ``request_id``
-    the service request ID for support, and ``details`` optional structured data.
+    Custom transports must not follow HTTP redirects (so ``Authorization`` headers
+    are never forwarded to another host) and should stop reading once
+    ``max_response_bytes`` is exceeded.
     """
 
-    def __init__(self, status: int, code: str, message: str, request_id: str = "", details=None):
-        super().__init__(code, message)
-        self.status, self.request_id = status, request_id
-        self.details = details
+    method: str
+    url: str
+    headers: Mapping[str, str]
+    body: bytes | None
+    timeout: float
+    max_response_bytes: int
 
 
-class TransportError(AcclimateError):
-    """The SDK could not reach the service. Only this error means "outage".
+@dataclass(frozen=True)
+class HttpResponse:
+    """A raw HTTP response returned by a custom ``AcclimateClient`` transport."""
 
-    An explicitly configured offline policy may apply.
-    """
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
 
-    def __init__(self, message: str = "HTTP transport failed", service_url: str | None = None):
-        super().__init__("transport.unreachable", message)
-        self.service_url = service_url
+
+# Custom transports must not follow redirects and should enforce request.max_response_bytes.
+HttpTransport = Callable[[HttpRequest], HttpResponse]
+
+
+def _header(headers: Mapping[str, str], name: str, default: str | None = None) -> str | None:
+    direct = headers.get(name)
+    if direct is not None:
+        return direct
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return default
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,6 +79,7 @@ class AcclimateClient:
         max_json_response_bytes: int = 4194304,
         connection_id: str | None = None,
         session_token: str | None = None,
+        transport: HttpTransport | None = None,
     ):
         """Create a client for one authenticated principal.
 
@@ -100,7 +127,22 @@ class AcclimateClient:
             max_payload_bytes,
         )
         self._opener = urllib.request.build_opener(_NoRedirect())
+        self._transport = transport
         self.max_json_response_bytes = max_json_response_bytes
+
+    def _send_urllib(self, request: HttpRequest, *, raw: bool) -> HttpResponse:
+        req = urllib.request.Request(
+            request.url, data=request.body, headers=dict(request.headers), method=request.method
+        )
+        try:
+            response = self._opener.open(req, timeout=request.timeout)
+        except urllib.error.HTTPError as e:
+            response = e
+        with response:
+            status = response.status
+            limit = self.max_payload_bytes if raw and status < 300 else self.max_json_response_bytes
+            content = response.read(limit + 1)
+            return HttpResponse(status=status, headers=dict(response.headers.items()), body=content)
 
     def prepare(
         self,
@@ -114,24 +156,22 @@ class AcclimateClient:
         offline: OfflinePolicy | None = None,
         max_cache_bytes: int = 20 * 1024 * 1024,
         reporter: DeliveryReporter | None = None,
-    ) -> "PreparedDelivery":
+    ) -> PreparedDelivery:
         """Resolve and stage verified content for one job. Use as a context manager or call cleanup.
 
         Each channel job confirms its release online. For an exact version, pass
         ``offline={"pinned_version_id": version_id}`` to permit verified cache fallback
         after a transport failure or HTTP 502, 503 or 504.
         """
-        from .delivery import resolve_and_cache, _stage_delivery
-
         if cache_dir is None:
             cache_dir = Path.home().resolve() / ".cache" / "acclimate" / "python"
-        version = resolve_and_cache(
+        version, bound = _resolve_and_cache_with_binding(
             self, workspace_id, bundle_id, channel=channel, version_id=version_id,
             cache_dir=str(cache_dir),
             offline=offline,
             max_cache_bytes=max_cache_bytes, reporter=reporter,
         )
-        return _stage_delivery(version, destination)
+        return _stage_delivery(version, destination, binding=bound)
 
     def _request(
         self,
@@ -179,57 +219,71 @@ class AcclimateClient:
             headers["X-Acclimate-Durable-Operation"] = "true"
         retries = self.retries if mutation and key else 0
         for attempt in range(retries + 1):
-            req = urllib.request.Request(
-                self.base_url + path, data=data, headers=headers, method=method
+            request = HttpRequest(
+                method=method,
+                url=self.base_url + path,
+                headers=headers,
+                body=data,
+                timeout=self.timeout,
+                max_response_bytes=self.max_payload_bytes if raw else self.max_json_response_bytes,
             )
             try:
-                try:
-                    response = self._opener.open(req, timeout=self.timeout)
-                except urllib.error.HTTPError as e:
-                    response = e
-                with response:
-                    status = response.status
-                    limit = self.max_payload_bytes if raw and status < 300 else self.max_json_response_bytes
-                    content = response.read(limit + 1)
-                    if len(content) > limit:
-                        raise ApiError(
-                            413,
-                            "payload_too_large" if raw else "response_too_large",
-                            "Response exceeds configured limit",
-                        )
-                    if status == 304:
-                        return None, response.headers.get("ETag"), True
-                    if not 200 <= status < 300:
-                        try:
-                            error = json.loads(content).get("error", {})
-                        except (ValueError, AttributeError):
-                            error = {}
-                        if not isinstance(error, dict):
-                            error = {}
-                        if mutation and status >= 500 and attempt < retries:
-                            continue
-                        raise ApiError(
-                            status,
-                            error.get("code", "http_error"),
-                            error.get("message", f"HTTP {status}"),
-                            error.get(
-                                "requestId", response.headers.get("X-Request-Id", "")
-                            ),
-                            error.get("details"),
-                        )
-                    if raw:
-                        return content
-                    if not auth:
-                        return content.decode("utf-8")
-                    if status == 204:
-                        return None
-                    value = json.loads(content)
-                    return (
-                        (value, response.headers.get("ETag"), False)
-                        if channel_resolution
-                        else value
+                if self._transport is not None:
+                    try:
+                        response = self._transport(request)
+                    except AcclimateError:
+                        raise
+                    except Exception as e:
+                        raise TransportError(
+                            f"Could not reach the Acclimate service at {self.base_url}. "
+                            "Check that the service is running and reachable from this machine.",
+                            self.base_url,
+                        ) from e
+                else:
+                    response = self._send_urllib(request, raw=raw)
+                status = response.status
+                limit = self.max_payload_bytes if raw and status < 300 else self.max_json_response_bytes
+                content = response.body
+                if len(content) > limit:
+                    raise ApiError(
+                        413,
+                        "payload_too_large" if raw else "response_too_large",
+                        "Response exceeds configured limit",
                     )
+                if status == 304:
+                    return None, _header(response.headers, "ETag"), True
+                if not 200 <= status < 300:
+                    try:
+                        error = json.loads(content).get("error", {})
+                    except (ValueError, AttributeError):
+                        error = {}
+                    if not isinstance(error, dict):
+                        error = {}
+                    if mutation and status >= 500 and attempt < retries:
+                        continue
+                    raise ApiError(
+                        status,
+                        error.get("code", "http_error"),
+                        error.get("message", f"HTTP {status}"),
+                        error.get(
+                            "requestId", _header(response.headers, "X-Request-Id", "") or ""
+                        ),
+                        error.get("details"),
+                    )
+                if raw:
+                    return content
+                if not auth:
+                    return content.decode("utf-8")
+                if status == 204:
+                    return None
+                value = json.loads(content)
+                return (
+                    (value, _header(response.headers, "ETag"), False)
+                    if channel_resolution
+                    else value
+                )
             except (
+                TransportError,
                 urllib.error.URLError,
                 TimeoutError,
                 socket.timeout,
@@ -237,6 +291,8 @@ class AcclimateClient:
                 OSError,
             ) as e:
                 if attempt == retries:
+                    if isinstance(e, TransportError):
+                        raise
                     raise TransportError(
                         f"Could not reach the Acclimate service at {self.base_url}. "
                         "Check that the service is running and reachable from this machine.",
@@ -509,6 +565,3 @@ class AcclimateClient:
 
     def close_operation(self, workspace_id: str, operation_id: str, *, operation_path: str) -> Operation:
         return self._request("POST", "/v1/workspaces/" + self._part(workspace_id) + "/operations/" + self._part(operation_id) + "/close", {"operationPath": operation_path}, operation_id)
-
-# Delivery uses this client for service reads. Load its public return type once the client exists.
-from .delivery import PreparedDelivery

@@ -39,7 +39,7 @@ class ReceiptTests(unittest.TestCase):
         clock = [100000.0]
         client = Client()
         reporter = DeliveryReporter(client, "p", "i", clock=lambda: clock[0])
-        self.assertIsNone(reporter._worker)
+        self.assertFalse(reporter.worker_started)
         bound = reporter.bind("b", BUNDLE, "cache")
         bound.report("verified")
         self.assertTrue(reporter.wait())
@@ -154,3 +154,62 @@ print("exited", flush=True)
             with self.assertRaises(ValueError):
                 reporter.close(timeout)
         reporter.close()
+
+    def test_report_started_once_retries_refused_event_with_original_identity(self):
+        entered, release = Event(), Event()
+        now = [1_700_000_000.0]
+        client = Client()
+
+        def send(workspace, connection, receipt):
+            entered.set()
+            release.wait(2)
+            client.events.append(receipt.copy())
+
+        client.report_delivery_receipt = send
+        reporter = DeliveryReporter(client, "p", "i", max_queue=1, clock=lambda: now[0])
+        bound = reporter.bind("b", BUNDLE, "cache")
+        try:
+            bound.report("verified")
+            self.assertTrue(entered.wait(1))
+            self.assertIsNone(bound.report_started_once())
+            now[0] += 120.0
+            self.assertIsNone(bound.report_started_once())
+            release.set()
+            self.assertTrue(reporter.wait(2))
+            first = bound.report_started_once()
+            self.assertIsNotNone(first)
+            self.assertEqual(first["occurredAt"], "2023-11-14T22:13:20Z")
+            self.assertEqual(bound.report_started_once(), first)
+            self.assertTrue(reporter.wait(2))
+            started_events = [e for e in client.events if e["stage"] == "started"]
+            self.assertEqual(started_events, [first])
+        finally:
+            release.set()
+            reporter.close()
+
+    def test_bindings_follow_version_lifetime_and_clock_errors_never_escape(self):
+        import gc
+        from acclimate.receipts import _BINDINGS, lookup_delivery_binding, register_delivery_binding
+
+        def broken_clock():
+            raise RuntimeError("clock broke")
+
+        reporter = DeliveryReporter(Client(), "p", "i", clock=broken_clock)
+        try:
+            bound = reporter.bind("b", BUNDLE, "cache")
+            self.assertIsNone(bound.report_started_once())
+            self.assertIsNone(bound.report("verified"))
+
+            # Keep >256 versions alive simultaneously: none may be evicted.
+            live = [
+                register_delivery_binding(dict(BUNDLE), reporter.bind("b", BUNDLE, "cache"))
+                for _ in range(300)
+            ]
+            self.assertIsNotNone(lookup_delivery_binding(live[0]))
+            self.assertIsNotNone(lookup_delivery_binding(live[-1]))
+            live_ids = {id(v) for v in live}
+            live.clear()
+            gc.collect()
+            self.assertTrue(live_ids.isdisjoint(_BINDINGS.keys()))
+        finally:
+            reporter.close()

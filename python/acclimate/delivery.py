@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import errno
 from contextlib import AbstractContextManager
@@ -11,11 +13,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
-from .client import AcclimateClient, ApiError, TransportError
-from .errors import AcclimateError, UsageError
+from typing import TYPE_CHECKING, Any, Literal
+from .errors import AcclimateError, ApiError, TransportError, UsageError
 from .types import BundlePayload, OfflinePolicy, VerifiedVersion
-from .receipts import BoundDeliveryReporter
+from .receipts import (
+    BoundDeliveryReporter,
+    lookup_delivery_binding,
+    register_delivery_binding,
+)
+
+if TYPE_CHECKING:
+    from .client import AcclimateClient
 
 
 DeliveryErrorCode = Literal["cache_miss", "collision", "digest_mismatch", "invalid_cache", "invalid_payload",
@@ -201,7 +209,7 @@ def _offline_pin(offline: Any, channel: str | None) -> str | None:
     raise UsageError("Offline reads require an exact version. New jobs resolve the channel online.", "offline")
 
 
-def resolve_and_cache(
+def _resolve_and_cache_with_binding(
     client: AcclimateClient,
     workspace_id: str,
     bundle_id: str,
@@ -212,8 +220,8 @@ def resolve_and_cache(
     offline: OfflinePolicy | None = None,
     max_cache_bytes: int = 20 * 1024 * 1024,
     reporter=None,
-) -> VerifiedVersion:
-    """Resolve a channel online, or inspect an exact version with optional pinned cache fallback."""
+) -> tuple[VerifiedVersion, Any | None]:
+    """Resolve a channel online or inspect an exact version, returning any bound reporter explicitly."""
     if (channel is None) == (version_id is None):
         raise UsageError("Select exactly one channel or version_id", "selection")
     offline_pinned_version = _offline_pin(offline, channel)
@@ -350,6 +358,7 @@ def resolve_and_cache(
         connection_id = getattr(client, "connection_id", None)
         if connection_id is not None:
             result["connection"] = {"workspaceId": workspace_id, "connectionId": connection_id}
+        bound: Any | None = None
         if reporter is not None:
             try:
                 source = "network" if downloaded else "offline" if stale else "cache"
@@ -359,12 +368,40 @@ def resolve_and_cache(
                 if downloaded:
                     bound.report("downloaded")
                 bound.report("verified")
-                result["reporter"] = bound
             except Exception:
-                pass
-        return result
+                bound = None
+        return result, bound
     finally:
         os.close(fd)
+
+
+def resolve_and_cache(
+    client: AcclimateClient,
+    workspace_id: str,
+    bundle_id: str,
+    *,
+    cache_dir: str,
+    channel: str | None = None,
+    version_id: str | None = None,
+    offline: OfflinePolicy | None = None,
+    max_cache_bytes: int = 20 * 1024 * 1024,
+    reporter=None,
+) -> VerifiedVersion:
+    """Resolve a channel online, or inspect an exact version with optional pinned cache fallback."""
+    result, bound = _resolve_and_cache_with_binding(
+        client,
+        workspace_id,
+        bundle_id,
+        cache_dir=cache_dir,
+        channel=channel,
+        version_id=version_id,
+        offline=offline,
+        max_cache_bytes=max_cache_bytes,
+        reporter=reporter,
+    )
+    if bound is not None:
+        return register_delivery_binding(result, bound)
+    return result
 
 
 class PreparedFiles:
@@ -416,7 +453,14 @@ def system_prompt(payload: BundlePayload) -> str:
 class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
     """Pinned instructions, staged skills and the complete file inventory for one job."""
 
-    def __init__(self, version: VerifiedVersion, staged: PreparedFiles, directory: str, owned: bool):
+    def __init__(
+        self,
+        version: VerifiedVersion,
+        staged: PreparedFiles,
+        directory: str,
+        owned: bool,
+        binding: Any = None,
+    ):
         # The verified version this job runs. Its metadata is ``version["version"]``.
         self.version = version
         self.files = staged.files
@@ -427,32 +471,27 @@ class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
         self.skill_files = [f for f in self.files if f["kind"] == "skill"]
         self._staged = staged
         self._owned = owned
+        self._binding = binding if binding is not None else lookup_delivery_binding(version)
         self._started = False
         self._started_receipt: dict[str, Any] | None = None
-        self._refused_start: dict[str, Any] | None = None
         self._start_lock = threading.Lock()
 
     def report_started(self) -> dict[str, Any] | None:
         """Queue this job's start once and return a copy of its exact audit receipt."""
+        binding = self._binding
+        if binding is None:
+            return None
+        if isinstance(binding, BoundDeliveryReporter):
+            return binding.report_started_once()
         with self._start_lock:
             if not self._started:
                 self._started = True
-                binding = self.version.get("reporter")
-                if binding is not None:
-                    try:
-                        if isinstance(binding, BoundDeliveryReporter):
-                            receipt, queued = binding._queue_prepared_start(self._refused_start)
-                            if not queued:
-                                self._refused_start = receipt
-                                self._started = False
-                                return None
-                            self._refused_start = None
-                        else:
-                            receipt = binding.report_started()
-                        if isinstance(receipt, dict):
-                            self._started_receipt = receipt.copy()
-                    except Exception:
-                        pass
+                try:
+                    receipt = binding.report_started()
+                    if isinstance(receipt, dict):
+                        self._started_receipt = receipt.copy()
+                except Exception:
+                    pass
             return self._started_receipt.copy() if self._started_receipt is not None else None
 
     def cleanup(self) -> None:
@@ -465,18 +504,21 @@ class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
         self.cleanup()
 
 
-def _stage_delivery(version: VerifiedVersion, destination: str | Path | None) -> PreparedDelivery:
+def _stage_delivery(
+    version: VerifiedVersion, destination: str | Path | None, *, binding: Any = None
+) -> PreparedDelivery:
+    resolved_binding = binding if binding is not None else lookup_delivery_binding(version)
     if destination is None:
         directory = tempfile.mkdtemp(prefix="acclimate-job-", dir=os.path.realpath(tempfile.gettempdir()))
     else:
         directory = os.path.abspath(destination)
     try:
-        staged = prepare_files(version, directory)
+        staged = _prepare_files(version, directory, binding=resolved_binding)
     except BaseException:
         if destination is None:
             _remove_job_directory(directory)
         raise
-    return PreparedDelivery(version, staged, directory, destination is None)
+    return PreparedDelivery(version, staged, directory, destination is None, binding=resolved_binding)
 
 
 def _remove_job_directory(directory: str) -> None:
@@ -488,6 +530,12 @@ def _remove_job_directory(directory: str) -> None:
 
 
 def prepare_files(version: VerifiedVersion, destination: str) -> PreparedFiles:
+    return _prepare_files(version, destination, binding=None)
+
+
+def _prepare_files(
+    version: VerifiedVersion, destination: str, *, binding: Any = None
+) -> PreparedFiles:
     validate_payload(version["payload"])
     root = os.path.abspath(destination)
     root_fd = _private_dir(root)
@@ -545,7 +593,7 @@ def prepare_files(version: VerifiedVersion, destination: str) -> PreparedFiles:
                 )
             finally:
                 os.close(current)
-        reporter = version.get("reporter")
+        reporter = binding if binding is not None else lookup_delivery_binding(version)
         if reporter is not None:
             try:
                 reporter.report_prepared()

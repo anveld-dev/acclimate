@@ -41,3 +41,6 @@ unimplemented = "deny"
 [workspace]
 members = ["executor"]
 resolver = "3"
+
+[profile.dev]
+debug = "line-tables-only"

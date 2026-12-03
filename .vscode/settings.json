@@ -1,0 +1,13 @@
+{
+  "rust-analyzer.checkOnSave": false,
+  "rust-analyzer.cargo.targetDir": false,
+  "rust-analyzer.cargo.buildScripts.useRustcWrapper": false,
+  "rust-analyzer.cargo.buildScripts.overrideCommand": [
+    "./scripts/cargo-agent",
+    "check",
+    "--quiet",
+    "--workspace",
+    "--locked",
+    "--message-format=json"
+  ]
+}

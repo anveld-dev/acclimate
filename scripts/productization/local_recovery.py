@@ -126,7 +126,7 @@ def main():
     parser.add_argument('--skip-build', action='store_true')
     args = parser.parse_args()
     if not args.skip_build:
-        subprocess.run(['cargo', 'build', '--locked'], cwd=ROOT, check=True)
+        subprocess.run(['scripts/cargo-agent', 'build', '--locked'], cwd=ROOT, check=True)
         subprocess.run(['npm', 'run', 'build:packages'], cwd=ROOT, check=True)
         subprocess.run(['npm', 'run', 'build:console'], cwd=ROOT, check=True)
     from types import SimpleNamespace

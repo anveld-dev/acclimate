@@ -94,7 +94,7 @@ def main():
     for name in ['junit','failures']:
         if (out/name).exists(): shutil.rmtree(out/name)
     if not args.skip_build:
-        for command in [['cargo','build','--locked'],['npm','run','build:packages']]+([['npm','run','build:console']] if args.lane in ['all','browser','runtime'] else []):
+        for command in [['scripts/cargo-agent','build','--locked'],['npm','run','build:packages']]+([['npm','run','build:console']] if args.lane in ['all','browser','runtime'] else []):
             subprocess.run(command,check=True)
     subprocess.run([sys.executable,'-m','unittest','scripts.bdd.test_coverage'],check=True)
     command=[sys.executable,'-m','behave','features','-D','pg_bin='+pg,'-D','artifact_dir='+str(out),'--format','progress','--outfile','-','--junit','--junit-directory',str(out/'junit')]

@@ -192,7 +192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pg-bin', required=True)
     args = parser.parse_args()
-    subprocess.run(['cargo', 'build', '--bin', 'acclimate-service'], cwd=ROOT, check=True)
+    subprocess.run(['scripts/cargo-agent', 'build', '--bin', 'acclimate-service'], cwd=ROOT, check=True)
     h = Harness(args.pg_bin)
     try:
         h.start()

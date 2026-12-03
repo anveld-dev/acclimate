@@ -51,7 +51,7 @@ class CentralLearning(unittest.TestCase):
             raise unittest.SkipTest(
                 "Private PostgreSQL cluster unavailable: " + error.stderr
             ) from error
-        subprocess.run(["cargo", "build", "--bin", "acclimate-service"], check=True)
+        subprocess.run(["scripts/cargo-agent", "build", "--bin", "acclimate-service"], check=True)
         cls.runner = build_test_image(cls.addClassCleanup, "executor/runner")
         cls.image = build_test_image(cls.addClassCleanup,
             "-f",
@@ -193,7 +193,7 @@ class CentralLearning(unittest.TestCase):
             )
             subprocess.run(
                 [
-                    "cargo",
+                    "scripts/cargo-agent",
                     "test",
                     "--test",
                     "learning_loop",

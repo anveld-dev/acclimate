@@ -268,6 +268,8 @@ npm install --prefix "$app" @openai/codex-sdk@0.169.0
 node "$app/verify-install.mjs" codex --codex-sdk
 ```
 
+The starter gives the Codex CLI 10 seconds to print its version. Its `install.codex_cli_unavailable` error can also mean that the launcher timed out or exited unsuccessfully. To check the launcher directly, run `./node_modules/.bin/codex --version` from the application directory.
+
 The [native repository starter README](https://github.com/anveld-dev/acclimate/tree/main/examples/native-repository#readme) covers the job functions, configuration and recovering private jobs.
 
 ## Share a bundle with a team
@@ -276,11 +278,11 @@ A teammate changes the bundle's files by [releasing a new version](/docs/guides/
 
 ## What has been tested
 
-Every starter adapter passed offline against a fake SDK module. The live Codex checks used `gpt-6-luna` and read its answers, because the Codex SDK reports no event when it loads a skill.
+Every starter adapter passed offline against a fake SDK module. Separate checks used real SDKs with scripted model responses on a local endpoint. The live Codex checks used `gpt-6-luna` and checked answer contents for markers from the prepared resources.
 
 | Agent SDK | Passed | Not tested |
 | --- | --- | --- |
-| Codex | Live on 0.169.0: each new thread returned values stored only in its own files, and a resumed thread kept its version in its original directory. Offline: file preparation and thread options. | Replacing files under a running thread, and a live job through the starter |
-| Claude Agent SDK | Offline: written files, copied settings and receipts. Session options and the example typecheck against 0.3.325. | A live session |
-| Pi | Offline with Pi's own loader: the resource loader, including selected memory | A live session |
-| Cursor | Offline: agent option types and file preparation | A live session, discovery of the written files by Cursor's scanner, and reloading files in a resumed session |
+| Codex | Live on 0.169.0: fresh threads returned markers for their respective versions, and a resumed thread kept its version in its original directory. Local scripted turns also confirmed version pinning. | Replacing files under a running thread, and a live job through the starter |
+| Claude Agent SDK | With SDK 0.3.325 and a local scripted model, Claude read a staged skill and its reference. The checks also covered written files, copied settings and receipts. | A live session |
+| Pi | The real loader picked up selected memory. Scripted turns through an OpenAI-compatible local endpoint read a staged skill and its reference. | A live session and other provider protocols |
+| Cursor | File preparation, SDK option types, and agent creation and disposal with a local fixture model catalog. The SDK's agent store under its home directory persisted after the prepared workspace was removed. | A live session, discovery of the written files by Cursor's scanner, and reloading files in a resumed session |

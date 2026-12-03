@@ -183,6 +183,18 @@ Every method takes `workspaceId` first, then `bundleId` where the route has one.
 | `telemetryAttributes` | Build OpenTelemetry-compatible `acclimate.*` attributes from a verified version or delivery |
 | `telemetryMetadata` | Return a flat string/boolean metadata record for framework trace APIs |
 
+## Framework adapters
+
+Set `materialize: false` in `client.prepare()` for frameworks that take a prompt and tool definitions in process. Pass the returned delivery to the plugin's `prepare()` to retain start receipts, and await the plugin's `cleanup()` when the job finishes. Build the SDK and adapter tarballs from the same checkout using [Build every artifact](/docs/get-started/install#build-every-artifact).
+
+| Adapter | Local verification and integration notes |
+| --- | --- |
+| [Vercel AI SDK](https://github.com/anveld-dev/acclimate/tree/main/packages/ai-sdk-plugin#readme) | Middleware and tool calls worked with AI SDK 6.0.341 and 7.0.187 against scripted models. Pass a plain metadata record for v6 telemetry. Use `runtimeContext` for v7 telemetry. |
+| [OpenAI Agents SDK](https://github.com/anveld-dev/acclimate/tree/main/packages/openai-agents-plugin#readme) | A scripted model completed tool calls with SDK 0.23.1. Wrap the skill executors to accept and validate `unknown` before registering them with `tool()`. |
+| [LangChain and LangGraph](https://github.com/anveld-dev/acclimate/tree/main/packages/langchain-plugin#readme) | A scripted graph and callbacks worked with LangChain Core 1.5.1 and LangGraph 1.7.6. The readme uses LangChain's own callback class to construct a config that passes strict TypeScript. |
+
+The [coding-agent guide](/docs/guides/coding-agents#what-has-been-tested) covers the Codex, Claude, Pi and Cursor plugins.
+
 ## Errors
 
 Every error the SDK throws on purpose extends `AcclimateError` and has a typed `code`. See [Error codes](/docs/reference/error-codes).

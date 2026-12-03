@@ -14,11 +14,6 @@ export function baseOptions(): BaseLayoutProps {
         </span>
       ),
     },
-    links: [
-      { text: 'Docs', url: '/docs', active: 'nested-url' },
-      { text: 'Quickstart', url: '/docs/get-started/quickstart' },
-      { text: 'Examples', url: `${githubUrl}/tree/${gitConfig.branch}/examples`, external: true },
-    ],
     githubUrl,
   };
 }

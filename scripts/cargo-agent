@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Pace local Cargo commands across this clone's worktrees (macOS/Linux)."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def git_path(*args):
+    return Path(subprocess.check_output(["git", "rev-parse", *args], text=True).rstrip()).resolve()
+
+
+root = git_path("--show-toplevel")
+common = git_path("--git-common-dir")
+state = common / "acclimate-rust"
+state.mkdir(mode=0o700, exist_ok=True)
+targets = state / "targets"
+command, *args = sys.argv[1:] or ["help"]
+
+# Hold the same kernel lock through exec, including when an agent is interrupted.
+lock = (state / "build.lock").open("a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if command == "cleanup" else 0))
+except BlockingIOError:
+    sys.exit("Build active. Retry cleanup later.")
+
+
+def cleanup():
+    if args not in ([], ["--apply"]):
+        sys.exit("Usage: scripts/cargo-agent cleanup [--apply]")
+    if targets.resolve() != targets:
+        sys.exit("Refusing a redirected targets directory")
+    for owner in sorted(targets.glob("*/owner")):
+        entry = owner.parent
+        target = entry / "target"
+        if entry.is_symlink() or owner.is_symlink() or not owner.is_file() or target.is_symlink():
+            continue
+        name = owner.read_bytes()
+        if not entry.name.startswith(hashlib.sha256(name).hexdigest()) or not target.is_dir():
+            continue
+        age = (time.time() - owner.stat().st_mtime) / 86400
+        if age < 14:
+            print(f"Keeping {target} ({age:.1f} days since use)")
+            continue
+        print(f"{'Removing' if args else 'Would remove'} {target} ({os.fsdecode(name)})")
+        if args:
+            shutil.rmtree(target)
+            link = Path(os.fsdecode(name), "target")
+            if link.is_symlink() and link.readlink() == target:
+                target.mkdir()  # Keep a live checkout's target link usable.
+                owner.touch()
+            else:
+                owner.unlink()
+                entry.rmdir()
+
+
+if command == "cleanup":
+    cleanup()
+    sys.exit(0)
+
+kache = state / "bin" / "kache"
+if not kache.is_file():
+    kache = shutil.which("kache")
+os.environ.update(KACHE_CONFIG=str(root / ".kache.toml"), KACHE_CACHE_DIR=str(state / "cache"))
+if command == "cache":
+    if not kache or not args or args[0] not in {"stats", "explain", "doctor", "targets", "daemon"}:
+        sys.exit("Install kache first. Use cache stats, explain, doctor, targets or daemon status/stop.")
+    if args[0] == "daemon" and args[1:] not in (["status"], ["stop"]):
+        sys.exit("Use cache daemon status or stop")
+    os.execv(kache, [str(kache), *args])
+
+if command not in {"build", "check", "clippy", "test", "run", "bench", "doc"}:
+    sys.exit("Usage: scripts/cargo-agent {build,check,clippy,test,run,bench,doc,cache,cleanup} ...")
+options = args[:args.index("--")] if "--" in args else args
+if any(opt.startswith(("-j", "--jobs", "--target-dir", "--config")) for opt in options):
+    sys.exit("The wrapper owns the job limit and target directory.")
+
+target = root / "target"
+# A fresh linked checkout gets a dedicated generated-only directory. The link
+# keeps existing binary consumers and rust-analyzer on Cargo's normal path.
+if git_path("--git-dir") != common and (target.is_symlink() or not target.exists()):
+    name = os.fsencode(root)
+    prefix = hashlib.sha256(name).hexdigest()
+    targets.mkdir(exist_ok=True)
+    if targets.resolve() != targets:
+        sys.exit("Refusing a redirected targets directory")
+    if target.is_symlink():
+        managed = target.readlink()
+        entry = managed.parent
+        owner = entry / "owner"
+        if (entry.parent != targets or managed.name != "target" or managed.resolve() != managed
+                or not entry.name.startswith(prefix) or not owner.is_file() or owner.is_symlink()
+                or owner.read_bytes() != name):
+            sys.exit("Refusing an unmanaged target link")
+        managed.mkdir(exist_ok=True)
+        owner.touch()
+    else:
+        # A removed checkout's pathname can be reused for a different branch.
+        entry = Path(tempfile.mkdtemp(prefix=prefix + "-", dir=targets))
+        managed = entry / "target"
+        (entry / "owner").write_bytes(name)
+        managed.mkdir()
+        target.symlink_to(managed, target_is_directory=True)
+elif target.is_symlink():
+    sys.exit("Refusing an unmanaged target link")
+
+os.environ["CARGO_TARGET_DIR"] = str(target)
+# Cargo 1.91+ can place intermediate fingerprints in a separate build directory.
+os.environ["CARGO_BUILD_BUILD_DIR"] = str(target)
+os.environ["CARGO_BUILD_JOBS"] = str(min(4, os.cpu_count() or 1))
+if kache and not os.environ.get("RUSTC_WRAPPER") and not os.environ.get("KACHE_DISABLED"):
+    os.environ["RUSTC_WRAPPER"] = str(kache)
+elif not kache:
+    print("cargo-agent: kache unavailable; building without project cache", file=sys.stderr)
+
+os.environ["PATH"] = os.environ.get("PATH", os.defpath) + os.pathsep + str(Path.home() / ".cargo/bin")
+cargo = shutil.which("cargo")
+if not cargo:
+    sys.exit("Install Cargo before running cargo-agent.")
+os.set_inheritable(lock.fileno(), True)
+os.execv(cargo, [cargo, command, "--jobs", os.environ["CARGO_BUILD_JOBS"], *args])

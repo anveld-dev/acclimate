@@ -1,6 +1,6 @@
 # Local reference repositories
 /.repos/
-/target/
+/target
 /node_modules/
 **/node_modules/
 .env

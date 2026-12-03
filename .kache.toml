@@ -1,0 +1,7 @@
+[cache]
+local_only = true
+local_max_size = "3GiB"
+auto_recover_targets = false
+auto_clean_orphaned_targets = false
+auto_share_target_files = false
+auto_recover_min_free_bytes = "1GiB"

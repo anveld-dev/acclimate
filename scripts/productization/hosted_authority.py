@@ -13,7 +13,7 @@ parser.add_argument('--pg-bin',required=True)
 parser.add_argument('--skip-build',action='store_true')
 args=parser.parse_args()
 if not args.skip_build:
-    subprocess.run(['cargo','build','--locked','--bin','acclimate-service'],cwd=ROOT,check=True)
+    subprocess.run(['scripts/cargo-agent','build','--locked','--bin','acclimate-service'],cwd=ROOT,check=True)
 h=Harness(args.pg_bin)
 login,transport=secrets.token_hex(32),secrets.token_hex(32)
 issuer='https://identity.example.invalid'

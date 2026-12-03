@@ -11,6 +11,6 @@ h=Harness(args.pg_bin)
 try:
     h.start_database()
     env = dict(h.env, ACCLIMATE_TEST_DATABASE_URL=h.env['DATABASE_URL'])
-    subprocess.run(['cargo','test','--all-targets','--','--include-ignored','--test-threads=1'],cwd=ROOT,env=env,check=True)
+    subprocess.run(['scripts/cargo-agent','test','--all-targets','--','--include-ignored','--test-threads=1'],cwd=ROOT,env=env,check=True)
 finally:
     h.close()

@@ -28,7 +28,7 @@ def main():
     h=Harness(pg_bin(args.pg_bin))
     try:
         if not args.skip_build:
-            subprocess.run(['cargo','build','--locked'],cwd=ROOT,check=True)
+            subprocess.run(['scripts/cargo-agent','build','--locked'],cwd=ROOT,check=True)
         h.start_database()
         env=dict(h.env,EVALUATION_TEST_DATABASE_URL=h.env['DATABASE_URL'])
         subprocess.run(['node','--import','tsx','scripts/service-e2e.ts'],cwd=ROOT,

@@ -127,28 +127,3 @@
     --sidebar-ring: #f5f5f5;
   }
 }
-
-/* The desktop rail is paper, not a coloured slab: the same neutrals with a hairline edge. */
-.workspace-desktop-rail {
-  --sidebar: #ffffff;
-  --sidebar-foreground: #404040;
-  --sidebar-accent: #f2f2f2;
-  --sidebar-accent-foreground: #0a0a0a;
-  --sidebar-primary: #0a0a0a;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-border: #e5e5e5;
-  --sidebar-ring: #0a0a0a;
-}
-
-@media (prefers-color-scheme: dark) {
-  .workspace-desktop-rail {
-    --sidebar: #0e0e0e;
-    --sidebar-foreground: #c4c4c4;
-    --sidebar-accent: #1c1c1c;
-    --sidebar-accent-foreground: #f5f5f5;
-    --sidebar-primary: #f5f5f5;
-    --sidebar-primary-foreground: #0a0a0a;
-    --sidebar-border: #222222;
-    --sidebar-ring: #f5f5f5;
-  }
-}

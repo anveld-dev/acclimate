@@ -24,15 +24,28 @@ pub struct Record {
     pub truncated: bool,
     pub invalid: Option<&'static str>,
 }
+impl Record {
+    /// Tokens spent since the current budget started.
+    pub fn spent(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_sub(self.budget_start)
+    }
+    /// Starts a fresh budget at the tokens spent so far.
+    pub fn reset_budget(&mut self) {
+        self.budget_start = self.input.saturating_add(self.output);
+        self.capped = false;
+    }
+}
 pub struct Gateway {
-    pub model: String,
-    pub url: String,
-    pub key: String,
+    model: String,
+    url: String,
+    key: String,
     pub cap: u64,
-    pub allowlist: String,
+    allowlist: String,
     pub record: Arc<Mutex<Record>>,
-    pub serial: AsyncMutex<()>,
-    pub closed: watch::Receiver<()>,
+    serial: AsyncMutex<()>,
+    closed: watch::Receiver<()>,
 }
 fn prepare(body: &mut Value, models: &[&str]) -> bool {
     if !body["model"].as_str().is_some_and(|m| models.contains(&m))
@@ -98,12 +111,7 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
     let _serial = g.serial.lock().await;
     {
         let mut r = g.record.lock().unwrap();
-        if r.input
-            .saturating_add(r.output)
-            .saturating_sub(r.budget_start)
-            >= g.cap
-            || r.capped
-        {
+        if r.spent() >= g.cap || r.capped {
             r.capped = true;
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -174,11 +182,7 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
         return Err(StatusCode::BAD_GATEWAY);
     }
     r.truncated = data.pointer("/choices/0/finish_reason") == Some(&json!("length"));
-    r.capped = r.truncated
-        || r.input
-            .saturating_add(r.output)
-            .saturating_sub(r.budget_start)
-            >= g.cap;
+    r.capped = r.truncated || r.spent() >= g.cap;
     if data
         .pointer("/choices/0/message/content")
         .is_none_or(Value::is_null)
@@ -486,13 +490,7 @@ impl Gateway {
             });
         }
         let record = self.record.lock().unwrap();
-        if record.truncated
-            || record
-                .input
-                .saturating_add(record.output)
-                .saturating_sub(record.budget_start)
-                > self.cap
-        {
+        if record.truncated || record.spent() > self.cap {
             return Err(super::Failure {
                 code: "judge-budget",
                 message: "Judge reply exceeded its token budget".into(),
@@ -509,6 +507,30 @@ impl Gateway {
                 message: "Judge reply has no text content".into(),
             })
     }
+}
+
+/// A gateway with a fresh record that may call loopback upstreams.
+#[cfg(test)]
+pub(crate) fn test_gateway(model: &str, url: String, key: &str, cap: u64) -> Gateway {
+    Gateway {
+        model: model.into(),
+        url,
+        key: key.into(),
+        cap,
+        allowlist: "127.0.0.1".into(),
+        record: Default::default(),
+        serial: Default::default(),
+        closed: watch::channel(()).1,
+    }
+}
+
+/// Serves `app` on a loopback port. Returns its base URL and the server task.
+#[cfg(test)]
+pub(crate) async fn fake_upstream(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, server)
 }
 
 #[cfg(test)]
@@ -565,23 +587,12 @@ mod tests {
 
     #[tokio::test]
     async fn probe_does_not_follow_redirects() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/",
             post(|| async { axum::response::Redirect::temporary("/followed") }),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let g = Gateway {
-            model: "model".into(),
-            url,
-            key: "private-key".into(),
-            cap: 1,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, server) = fake_upstream(app).await;
+        let g = test_gateway("model", url, "private-key", 1);
         assert!(g.probe().await["message"].as_str().unwrap().contains("307"));
         let refused = Gateway {
             allowlist: String::new(),
@@ -598,18 +609,12 @@ mod tests {
     #[tokio::test]
     async fn refuses_exhausted_budget_before_contacting_upstream() {
         let gateway = Gateway {
-            model: "task".into(),
-            url: String::new(),
-            key: "secret".into(),
-            cap: 5,
-            allowlist: "127.0.0.1".into(),
             record: Arc::new(Mutex::new(Record {
                 input: 3,
                 output: 2,
                 ..Default::default()
             })),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
+            ..test_gateway("task", String::new(), "secret", 5)
         };
         assert_eq!(
             forward(&gateway, &mut json!({"model":"task"}))
@@ -622,29 +627,12 @@ mod tests {
     }
     #[tokio::test]
     async fn upstream_echo_cannot_disclose_credentials() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let upstream = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                Router::new().route(
-                    "/",
-                    post(|| async { Json(json!({"error":{"message":"echoed provider-secret"}})) }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
-        let gateway = Gateway {
-            model: "task".into(),
-            url,
-            key: "provider-secret".into(),
-            cap: 5,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, upstream) = fake_upstream(Router::new().route(
+            "/",
+            post(|| async { Json(json!({"error":{"message":"echoed provider-secret"}})) }),
+        ))
+        .await;
+        let gateway = test_gateway("task", url, "provider-secret", 5);
         assert_eq!(
             forward(&gateway, &mut json!({"model":"task"}))
                 .await
@@ -665,8 +653,6 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_that_waiting_cannot_cure_is_rejected() {
         use axum::extract::Path;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/{reply}",
             post(|Path(reply): Path<String>| async move {
@@ -681,18 +667,9 @@ mod tests {
                 }
             }),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, server) = fake_upstream(app).await;
         for reply in ["400", "401", "403", "404", "no-choices", "no-usage"] {
-            let gateway = Gateway {
-                model: "task".into(),
-                url: format!("{base}/{reply}"),
-                key: "secret".into(),
-                cap: 10,
-                allowlist: "127.0.0.1".into(),
-                record: Default::default(),
-                serial: Default::default(),
-                closed: watch::channel(()).1,
-            };
+            let gateway = test_gateway("task", format!("{base}/{reply}"), "secret", 10);
             let _ = forward(&gateway, &mut json!({"model":"task"})).await;
             let record = gateway.record.lock().unwrap();
             assert!(record.failure.is_some(), "{reply}");
@@ -740,8 +717,6 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/",
             post(move || {
@@ -758,17 +733,8 @@ mod tests {
                 }
             }),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let gateway = Gateway {
-            model: "task".into(),
-            url,
-            key: "secret".into(),
-            cap: 10,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, server) = fake_upstream(app).await;
+        let gateway = test_gateway("task", url, "secret", 10);
         let response = forward(&gateway, &mut json!({"model":"task"}))
             .await
             .unwrap();
@@ -781,8 +747,6 @@ mod tests {
     #[tokio::test]
     async fn keeps_asking_while_the_provider_sends_retry_after() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         // Five overloaded replies outlast the four attempts given to an unprompted failure.
@@ -800,17 +764,8 @@ mod tests {
                 }
             }),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let g = Gateway {
-            model: "model".into(),
-            url: format!("http://{addr}"),
-            key: "key".into(),
-            cap: 10,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, server) = fake_upstream(app).await;
+        let g = test_gateway("model", url, "key", 10);
         assert_eq!(upstream(&g, &json!({})).await.unwrap().0, StatusCode::OK);
         assert_eq!(calls.load(Ordering::SeqCst), 6);
         // A failure with no Retry-After still stops after four attempts.
@@ -847,16 +802,7 @@ mod tests {
             drop(stream);
             axum::serve(listener, app).await.unwrap()
         });
-        let g = Gateway {
-            model: "model".into(),
-            url: format!("http://{addr}"),
-            key: "key".into(),
-            cap: 10,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let g = test_gateway("model", format!("http://{addr}"), "key", 10);
         let started = tokio::time::Instant::now();
         assert_eq!(upstream(&g, &json!({})).await.unwrap().0, StatusCode::OK);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -877,8 +823,6 @@ mod tests {
                 "judge-budget",
             ),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
             let app = Router::new().route(
                 "/",
                 post(move || {
@@ -886,17 +830,8 @@ mod tests {
                     async move { (status, Json(value)) }
                 }),
             );
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let gateway = Gateway {
-                model: "judge".into(),
-                url: format!("http://{addr}"),
-                key: "secret".into(),
-                cap: 100,
-                allowlist: "127.0.0.1".into(),
-                record: Default::default(),
-                serial: Default::default(),
-                closed: watch::channel(()).1,
-            };
+            let (url, server) = fake_upstream(app).await;
+            let gateway = test_gateway("judge", url, "secret", 100);
             assert_eq!(
                 gateway
                     .completion("grade", &Value::Null)

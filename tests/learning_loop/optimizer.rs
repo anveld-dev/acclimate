@@ -7,40 +7,7 @@ use axum::{
     routing::post,
 };
 use std::sync::Mutex;
-
-pub(super) struct NoChangeModel(pub &'static str);
-
-impl OptimizerModel for NoChangeModel {
-    fn model(&self) -> &str {
-        self.0
-    }
-    fn complete<'a>(&'a self, prompt: &'a OptimizerPrompt) -> ModelFuture<'a> {
-        assert!(
-            prompt
-                .system
-                .contains("Propose one focused, general change"),
-            "no samples changed"
-        );
-        Box::pin(async {
-            ModelOutcome::ok(
-                proposal(
-                    "Review the supplied diff and support every finding.\n",
-                    "Review needs structure",
-                )
-                .to_string(),
-                0,
-            )
-        })
-    }
-}
-
-fn proposal(text: &str, root: &str) -> Value {
-    json!({
-        "schemaVersion": 2, "rationale": "Check supporting evidence.",
-        "edits": [], "files": [{"op": "write", "path": "instructions/review.md", "text": text}],
-        "diagnosis": {"problem": {"new": root}, "predicted": ["a", "b"]}
-    })
-}
+use support::{NoChangeModel, evaluate, evaluate_with_tokens, proposal};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
@@ -119,73 +86,6 @@ fn screen(data: &Value, skip: bool) -> Value {
     json!({"samples":data["candidates"].as_array().unwrap().iter().map(|candidate| json!({
         "sample":candidate["sample"],"verdict": if skip {"skip"} else {"evaluate"},"reason":"Screen decision."
     })).collect::<Vec<_>>()})
-}
-
-pub(super) async fn evaluate(f: &Fixture, item: &Value, cases: &[Value]) {
-    evaluate_with_tokens(f, item, cases, 1, 2).await;
-}
-
-async fn evaluate_with_tokens(
-    f: &Fixture,
-    item: &Value,
-    cases: &[Value],
-    input_tokens: i64,
-    output_tokens: i64,
-) {
-    let app = f.internal();
-    let id = item["evaluationId"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM learning_rollouts WHERE evaluation_id=$1")
-            .bind(id)
-            .fetch_one(&f.state.db)
-            .await
-            .unwrap();
-    for _ in 0..count {
-        let (status, lease) =
-            executor_tests::post(&app, "", &f.token, json!({"executor":Fixture::identity()})).await;
-        assert_eq!(status, 200, "{lease}");
-        let task = lease["input"].as_str().unwrap();
-        let passed = cases
-            .iter()
-            .find(|c| c["caseId"] == task)
-            .is_some_and(|c| c["rollouts"][0]["passed"] == true);
-        let log = json!({"at":0,"route":"chat/completions","model":"task","status":200,"request":task,"response":if task.starts_with("held-out") {"private-gateway-log"} else {"evolve trace"},"usage":{}});
-        let (status, grader) = executor_tests::act(
-            &app,
-            &lease,
-            "output",
-            json!({"output":"reply","stop":"completed","gatewayLog":[log]}),
-        )
-        .await;
-        assert_eq!(status, 200, "{grader}");
-        let task_counts = json!({"input":input_tokens,"output":output_tokens});
-        let judge_counts = json!({"input":1,"output":2});
-        let mut verdict = json!({"score":i32::from(passed),"passed":passed,"reasons":[]});
-        if task.starts_with("held-out") {
-            verdict["reasons"] = json!(["private-judge-reason"]);
-        }
-        if grader["grader"]["type"] == "criteria" {
-            // One criterion, and the middle judgment dissents: two thirds or one third.
-            verdict["votes"] = json!([passed, !passed, passed]);
-            verdict["score"] = json!(if passed { 2.0 } else { 1.0 } / 3.0);
-            verdict["reasons"] = json!(["Evidence is incomplete."]);
-        }
-        assert_eq!(
-            executor_tests::act(
-                &app,
-                &lease,
-                "result",
-                json!({"verdict":verdict,"judgeLog":[],"tokens":{"task":task_counts,"judge":judge_counts}})
-            )
-            .await
-            .0,
-            204
-        );
-    }
 }
 
 async fn incumbent(f: &Fixture, number: i32) -> Value {

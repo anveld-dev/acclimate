@@ -662,11 +662,6 @@ pub(crate) async fn authorize_transaction(
     Ok(())
 }
 
-/// Deployment configuration validation; call before accepting traffic.
-pub fn validate_access_config(grants: &[Grant]) -> Result<(), &'static str> {
-    crate::access_config::AccessConfig::from_env(grants).map(|_| ())
-}
-
 pub(crate) async fn read_transaction<'a>(
     s: &'a AppState,
     h: &RequestAuth,

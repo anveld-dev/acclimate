@@ -79,7 +79,7 @@ The explicit --live flag authorizes a paid Luna turn using the official Codex SD
 
 The cache uses `ACCLIMATE_CACHE` or `~/.cache/acclimate`. Its root must be private and have no symlink ancestors; choose a canonical path if your machine uses symlinked home or temp directories. `ACCLIMATE_SCOPE` must identify the authenticated application identity consistently; never reuse it across unrelated principals. Refresh does not modify active sessions.
 
-`npm run build:packages` emits JavaScript and type declarations under `dist/`. `npm run build` builds both the packages and web console. Local package entry points are `acclimate/sdk` and the `acclimate/*-plugin` entries for Codex, Claude, Pi, Cursor, Vercel AI SDK, OpenAI Agents and LangChain. To build one tarball, run `npm run build:packages`, create `artifacts/`, and use `npm pack --workspace @anveld/acclimate-sdk --pack-destination artifacts`. Repeat for each plugin you use. Install the SDK and plugin tarballs from the same build in the external application. `npm run pack:verify` builds and retains the tarballs, the Python wheel, SHA256SUMS and a manifest under `artifacts/releases/<version>/` after checking isolated consumers. For another run, choose a new directory with `npm run pack:verify -- --output /new/private/release`. Preparation-only imports work without native peers.
+`npm run build:packages` emits JavaScript and type declarations under `dist/`. `npm run build` builds both the packages and web console. To build one tarball, run `npm run build:packages`, create `artifacts/`, and use `npm pack --workspace @anveld/acclimate-sdk --pack-destination artifacts`. Repeat for each plugin you use. Install the SDK and plugin tarballs from the same build in the external application. `npm run pack:verify` builds and retains the tarballs, the Python wheel, SHA256SUMS and a manifest under `artifacts/releases/<version>/` after checking isolated consumers. For another run, choose a new directory with `npm run pack:verify -- --output /new/private/release`. Preparation-only imports work without native peers.
 
 The release workflow attaches the verified SDK, plugin and starter artifacts to a GitHub Release and publishes the container images to GitHub Container Registry. It then requests approval for the npm and PyPI jobs. A registry-only dispatch can retry publication for an existing release tag. See the [maintainer release instructions](releasing.md).
 
@@ -103,6 +103,8 @@ npm run typecheck
 npm test
 npm run build
 npm run pack:verify
+npm run test:native-starter   # after npm run build:packages
+npm run test:local
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 python3 scripts/check-python-package.py
 cargo fmt --check

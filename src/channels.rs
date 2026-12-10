@@ -160,6 +160,20 @@ pub(crate) async fn promote(
     let promotion = promote_in_tx(&mut command.tx, &p, path(&b)?, &c, &a.principal, req).await?;
     crate::commands::finish_mutation(command, StatusCode::CREATED, promotion).await
 }
+/// Serializes every promotion of one channel until the transaction ends.
+pub(crate) async fn lock_promotion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: &str,
+    bundle: Uuid,
+    channel: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("promotion:{project}:{bundle}:{channel}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn promote_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     p: &str,
@@ -182,11 +196,7 @@ pub(crate) async fn promote_in_tx(
             "Unevaluated reason required",
         ));
     }
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("promotion:{p}:{bid}:{c}"))
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
+    lock_promotion(tx, p, bid, c).await.map_err(db)?;
     let vid = path(&req.version_id)?;
     let current=sqlx::query("SELECT revision,version_id FROM channels WHERE project_id=$1 AND bundle_id=$2 AND name=$3 FOR UPDATE").bind(p).bind(bid).bind(c).fetch_optional(&mut **tx).await.map_err(db)?;
     let (revision, previous) = current

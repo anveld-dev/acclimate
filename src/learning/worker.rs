@@ -1,6 +1,6 @@
 use super::{
     ACTIVE_ROUND_STATES, find_loop,
-    optimizer::{self, CallKey, Kind},
+    optimizer::{self, CallKey, OptimizerKind},
     round,
 };
 use crate::AppState;
@@ -84,12 +84,13 @@ async fn sweep(s: &AppState, held: Vec<Uuid>) -> Result<(), sqlx::Error> {
     crate::executor::expire_leases(&s.db).await?;
     sqlx::query(
         "UPDATE learning_optimizer_calls
-        SET status=CASE WHEN attempts<3 THEN 'queued' ELSE 'failed' END,
-            error_code=CASE WHEN attempts<3 THEN NULL ELSE 'provider-failed' END,
-            error=CASE WHEN attempts<3 THEN NULL ELSE 'attempt limit reached' END
+        SET status=CASE WHEN attempts<$2 THEN 'queued' ELSE 'failed' END,
+            error_code=CASE WHEN attempts<$2 THEN NULL ELSE 'provider-failed' END,
+            error=CASE WHEN attempts<$2 THEN NULL ELSE 'attempt limit reached' END
         WHERE status='running' AND NOT (round_id=ANY($1))",
     )
     .bind(held)
+    .bind(optimizer::OPTIMIZER_CALL_ATTEMPTS)
     .execute(&s.db)
     .await?;
     Ok(())
@@ -112,12 +113,8 @@ async fn spawn_calls(
         if held.values().any(|id| *id == round) {
             continue;
         }
-        let kind = match kind.as_str() {
-            "propose" => Kind::Propose,
-            "screen" => Kind::Screen,
-            "select" => Kind::Select,
-            _ => return Err(optimizer::invariant("Invalid optimizer call kind")),
-        };
+        let kind = OptimizerKind::parse(&kind)
+            .ok_or_else(|| optimizer::invariant("Invalid optimizer call kind"))?;
         let state = s.clone();
         let task = tasks.spawn(async move {
             optimizer::run_call(

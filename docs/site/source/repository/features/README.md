@@ -91,7 +91,7 @@ CI runs all four gates and gives Keycloak its own job. The provider check verifi
 
 The stories use [Behave](https://behave.readthedocs.io/en/stable/tutorial/). Steps call public HTTP, package and browser interfaces; direct SQL arranges bounded receipt/session/ownership faults and inspects fixture membership counts. No statement touches an ambient database.
 
-The supplemental `scripts/test_console_browser.py` command preserves the former
+The supplemental `scripts/check_console_browser.py` command preserves the former
 read-only browser probe through the production identity path: literal script text
 without execution, no-store responses, filtering, 22-release cursor pagination,
 refresh, revoked-session denial, secret redaction, 404 and unchanged stored business

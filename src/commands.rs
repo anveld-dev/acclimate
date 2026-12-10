@@ -16,15 +16,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 
-pub(crate) fn guided_project(project: &str) -> bool {
-    !project.is_empty()
-        && project.len() <= 128
-        && project != "."
-        && project != ".."
-        && project
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
 // Operation keys are the canonical public route the client called
 // (`/v1/workspaces/{p}/...`). Handlers record each retained operation under that
 // path in `operation_records`, `idempotency`, `mutation_audit` and the request
@@ -44,7 +35,7 @@ fn rights(project: &str, path: &str) -> Option<&'static [&'static str]> {
     if p.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
         return None;
     }
-    if !guided_project(project) {
+    if !crate::workspaces::valid_workspace_id(project) {
         return None;
     }
     let uuid = |s: &str| uuid::Uuid::parse_str(s).is_ok() && s.len() == 36;
@@ -488,14 +479,11 @@ pub(crate) struct DurableCommand {
     principal: String,
     key: String,
     request: Value,
-    principal_owned: bool,
 }
 
 #[derive(sqlx::FromRow)]
 struct DurableReceipt {
-    principal_id: String,
-    request: Option<Value>,
-    legacy_fingerprint: Option<String>,
+    request: Value,
     response: Value,
 }
 
@@ -514,7 +502,6 @@ impl DurableCommand {
             principal: principal.into(),
             key: key.to_string(),
             request,
-            principal_owned: false,
         }
     }
 
@@ -540,9 +527,9 @@ impl DurableCommand {
                             "Invalid idempotency key",
                         )
                     })?;
-                let mut command = Self::new(project, scope_id, operation, principal, key, request);
-                command.principal_owned = true;
-                Ok(command)
+                Ok(Self::new(
+                    project, scope_id, operation, principal, key, request,
+                ))
             })
             .transpose()
     }
@@ -565,29 +552,20 @@ impl DurableCommand {
         conflict: impl FnOnce() -> crate::ApiErr,
     ) -> ApiResult<Option<Value>> {
         let stored: Option<DurableReceipt> = sqlx::query_as(
-            "SELECT principal_id,request,legacy_fingerprint,response FROM durable_commands
-             WHERE (project_id,scope,key)=($1,$2,$3) AND (NOT $4 OR principal_id=$5)",
+            "SELECT request,response FROM durable_commands
+             WHERE (project_id,scope,principal_id,key)=($1,$2,$3,$4)",
         )
         .bind(&self.project)
         .bind(&self.scope)
-        .bind(&self.key)
-        .bind(self.principal_owned)
         .bind(&self.principal)
+        .bind(&self.key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
         let Some(stored) = stored else {
             return Ok(None);
         };
-        if stored.principal_id != self.principal {
-            return Err(conflict());
-        }
-        let matches = if let Some(fingerprint) = stored.legacy_fingerprint {
-            fingerprint == crate::digest(&serde_json::to_vec(&self.request).map_err(db)?)
-        } else {
-            stored.request.as_ref() == Some(&self.request)
-        };
-        if matches {
+        if stored.request == self.request {
             Ok(Some(stored.response))
         } else {
             Err(conflict())
@@ -640,9 +618,11 @@ mod tests {
             "δ",
             &"p".repeat(129),
         ] {
-            assert!(!guided_project(project));
+            assert!(!crate::workspaces::valid_workspace_id(project));
         }
-        assert!(guided_project("existing_project-1.2"));
+        assert!(crate::workspaces::valid_workspace_id(
+            "existing_project-1.2"
+        ));
     }
     #[test]
     fn operation_paths_are_canonical_workspace_routes() {

@@ -1,5 +1,3 @@
-import './source-editor.css';
-import './published-source.css';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { Braces, Code2, Download, Ellipsis, Search, ShieldCheck, WrapText } from 'lucide-react';

@@ -9,7 +9,7 @@ pub mod access_config;
 mod auth;
 pub mod runtime;
 pub use access_config::{AccessConfig, OperatorIdentity};
-pub use auth::{validate_access_config, validate_grants};
+pub use auth::validate_grants;
 pub use runtime::RuntimeStatus;
 mod bundles;
 mod channels;

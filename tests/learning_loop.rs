@@ -9,6 +9,8 @@ mod imports;
 mod operations;
 #[path = "learning_loop/optimizer.rs"]
 mod optimizer;
+#[path = "learning_loop/support.rs"]
+mod support;
 #[path = "learning_loop/task_review.rs"]
 mod task_review;
 
@@ -88,7 +90,7 @@ impl Fixture {
             ),
             access: common::access(),
             runtime: Arc::new(RuntimeStatus::new()),
-            optimizer: Some(Arc::new(optimizer::NoChangeModel("fixture"))),
+            optimizer: Some(Arc::new(support::NoChangeModel("fixture"))),
         };
         let (bundle, version) = Self::create_bundle(&state.db, &project).await;
         let app = router(state.clone());
@@ -218,7 +220,7 @@ impl Fixture {
             .await
             .unwrap();
         self.state.runtime.ownership_acquired();
-        executor_tests::verify_provider(&self.internal(), &self.token, &Self::identity()).await;
+        support::verify_provider(&self.internal(), &self.token, &Self::identity()).await;
     }
     fn internal(&self) -> axum::Router {
         acclimate_service::executor::router(
@@ -233,7 +235,7 @@ impl Fixture {
     async fn announce(&self) {
         self.state.runtime.ownership_acquired();
         assert_eq!(
-            executor_tests::post(
+            support::post(
                 &self.internal(),
                 "",
                 &self.token,
@@ -572,7 +574,7 @@ async fn start_and_resume_require_a_configured_optimizer() {
     refused(f.req("POST", "/start", "admin", None, Value::Null).await);
     untouched(&f, false).await;
 
-    f.set_optimizer(Some(Arc::new(optimizer::NoChangeModel("fixture"))));
+    f.set_optimizer(Some(Arc::new(support::NoChangeModel("fixture"))));
     let document = f.ok("GET", "", "reader", None, Value::Null).await;
     assert_eq!(document["optimizerConfigured"], true);
     let started = f.ok("POST", "/start", "admin", None, Value::Null).await;
@@ -669,9 +671,9 @@ async fn retry_idles_then_task_change_wakes_after_rolling_cap() {
     f.seed().await;
     f.spawn_worker();
     let first = f.item("evolve", 1).await;
-    optimizer::evaluate(&f, &first, &[]).await;
+    support::evaluate(&f, &first, &[]).await;
     let held = f.item("heldOut", 1).await;
-    optimizer::evaluate(&f, &held, &[]).await;
+    support::evaluate(&f, &held, &[]).await;
     let idle = f
         .wait_for("", "reader", |r| r["waiting"] == "no-new-evidence")
         .await;
@@ -849,36 +851,9 @@ async fn two_exhausted_leases_fail_the_incumbent_and_pause_after_three_rounds() 
     f.enroll().await;
     f.seed().await;
     f.spawn_worker();
-    let internal = f.internal();
     for number in 1..=3 {
         let item = f.item("evolve", number).await;
-        let mut first = Value::Null;
-        for attempt in 1..=2 {
-            let (status, lease) = executor_tests::post(
-                &internal,
-                "",
-                &f.token,
-                json!({"executor":Fixture::identity()}),
-            )
-            .await;
-            assert_eq!(status, 200);
-            if attempt == 1 {
-                first = lease["rolloutId"].clone()
-            } else {
-                assert_eq!(first, lease["rolloutId"]);
-            }
-            assert_eq!(
-                executor_tests::act(
-                    &internal,
-                    &lease,
-                    "result",
-                    json!({"error":{"code":"executor","message":"fixture"}})
-                )
-                .await
-                .0,
-                204
-            );
-        }
+        support::fail_rollout(&f, "executor", "fixture").await;
         let round = f
             .wait_for(&round_route(&item), "reader", |r| r["state"] == "failed")
             .await;
@@ -1005,14 +980,10 @@ async fn provider_probe_supersedes_old_leases_and_requires_usage() {
             f.req("POST", "/start", "admin", None, Value::Null).await.0,
             409
         );
-        let lease = executor_tests::post(&app, "", &f.token, identity.clone())
-            .await
-            .1;
+        let lease = support::post(&app, "", &f.token, identity.clone()).await.1;
         assert_eq!(lease["kind"], "probe");
         assert_eq!(
-            executor_tests::act(&app, &lease, "heartbeat", json!({}))
-                .await
-                .0,
+            support::act(&app, &lease, "heartbeat", json!({})).await.0,
             200
         );
         if i == 0 {
@@ -1027,7 +998,7 @@ async fn provider_probe_supersedes_old_leases_and_requires_usage() {
                 .await
                 .unwrap();
             assert_eq!(
-                executor_tests::act(&app, &lease, "result", json!({"models":[]}))
+                support::act(&app, &lease, "result", json!({"models":[]}))
                     .await
                     .0,
                 409
@@ -1035,7 +1006,7 @@ async fn provider_probe_supersedes_old_leases_and_requires_usage() {
         } else {
             let results = json!([{"model":"judge","ok":true,"usage":false,"message":"missing usage"},{"model":"task","ok":true,"usage":true,"message":null}]);
             assert_eq!(
-                executor_tests::act(&app, &lease, "result", json!({"models":results}))
+                support::act(&app, &lease, "result", json!({"models":results}))
                     .await
                     .0,
                 204
@@ -1053,9 +1024,7 @@ async fn provider_probe_supersedes_old_leases_and_requires_usage() {
             assert!(state["verification"]["checkedAt"].is_string());
             assert_eq!(state["verification"]["models"], results);
             assert_eq!(
-                executor_tests::post(&app, "", &f.token, identity.clone())
-                    .await
-                    .0,
+                support::post(&app, "", &f.token, identity.clone()).await.0,
                 204
             );
         }
@@ -1071,7 +1040,7 @@ async fn next_round_pins_the_identity_the_executor_last_declared() {
     f.spawn_worker();
     f.item("evolve", 1).await;
     let app = f.internal();
-    let lease = executor_tests::post(&app, "", &f.token, json!({"executor":Fixture::identity()}))
+    let lease = support::post(&app, "", &f.token, json!({"executor":Fixture::identity()}))
         .await
         .1;
     assert_eq!(lease["kind"], "rollout");
@@ -1115,7 +1084,7 @@ async fn stranded_round_expires_without_pausing() {
     f.spawn_worker();
     let item = f.item("evolve", 1).await;
     let app = f.internal();
-    let lease = executor_tests::post(&app, "", &f.token, json!({"executor":Fixture::identity()}))
+    let lease = support::post(&app, "", &f.token, json!({"executor":Fixture::identity()}))
         .await
         .1;
     assert_eq!(lease["kind"], "rollout");
@@ -1124,9 +1093,7 @@ async fn stranded_round_expires_without_pausing() {
         .await
         .unwrap();
     assert_eq!(
-        executor_tests::act(&app, &lease, "heartbeat", json!({}))
-            .await
-            .0,
+        support::act(&app, &lease, "heartbeat", json!({})).await.0,
         200
     );
     assert!(
@@ -1203,4 +1170,38 @@ async fn stranded_round_expires_without_pausing() {
         .unwrap();
     f.wait_for("", "reader", |r| r["waiting"] == "models-not-allowed")
         .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn idempotency_keys_belong_to_their_caller() {
+    let f = Fixture::new().await;
+    f.enroll().await;
+    // Each caller's key is its own: another principal may reuse it, and each replays its own receipt.
+    let first = f
+        .ok("POST", "/pause", "admin", Some("shared-key"), Value::Null)
+        .await;
+    let other = f
+        .ok("POST", "/pause", "app", Some("shared-key"), Value::Null)
+        .await;
+    assert_eq!(
+        f.ok("POST", "/pause", "admin", Some("shared-key"), Value::Null)
+            .await,
+        first
+    );
+    assert_eq!(
+        f.ok("POST", "/pause", "app", Some("shared-key"), Value::Null)
+            .await,
+        other
+    );
+    let enrolled = f
+        .ok("PUT", "", "app", Some("enroll-key"), enrollment())
+        .await;
+    f.ok("PUT", "", "admin", Some("enroll-key"), enrollment())
+        .await;
+    assert_eq!(
+        f.ok("PUT", "", "app", Some("enroll-key"), enrollment())
+            .await,
+        enrolled
+    );
 }

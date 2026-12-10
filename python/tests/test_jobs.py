@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
-from acclimate import Acclimate
+from acclimate import Acclimate, UsageError
 
 
 class DeliveryService:
@@ -100,3 +100,44 @@ class JobDeliveryTest(unittest.TestCase):
                 prepared.version["version"]["digest"],
                 job.version["version"]["digest"],
             )
+
+
+class PagedBundles:
+    """Serves bundle listing pages in order and records the cursors requested."""
+
+    def __init__(self, *pages):
+        self.pages = pages
+        self.cursors = []
+
+    def list_bundles(self, workspace_id, *, cursor=None, limit=50):
+        self.cursors.append(cursor)
+        index = 0 if cursor is None else int(cursor)
+        last = index + 1 == len(self.pages)
+        return {
+            "items": [{"id": id, "name": name} for id, name in self.pages[index]],
+            "nextCursor": None if last else str(index + 1),
+        }
+
+
+class BundleLookupTest(unittest.TestCase):
+    def acclimate(self, bundles):
+        sdk = Acclimate("http://127.0.0.1:9", "w", "token")
+        sdk.client = bundles
+        return sdk
+
+    def test_a_unique_name_resolves_across_pages(self):
+        bundles = PagedBundles([("a", "other")], [("b", "support")])
+        self.assertEqual(self.acclimate(bundles)._bundle_id("support"), "b")
+
+    def test_a_shared_name_raises_instead_of_picking_one(self):
+        bundles = PagedBundles([("a", "support")], [("b", "support")], [("c", "never read")])
+        with self.assertRaises(UsageError) as raised:
+            self.acclimate(bundles)._bundle_id("support")
+        self.assertEqual(raised.exception.field, "bundle")
+        self.assertIn("More than one bundle", str(raised.exception))
+        self.assertEqual(bundles.cursors, [None, "1"])
+
+    def test_a_missing_name_raises(self):
+        with self.assertRaises(UsageError) as raised:
+            self.acclimate(PagedBundles([("a", "other")]))._bundle_id("support")
+        self.assertEqual(raised.exception.field, "bundle")

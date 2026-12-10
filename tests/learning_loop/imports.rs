@@ -1,5 +1,5 @@
 use super::*;
-use executor_tests::{act, post};
+use support::{act, post};
 
 const PROSE: &str =
     "Sorry about the double charge. We refund the second payment within five business days.";

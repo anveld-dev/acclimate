@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from .client import AcclimateClient
-from .delivery import PreparedDelivery, _stage_delivery, resolve_and_cache, system_prompt, validate_payload
+from .client import AcclimateClient, _default_cache_dir, _token_scope
+from .delivery import (
+    PreparedDelivery, _instructions, _stage_delivery, resolve_and_cache, system_prompt, validate_payload,
+)
 from .errors import UsageError
 from .types import BundlePayload, ReleaseResult, VerifiedVersion
 
@@ -29,6 +31,31 @@ def _reason(reason: str) -> str:
     return reason
 
 
+def _bundle_ids_named(client: AcclimateClient, workspace: str, name: str) -> list[str]:
+    """IDs of the bundles named ``name``. Stops at two, enough to tell a unique name from a shared one."""
+    matches: list[str] = []
+    cursor = None
+    while True:
+        page = client.list_bundles(workspace, cursor=cursor, limit=100)
+        matches += [bundle["id"] for bundle in page["items"] if bundle["name"] == name]
+        cursor = page["nextCursor"]
+        if len(matches) > 1 or cursor is None:
+            return matches
+
+
+def find_bundle_id(client: AcclimateClient, workspace: str, name: str) -> str:
+    """The ID of the one bundle named ``name``. Raises ``UsageError`` when none or several share it."""
+    matches = _bundle_ids_named(client, workspace, name)
+    if len(matches) > 1:
+        raise UsageError(
+            f"More than one bundle is named {name!r} in workspace {workspace!r}. Use a unique bundle name.",
+            "bundle",
+        )
+    if not matches:
+        raise UsageError(f"No bundle named {name!r} in workspace {workspace!r}.", "bundle")
+    return matches[0]
+
+
 def _setting(value: str | None, name: str) -> str:
     value = os.getenv(name) if value is None else value
     if not value:
@@ -44,12 +71,9 @@ class Acclimate:
         url = _setting(url, "ACCLIMATE_URL")
         workspace = _setting(workspace, "ACCLIMATE_WORKSPACE")
         token = _setting(token, "ACCLIMATE_TOKEN")
-        scope = "python:" + hashlib.sha256(token.encode()).hexdigest()
-        self.client = AcclimateClient(url, token, scope)
+        self.client = AcclimateClient(url, token, _token_scope(token))
         self.workspace = workspace
-        self.cache_dir = Path(cache_dir) if cache_dir is not None else (
-            Path.home().resolve() / ".cache" / "acclimate" / "python"
-        )
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
 
     @classmethod
     def from_env(cls, *, cache_dir: str | Path | None = None) -> "Acclimate":
@@ -57,15 +81,7 @@ class Acclimate:
         return cls(cache_dir=cache_dir)
 
     def _bundle_id(self, name: str) -> str:
-        cursor = None
-        while True:
-            page = self.client.list_bundles(self.workspace, cursor=cursor)
-            for bundle in page["items"]:
-                if bundle["name"] == name:
-                    return bundle["id"]
-            cursor = page["nextCursor"]
-            if cursor is None:
-                raise UsageError(f"No bundle named {name!r} in workspace {self.workspace!r}.", "bundle")
+        return find_bundle_id(self.client, self.workspace, name)
 
     def release(self, bundle: str, payload: BundlePayload, *, channel: str = "stable",
                 reason: str) -> ReleaseResult:
@@ -132,9 +148,7 @@ class Job:
     @property
     def instructions(self) -> str:
         """The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it."""
-        return "\n\n".join(
-            f["text"] for f in self._version["payload"]["files"] if f["kind"] == "instruction"
-        )
+        return _instructions(self._version["payload"])
 
     @property
     def system_prompt(self) -> str:

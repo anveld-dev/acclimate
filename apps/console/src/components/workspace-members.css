@@ -1,3 +1,58 @@
+.workspace-members-panel {
+  max-width: 1120px;
+}
+.workspace-member-row .workspace-member-identity {
+  width: 60%;
+  white-space: normal;
+}
+.member-identity-heading > .font-medium {
+  overflow-wrap: anywhere;
+}
+.workspace-members-panel [data-slot='table-cell'],
+.workspace-members-panel [data-slot='table-head'] {
+  padding: 14px 16px;
+}
+@media (max-width: 600px) {
+  .workspace-members-panel [data-slot='table-cell'],
+  .workspace-members-panel [data-slot='table-head'] {
+    padding: 12px 8px;
+  }
+}
+
+.member-role-trigger[data-slot='button'] {
+  justify-content: space-between;
+  gap: 6px;
+  padding-inline: 8px;
+  font-weight: 400;
+}
+/* Tooltip and menu triggers replace the button's data-slot, so match the element itself. */
+button.member-actions-trigger {
+  width: 36px;
+  min-width: 36px;
+  padding: 0;
+}
+.member-role-menu [data-slot='dropdown-menu-radio-item'] {
+  min-height: 52px;
+  font-size: var(--type-14);
+  line-height: 20px;
+}
+.member-feedback {
+  max-width: 1120px;
+  font-size: var(--type-14);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  button.member-actions-trigger {
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+.member-role-trigger[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: wait;
+}
 .workspace-members {
   container: members / inline-size;
 }
@@ -20,11 +75,6 @@
 }
 .removal-identity {
   padding-block: 0.5rem;
-}
-.members-empty {
-  padding: 0.75rem 1rem;
-  color: var(--muted-foreground);
-  font-size: 0.875rem;
 }
 .members-cell-label {
   display: none;
@@ -135,7 +185,6 @@
   }
 }
 
-.members-directory-count,
 .member-own-badge {
   border-radius: 4px;
   padding: 2px 6px;

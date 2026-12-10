@@ -6246,9 +6246,18 @@
           },
           "compatibilityTarget": {
             "$ref": "#/components/schemas/CompatibilityTarget"
+          },
+          "origin": {
+            "type": "string",
+            "enum": ["unknown", "created", "example", "imported"],
+            "description": "How the bundle was first made. A bundle created without a bundle setup is `unknown`."
+          },
+          "sourceLabel": {
+            "type": ["string", "null"],
+            "description": "The short label given when the bundle was set up, or null."
           }
         },
-        "required": ["id", "name", "workspaceId", "createdAt", "compatibilityTarget"]
+        "required": ["id", "name", "workspaceId", "createdAt", "compatibilityTarget", "origin", "sourceLabel"]
       },
       "VersionMetadata": {
         "type": "object",

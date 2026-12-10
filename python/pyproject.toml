@@ -34,7 +34,3 @@ Issues = "https://github.com/anveld-dev/acclimate/issues"
 
 [tool.flit.module]
 name = "acclimate"
-
-[tool.flit.sdist]
-include = ["tests/"]
-exclude = ["**/__pycache__"]

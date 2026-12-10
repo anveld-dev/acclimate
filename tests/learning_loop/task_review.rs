@@ -255,7 +255,7 @@ async fn failed_checks_run_again_without_a_new_revision() {
     assert!(history[0].0 <= revision);
     // The next executor poll queues the admission check on the same row.
     f.state.runtime.ownership_acquired();
-    let (status, lease) = executor_tests::post(
+    let (status, lease) = support::post(
         &f.internal(),
         "",
         &f.token,

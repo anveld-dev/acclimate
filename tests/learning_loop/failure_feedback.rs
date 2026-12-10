@@ -1,33 +1,5 @@
 use super::*;
-
-/// Fails the next queued rollout on both of its attempts with this error.
-async fn fail_rollout(f: &Fixture, code: &str, message: &str) {
-    let internal = f.internal();
-    let mut first = Value::Null;
-    for attempt in 1..=2 {
-        let (status, lease) = executor_tests::post(
-            &internal,
-            "",
-            &f.token,
-            json!({"executor":Fixture::identity()}),
-        )
-        .await;
-        assert_eq!(status, 200, "{lease}");
-        if attempt == 1 {
-            first = lease["rolloutId"].clone();
-        } else {
-            assert_eq!(first, lease["rolloutId"]);
-        }
-        let reply = executor_tests::act(
-            &internal,
-            &lease,
-            "result",
-            json!({"error":{"code":code,"message":message}}),
-        )
-        .await;
-        assert_eq!(reply.0, 204, "{}", reply.1);
-    }
-}
+use support::{evaluate, fail_rollout};
 
 async fn failed_rounds(f: &Fixture) -> i32 {
     sqlx::query_scalar("SELECT failed_rounds FROM learning_loops")
@@ -75,7 +47,7 @@ async fn held_out_failure_reports_its_code_only() {
     f.seed().await;
     f.spawn_worker();
     let evolve = f.item("evolve", 1).await;
-    optimizer::evaluate(&f, &evolve, &[]).await;
+    evaluate(&f, &evolve, &[]).await;
     f.item("heldOut", 1).await;
     fail_rollout(
         &f,
@@ -259,9 +231,9 @@ async fn waiting_loop_reports_the_tasks_needed_and_the_next_round_time() {
     f.seed().await;
     f.spawn_worker();
     let first = f.item("evolve", 1).await;
-    optimizer::evaluate(&f, &first, &[]).await;
+    evaluate(&f, &first, &[]).await;
     let held = f.item("heldOut", 1).await;
-    optimizer::evaluate(&f, &held, &[]).await;
+    evaluate(&f, &held, &[]).await;
     let idle = f
         .wait_for("", "reader", |r| r["waiting"] == "no-new-evidence")
         .await;

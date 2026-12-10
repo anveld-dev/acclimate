@@ -11,18 +11,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Removed production-correction outcomes (`POST /v1/workspaces/{workspaceId}/bundles/{bundleId}/learning/outcomes`, `AcclimateClient.reportLearningOutcome` / `report_learning_outcome`, `LearningOutcomeRequest`, `LearningOutcomeReceipt`, `LearningGrading`, and `job.expect()`). Evaluation suites are managed through task imports, the console, or the task API.
 - TypeScript `createAcclimate().job(bundle, options)` no longer accepts `input` or `outcomeId` and no longer exposes `job.outcomeId` or `job.expect()`.
 - Python `Acclimate.job(bundle, *, channel="stable")` no longer accepts `input` (passing `input=` raises `TypeError`) and `Job` no longer exposes `outcome_id` or `expect()`.
+- The TypeScript SDK no longer exports `TaskExecutionError`, `InfrastructureError`, `ExecutionResult` or `GradeResult`, which were left over from the removed manual comparison. No SDK function threw or returned them.
+- Python `Acclimate.job()`, `release()` and `rollback()` and their async forms raise `UsageError` when more than one bundle has the given name, instead of using the first match. This matches the TypeScript SDK.
+- Every plugin package now requires Node.js 22.22.0 or later, the same as the SDK.
+- The service rejects a judged rollout whose score doesn't match its criteria votes. It no longer accepts a plain 1 or 0 score from executors that predate partial credit.
 
 ### Added
 
 - Added RRSI-inspired learning loop guardrails: empirical repeat-rollout noise band (`noiseBand`), lineage-scoped `bestScore`, `passingCaseIds`/`failingCaseIds` regression guards, mean task-token tracking (`meanTaskTokens`) with a relative + absolute floor cost budget, stall/exploration/pruning signals (`regularization`), and automatic incumbent retention (`no-admissible-candidates`) when no evaluated candidate clears the guardrails.
 
-## [0.3.0] - 2026-12-13
+### Changed
+
+- Migration `0029_durable_command_requests.sql` drops the unused `legacy_fingerprint` and `legacy_normalized` columns from `durable_commands`.
+- `POST /v1/workspaces/{workspaceId}/bundles` now returns `origin` and `sourceLabel`, as bundle listings and bundle setups already did. The OpenAPI `Bundle` schema and the Python `Bundle` type mark both as required.
+- The error logged when the service loses its singleton database lock now reads "service singleton ownership lost". The exit code is still 75.
+- Python `LearningTask` now types `group`, `source`, `author`, `sourceFile`, `sourceRow`, `confirmedBy`, `admissionReason` and `flagReason`. `Bundle` types `origin` and `sourceLabel`, and `ConnectionObservationPage` is now `Page[ConnectionObservation]`.
+- TypeScript `LearningSelection` now types `reasoningEffort`, matching the Python SDK and the HTTP contract.
+
+### Fixed
+
+- A learning enrollment, loop control or rollback that reused an idempotency key another principal had already used failed with 503 `unavailable`. Keys now belong to the caller that sent them, as on every other write.
+
+## [0.3.0] - 2026-11-26
 
 ### Breaking
 
 - The SDK is now `@anveld/acclimate-sdk`. Add the `acclimate-` prefix to the four native plugin names under `@anveld` as well. Update dependency names and TypeScript imports when upgrading from `0.2.0`.
 
-## [0.2.0] - 2026-12-13
+## [0.2.0] - 2026-11-26
 
 ### Breaking
 

@@ -16,16 +16,6 @@
 .file-navigator-polished .file-navigator-heading {
   min-height: 36px;
 }
-.file-navigator-actions {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: auto;
-}
-.file-icon-action > svg {
-  width: 16px;
-  height: 16px;
-}
 .file-navigator-polished .file-tree {
   flex: 0 1 auto;
   min-height: 0;

@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 
 from ..delivery import DeliveryError, validate_payload
-from ..skills import select_approved_memory
+from ..skills import _BLOCK_SCALAR, _KEY_LINE, _unquote, select_approved_memory
 from ..types import DeliveryReceiptRequest, VerifiedVersion
 from . import DeliveryInput, run_cleanup_async, unwrap_source
 
@@ -28,19 +28,9 @@ CLAUDE_PROJECT_OVERLAY: tuple[str, ...] = (
 )
 
 _SAFE_SKILL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_KEY_LINE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$", re.DOTALL)
-_BLOCK_SCALAR = re.compile(r"^[>|](?:[-+][1-9]?|[1-9][-+]?)?(?:[ \t]+#.*)?[ \t]*$", re.DOTALL)
-_QUOTED = re.compile(r'^(["\']).*\1$', re.DOTALL)
 _OVERLAY_MAX_FILES = 256
 _OVERLAY_MAX_BYTES = 1024 * 1024
 _OVERLAY_MAX_DEPTH = 16
-
-
-def _unquote(value: str) -> str | None:
-    trimmed = value.rstrip(" \t")
-    if _QUOTED.match(trimmed):
-        return trimmed[1:-1]
-    return None
 
 
 def _metadata_problem(text: str, name: str) -> str | None:

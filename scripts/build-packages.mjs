@@ -1,7 +1,7 @@
 import { cp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { writeReleaseMetadata } from './packaging/release-metadata.mjs';
+import { packageNames, writeReleaseMetadata } from './packaging/release-metadata.mjs';
 import { cleanPackageEmissions, packageBuildInputs, writePackageBuildReceipt } from './packaging/build-receipt.mjs';
 
 await writeReleaseMetadata(resolve('.'));
@@ -32,16 +32,7 @@ async function verifyLocalImports(directory, distributionRoot = resolve(director
 // Compile with the repository's NodeNext configuration, then give each package its
 // own self-contained output tree. The source tree's relative cross-package imports
 // become the supported SDK package entry points in the distribution.
-for (const name of [
-  'sdk',
-  'codex-plugin',
-  'claude-plugin',
-  'pi-plugin',
-  'cursor-plugin',
-  'ai-sdk-plugin',
-  'openai-agents-plugin',
-  'langchain-plugin',
-]) {
+for (const name of packageNames) {
   const output = join('packages', name, 'dist');
   await rm(output, { recursive: true, force: true });
   await cp(join('dist', 'packages', name, 'src'), output, { recursive: true });

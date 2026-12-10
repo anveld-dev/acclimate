@@ -28,12 +28,19 @@ class CreateBundleRequest(TypedDict):
     compatibilityTarget: NotRequired[CompatibilityTarget]
 
 
+_BundleSetupOrigin = Literal["created", "example", "imported"]
+# Bundles created before bundle setups recorded an origin report "unknown". A setup cannot send it.
+BundleOrigin = Literal[_BundleSetupOrigin, "unknown"]
+
+
 class Bundle(TypedDict):
     id: str
     name: str
     workspaceId: str
     compatibilityTarget: CompatibilityTarget
     createdAt: str
+    origin: BundleOrigin
+    sourceLabel: str | None
 
 
 class VersionMetadata(TypedDict):
@@ -120,16 +127,14 @@ class ConnectionObservation(TypedDict):
     latestObservation: ConnectionLatestObservation | None
 
 
-class ConnectionObservationPage(TypedDict):
-    items: list[ConnectionObservation]
-    nextCursor: str | None
-
-
 class Page(TypedDict, Generic[_T]):
     """A bounded service listing. Send ``nextCursor`` back unchanged as ``cursor``."""
 
     items: list[_T]
     nextCursor: str | None
+
+
+ConnectionObservationPage = Page[ConnectionObservation]
 
 
 class Workspace(TypedDict):
@@ -144,12 +149,9 @@ class Channel(TypedDict):
     versionId: str
 
 
-BundleOrigin = Literal["created", "example", "imported", "unknown"]
-
-
 class BundleSetupRequest(TypedDict):
     name: str
-    origin: Literal["created", "example", "imported"]
+    origin: _BundleSetupOrigin
     channel: str
     payload: BundlePayload
     reason: str
@@ -584,10 +586,19 @@ class LearningTaskEdit(TypedDict):
 
 class LearningTask(TypedDict):
     taskId: str
+    group: str
     input: LearningJson
     grader: LearningJson
+    source: str
+    author: str | None
+    sourceFile: str | None
+    sourceRow: int | None
+    confirmedBy: str | None
     split: str
     admission: str
+    admissionReason: str | None
+    # Present only on a flagged task.
+    flagReason: NotRequired[str]
     addedRevision: int
 
 

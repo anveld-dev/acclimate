@@ -3,8 +3,8 @@ use super::{
     evaluations::Measurement,
     memory, missing,
     optimizer::{
-        self, Candidate, Kind, OptimizerModel, Pins, Screen, Selection, Verdict, invariant, stored,
-        version,
+        self, Candidate, OptimizerKind, OptimizerModel, Pins, Screen, Selection, Verdict,
+        invariant, stored, version,
     },
     positive_setting, schedule,
 };
@@ -20,6 +20,8 @@ use uuid::Uuid;
 const MAX_MEASUREMENT_RETRIES: i32 = 2;
 const CLEAR_DROP: f64 = 0.10;
 const MIN_FLIPS: usize = 2;
+/// Candidates proposed per round (the paper's k), numbered 1 through k.
+const CANDIDATES_PER_ROUND: i16 = 5;
 
 static CLEAN_SCAN: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| json!({"clean": true, "findings": []}));
@@ -118,7 +120,7 @@ async fn scoring_incumbent(
         }
         "scored" => {
             let pins = Pins::load(tx, round.id).await?;
-            optimizer::enqueue(tx, &pins, Kind::Propose, 1).await?;
+            optimizer::enqueue(tx, &pins, OptimizerKind::Propose, 1).await?;
             sqlx::query(
                 "UPDATE learning_rounds SET state='proposing',incumbent_score=$2 WHERE id=$1",
             )
@@ -202,7 +204,7 @@ struct Call {
 async fn result(
     tx: &mut Tx<'_>,
     round: &Pins,
-    kind: Kind,
+    kind: OptimizerKind,
     sample: i16,
 ) -> Result<Option<Call>, sqlx::Error> {
     sqlx::query_as(
@@ -244,7 +246,7 @@ async fn proposing(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), s
     .bind(round.id)
     .fetch_one(&mut **tx)
     .await?;
-    let Some(call) = result(tx, round, Kind::Propose, sample).await? else {
+    let Some(call) = result(tx, round, OptimizerKind::Propose, sample).await? else {
         return Ok(());
     };
     let output = call.output.unwrap_or(Value::Null);
@@ -287,8 +289,8 @@ async fn proposing(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), s
         .bind(scan)
         .execute(&mut **tx)
         .await?;
-    if sample < 5 {
-        optimizer::enqueue(tx, round, Kind::Propose, sample + 1).await
+    if sample < CANDIDATES_PER_ROUND {
+        optimizer::enqueue(tx, round, OptimizerKind::Propose, sample + 1).await
     } else {
         let (generated, provider_failed): (i64, i64) = sqlx::query_as("SELECT
             count(*) FILTER (WHERE status='generated'),count(*) FILTER (WHERE drop_reason='provider-failed')
@@ -297,9 +299,9 @@ async fn proposing(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), s
             .fetch_one(&mut **tx)
             .await?;
         if generated > 0 {
-            optimizer::enqueue(tx, round, Kind::Screen, 0).await?;
+            optimizer::enqueue(tx, round, OptimizerKind::Screen, 0).await?;
             set_state(tx, round, "screening").await
-        } else if provider_failed == 5 {
+        } else if provider_failed == i64::from(CANDIDATES_PER_ROUND) {
             fail_round(tx, row, round.id, "optimizer-unavailable").await
         } else {
             keep(tx, row, round, "no-candidates", None).await
@@ -311,7 +313,7 @@ async fn selector_result(
     tx: &mut Tx<'_>,
     row: &LoopRow,
     round: &Pins,
-    kind: Kind,
+    kind: OptimizerKind,
 ) -> Result<Option<(Value, String)>, sqlx::Error> {
     let Some(call) = result(tx, round, kind, 0).await? else {
         return Ok(None);
@@ -333,7 +335,7 @@ async fn selector_result(
 }
 
 async fn screening(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), sqlx::Error> {
-    let Some((output, _)) = selector_result(tx, row, round, Kind::Screen).await? else {
+    let Some((output, _)) = selector_result(tx, row, round, OptimizerKind::Screen).await? else {
         return Ok(());
     };
     let screen: Screen = stored(&output)?;
@@ -458,7 +460,9 @@ async fn evaluating(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), 
 }
 
 async fn selecting(tx: &mut Tx<'_>, row: &LoopRow, round: &Pins) -> Result<(), sqlx::Error> {
-    let Some((output, input_digest)) = selector_result(tx, row, round, Kind::Select).await? else {
+    let Some((output, input_digest)) =
+        selector_result(tx, row, round, OptimizerKind::Select).await?
+    else {
         return Ok(());
     };
     let record_effort = |mut selection: Value| {
@@ -499,13 +503,7 @@ async fn adopt(
     round: &Pins,
     selection: Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!(
-            "promotion:{}:{}:{}",
-            row.project_id, row.bundle_id, round.channel
-        ))
-        .execute(&mut **tx)
-        .await?;
+    channels::lock_promotion(tx, &row.project_id, row.bundle_id, &round.channel).await?;
     let revision: i64 = sqlx::query_scalar(
         "SELECT revision FROM channels WHERE (project_id,bundle_id,name)=($1,$2,$3) FOR UPDATE",
     )
@@ -703,9 +701,24 @@ async fn alert_incomplete_check(
         .bind(alert)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("INSERT INTO learning_alert_deliveries(round_id,user_id) SELECT $1,u.id FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$2 AND m.role='admin' AND u.email_verified ON CONFLICT DO NOTHING")
+    queue_admin_alerts(tx, round, &row.project_id, None).await
+}
+
+/// Queues one alert email per verified workspace admin. `scores` is the previous pass rate,
+/// the current pass rate and the flipped task count, when the alert reports a regression.
+async fn queue_admin_alerts(
+    tx: &mut Tx<'_>,
+    round: Uuid,
+    project: &str,
+    scores: Option<(f64, f64, i32)>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO learning_alert_deliveries(round_id,user_id,previous_score,score,flipped_tasks)
+        SELECT $1,u.id,$2,$3,$4 FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$5 AND m.role='admin' AND u.email_verified ON CONFLICT DO NOTHING")
         .bind(round)
-        .bind(&row.project_id)
+        .bind(scores.map(|s| s.0))
+        .bind(scores.map(|s| s.1))
+        .bind(scores.map(|s| s.2))
+        .bind(project)
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -816,12 +829,7 @@ pub(super) async fn restore(
         )
     };
     let adopted = adopted.ok_or_else(stale)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!(
-            "promotion:{}:{}:{}",
-            row.project_id, row.bundle_id, channel
-        ))
-        .execute(&mut **tx)
+    channels::lock_promotion(tx, &row.project_id, row.bundle_id, &channel)
         .await
         .map_err(db)?;
     let (head, current, digest): (Uuid, i64, String) = sqlx::query_as("SELECT c.version_id,c.revision,v.digest FROM channels c JOIN versions v ON v.id=c.version_id WHERE (c.project_id,c.bundle_id,c.name)=($1,$2,$3) FOR UPDATE OF c")
@@ -869,19 +877,7 @@ fn clear_drop(parent_rate: f64) -> f64 {
 }
 
 fn regression(parent: &Measurement, child: &Measurement) -> (bool, usize) {
-    let passed: std::collections::HashSet<_> = parent
-        .report
-        .cases
-        .iter()
-        .filter(|c| evaluations::case_passes(c))
-        .map(|c| &c.case_id)
-        .collect();
-    let flips = child
-        .report
-        .cases
-        .iter()
-        .filter(|c| passed.contains(&c.case_id) && !evaluations::case_passes(c))
-        .count();
+    let flips = evaluations::newly_failing(&parent.report, &child.report).count();
     let parent_rate = pass_rate(parent);
     (
         pass_rate(child) <= parent_rate - clear_drop(parent_rate) + f64::EPSILON
@@ -896,8 +892,7 @@ fn regression(parent: &Measurement, child: &Measurement) -> (bool, usize) {
 fn pass_rate(measurement: &Measurement) -> f64 {
     let cases = &measurement.report.cases;
     let rate = |case: &evaluations::CaseReport| {
-        let passed = case.rollouts.iter().filter(|r| r["passed"] == true).count();
-        passed as f64 / case.rollouts.len().max(1) as f64
+        evaluations::passed_rollouts(case) as f64 / case.rollouts.len().max(1) as f64
     };
     cases.iter().map(rate).sum::<f64>() / cases.len().max(1) as f64
 }
@@ -993,15 +988,13 @@ async fn monitor(
                     .execute(&mut **tx)
                     .await?;
             }
-            sqlx::query("INSERT INTO learning_alert_deliveries(round_id,user_id,previous_score,score,flipped_tasks)
-                SELECT $1,u.id,$2,$3,$4 FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$5 AND m.role='admin' AND u.email_verified ON CONFLICT DO NOTHING")
-                .bind(round.id)
-                .bind(previous_rate)
-                .bind(rate)
-                .bind(flips as i32)
-                .bind(&row.project_id)
-                .execute(&mut **tx)
-                .await?;
+            queue_admin_alerts(
+                tx,
+                round.id,
+                &row.project_id,
+                Some((previous_rate, rate, flips as i32)),
+            )
+            .await?;
         }
     }
     sqlx::query("UPDATE learning_loops SET alert=$3 WHERE (project_id,bundle_id)=($1,$2) AND alert IS DISTINCT FROM $3")

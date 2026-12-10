@@ -8,7 +8,7 @@ FULL = frozenset({"full", "unit", "bdd"})
 DOC_FILES = {
     "docs/site/build-info.json", "docs/site/site-manifest.json", "docs/development.md", "features/README.md",
 }
-DOC_SECTIONS = {"docs/architecture", "docs/design", "docs/implementation", "docs/research"}
+DOC_SECTIONS = {"docs/architecture", "docs/design"}
 
 
 def documentation(path):

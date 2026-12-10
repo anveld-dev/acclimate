@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 from playwright.sync_api import expect
 from scripts.bdd.world import World
-from scripts.bdd.run import pg_bin
+from scripts.productization.qualify import pg_bin
 
 
 def run(args):

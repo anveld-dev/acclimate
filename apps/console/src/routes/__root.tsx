@@ -27,6 +27,7 @@ import bundleLibraryStyles from '../components/bundle-library.css?url';
 import settingsPageStyles from '../components/settings-pages.css?url';
 import changesReleasesStyles from '../components/changes-releases.css?url';
 import versionInspectorStyles from '../components/version-inspector.css?url';
+import publishedSourceStyles from '../components/published-source.css?url';
 
 export const Route = createRootRoute({
   loader: async ({ location, cause }) => {
@@ -57,7 +58,6 @@ export const Route = createRootRoute({
       { rel: 'stylesheet', href: bundleHeaderStyles },
       { rel: 'stylesheet', href: syntaxStyles },
       { rel: 'stylesheet', href: fileWorkspaceStyles },
-      { rel: 'stylesheet', href: sourceEditorStyles },
       { rel: 'stylesheet', href: sdkSetupStyles },
       { rel: 'stylesheet', href: changesReleasesStyles },
       { rel: 'stylesheet', href: versionInspectorStyles },
@@ -66,6 +66,9 @@ export const Route = createRootRoute({
       { rel: 'stylesheet', href: workspaceMemberStyles },
       { rel: 'stylesheet', href: bundleLibraryStyles },
       { rel: 'stylesheet', href: settingsPageStyles },
+      // Source view rules load last so they override the shared workspace styles.
+      { rel: 'stylesheet', href: sourceEditorStyles },
+      { rel: 'stylesheet', href: publishedSourceStyles },
       { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
     ],
   }),

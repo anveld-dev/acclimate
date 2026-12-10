@@ -57,22 +57,19 @@ impl RuntimeStatus {
         WorkerLifetime(self.clone())
     }
     pub async fn wait_for_worker(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.worker_live.load(Ordering::SeqCst) {
-                return;
-            }
-            changed.await;
-        }
+        self.wait_until(|status| status.worker_live.load(Ordering::SeqCst))
+            .await;
     }
     pub async fn wait_for_drain(&self) {
+        self.wait_until(Self::is_draining).await;
+    }
+    /// Registers for the next change before checking, so no notification is missed.
+    async fn wait_until(&self, done: impl Fn(&Self) -> bool) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.is_draining() {
+            if done(self) {
                 return;
             }
             changed.await;

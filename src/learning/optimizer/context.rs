@@ -72,13 +72,6 @@ impl HistoryRound {
         }
     }
 
-    pub(in crate::learning) fn selection_sample(&self) -> Option<i64> {
-        self.selection
-            .as_ref()
-            .and_then(|s| s.get("sample"))
-            .and_then(Value::as_i64)
-    }
-
     pub(in crate::learning) fn selection_reason(&self) -> Option<&Value> {
         self.selection
             .as_ref()
@@ -238,15 +231,18 @@ pub(super) async fn load_prior_rounds(
     Ok(history)
 }
 
-/// Project the newest-first lineage slice matching the current round's `(task_revision, runtime, channel)`.
-pub(super) fn lineage_rounds_for(prior: &[HistoryRound], round: &Pins) -> Vec<LineageRound> {
+/// Project the newest-first lineage slice matching a round's `(task_revision, runtime, channel)`.
+pub(in crate::learning) fn lineage_rounds(
+    prior: &[HistoryRound],
+    evolve_revision: i64,
+    runtime: &Option<Value>,
+    channel: &str,
+) -> Vec<LineageRound> {
     prior
         .iter()
         .rev()
         .filter(|r| {
-            r.evolve_revision == round.evolve_revision
-                && r.runtime == round.runtime
-                && r.channel == round.channel
+            r.evolve_revision == evolve_revision && &r.runtime == runtime && r.channel == channel
         })
         .map(HistoryRound::to_lineage_round)
         .collect()

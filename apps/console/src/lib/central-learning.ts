@@ -172,11 +172,3 @@ export function describeFailureCause(code: string) {
     'A run failed with error ' + code + '. Ask the operator to check the executor.'
   );
 }
-
-/** Shows the start of a task ID, which is enough to tell tasks apart in a list. */
-export function shortTaskId(id: string) {
-  return id.length > 12 ? id.slice(0, 8) + '…' : id;
-}
-
-/** The Learning page opens the card with this element ID when the URL names it. */
-export const taskAnchor = (id: string) => 'task-' + id;

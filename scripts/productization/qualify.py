@@ -81,7 +81,7 @@ class Harness:
 
     def start_database(self):
         self.pg('initdb', '-D', str(self.dir / 'pg'), '-U', 'qualification', '-A', 'trust', '--no-locale')
-        self.pg('pg_ctl', '-D', str(self.dir / 'pg'), '-l', str(self.dir / 'postgres.log'), '-o', f"-p {self.pg_port} -h 127.0.0.1 -c unix_socket_directories=''", '-o', '-c max_connections=200', '-w', 'start')
+        self.pg('pg_ctl', '-D', str(self.dir / 'pg'), '-l', str(self.dir / 'postgres.log'), '-o', f"-p {self.pg_port} -h 127.0.0.1 -c unix_socket_directories=''", '-o', '-c max_connections=200 -c fsync=off -c synchronous_commit=off -c full_page_writes=off', '-w', 'start')
 
     def start(self):
         self.start_database()

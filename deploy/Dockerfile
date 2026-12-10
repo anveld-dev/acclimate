@@ -1,10 +1,24 @@
 FROM rust:1.89-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock ./
 COPY executor/Cargo.toml ./executor/Cargo.toml
+COPY executor/provider-address/Cargo.toml ./executor/provider-address/Cargo.toml
+COPY executor/protocol/Cargo.toml ./executor/protocol/Cargo.toml
+RUN mkdir -p src executor/src executor/provider-address/src executor/protocol/src && \
+    printf '' > src/lib.rs && \
+    printf 'fn main() {}\n' > src/main.rs && \
+    printf 'fn main() {}\n' > executor/src/main.rs && \
+    printf '' > executor/provider-address/src/lib.rs && \
+    printf '' > executor/protocol/src/lib.rs && \
+    cargo build --locked --release -p acclimate-service && \
+    rm -rf src executor/provider-address/src executor/protocol/src \
+      target/release/.fingerprint/acclimate-* \
+      target/release/deps/libacclimate_* \
+      target/release/deps/acclimate_* \
+      target/release/acclimate-service
+COPY build.rs ./
 COPY executor/provider-address ./executor/provider-address
 COPY executor/protocol ./executor/protocol
-RUN mkdir -p executor/src && printf 'fn main() {}\n' > executor/src/main.rs
 COPY migrations ./migrations
 COPY src ./src
 RUN cargo build --locked --release -p acclimate-service

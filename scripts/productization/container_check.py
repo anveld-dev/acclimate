@@ -170,7 +170,7 @@ https://127.0.0.1 {
   reverse_proxy service:3000
 }
 ''')
-        environment = {k:v for k,v in os.environ.items() if k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG')}
+        environment = {k:v for k,v in os.environ.items() if k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG','BUILDX_BUILDER','COMPOSE_BAKE')}
         environment.update(ACCLIMATE_CONFIG_DIR=str(directory), COMPOSE_PROFILES='',
                            CONSOLE_HOST='localhost', API_HOST='127.0.0.1', KEYCLOAK_HOST='auth.fixture.invalid',
                            ACME_EMAIL='fixture@example.invalid')

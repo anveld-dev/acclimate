@@ -166,11 +166,16 @@ jobs:
           for digest in "${digests[@]}"; do
             sources+=("$name@sha256:$digest")
           done
-          docker buildx imagetools create --tag "$name:$VERSION" --tag "$name:latest" \
+          attempt=1
+          until docker buildx imagetools create --tag "$name:$VERSION" --tag "$name:latest" \
             --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --annotation "index:org.opencontainers.image.version=$VERSION" \
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
-            "${sources[@]}"
+            "${sources[@]}"; do
+            if [ "$attempt" -ge 3 ]; then exit 1; fi
+            sleep $((attempt * 5))
+            attempt=$((attempt + 1))
+          done
           docker buildx imagetools inspect "$name:$VERSION"
 
   release:

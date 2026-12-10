@@ -5,8 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-export const SOURCE_POLICY = 'repository-source-policy-v1';
-export const LIMITS = Object.freeze({
+const SOURCE_POLICY = 'repository-source-policy-v1';
+const LIMITS = Object.freeze({
   sourceFiles: 1000,
   sourceFileBytes: 1024 * 1024,
   sourceBytes: 16 * 1024 * 1024,
@@ -104,7 +104,7 @@ export function matchesPattern(pattern, file) {
   };
   return walk(0, 0);
 }
-export const matchesAny = (patterns, file) => patterns.some((pattern) => pattern === file || (isPattern(pattern) && matchesPattern(pattern, file)));
+const matchesAny = (patterns, file) => patterns.some((pattern) => pattern === file || (isPattern(pattern) && matchesPattern(pattern, file)));
 
 /**
  * Validate a portable path inventory. `allowDotPaths` admits exact dot-prefixed

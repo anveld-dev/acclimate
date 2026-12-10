@@ -11,7 +11,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { AcclimateClient, ApiError, defaultCacheDir, resolveAndCache } from '@anveld/acclimate-sdk';
+import { AcclimateClient, ApiError, defaultCacheDir, fileKindForPath, resolveAndCache } from '@anveld/acclimate-sdk';
 import type { BundlePayload, LearningLoop, LearningRoundSummary } from '@anveld/acclimate-sdk';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -33,8 +33,7 @@ async function payloadFromDirectory(directory: string): Promise<BundlePayload> {
     .sort();
   const files = [];
   for (const path of paths) {
-    const kind = path.startsWith('skills/') ? 'skill' : path.startsWith('memory/') ? 'memory' : 'instruction';
-    files.push({ path, kind, text: await readFile(join(directory, path), 'utf8') } as const);
+    files.push({ path, kind: fileKindForPath(path), text: await readFile(join(directory, path), 'utf8') });
   }
   return { schemaVersion: 1, files };
 }

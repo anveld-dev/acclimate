@@ -7,6 +7,6 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["packages/*/src/**/*.ts", "examples/**/*.ts"],
-  "exclude": ["**/tests/**", "examples/self-improvement-memory"]
+  "include": ["packages/*/src/**/*.ts"],
+  "exclude": ["**/tests/**"]
 }

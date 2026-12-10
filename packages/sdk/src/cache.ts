@@ -22,7 +22,6 @@ import type {
 } from './types.js';
 import { DeliveryError } from './validation.js';
 import { verifyPayloadBytes } from './verification.js';
-export { DeliveryError, validatePayload } from './validation.js';
 export type Selection =
   | { workspaceId: string; bundleId: string; channel: string }
   | { workspaceId: string; bundleId: string; versionId: string };

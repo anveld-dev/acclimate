@@ -1,6 +1,7 @@
 {
   "name": "@anveld/acclimate-codex-plugin",
   "version": "0.3.0",
+  "description": "Acclimate integration for the Codex SDK.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -24,7 +25,7 @@
     "QUALIFICATION.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.22.0"
   },
   "peerDependencies": {
     "@anveld/acclimate-sdk": "^0.3.0"

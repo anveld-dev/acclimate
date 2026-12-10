@@ -277,6 +277,8 @@ export interface LearningSelection {
   digest: string | null;
   reason: string;
   model: string;
+  /** Present when the round pinned an optimizer reasoning effort. */
+  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | null;
   inputDigest: string;
 }
 export interface LearningCandidate {

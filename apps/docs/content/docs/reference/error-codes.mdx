@@ -16,7 +16,6 @@ Every error the SDKs raise on purpose has a stable `code`. Catch `AcclimateError
 | `DeliveryError` | `acclimate.DeliveryError` | A bundle version could not be resolved, verified, cached or written safely | None |
 
 - The Python `UsageError` is also a `ValueError`. The TypeScript `TransportError` keeps the underlying error as `cause`.
-- TypeScript also exports `TaskExecutionError` (`task.failed`) and `InfrastructureError` (`infrastructure.failed`) for your own code to throw. No SDK function throws or catches them.
 
 ## Usage and transport codes
 

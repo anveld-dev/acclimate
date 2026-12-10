@@ -35,9 +35,6 @@ export type {
   DeliveryObserver,
   DeliveryReporter,
 } from './reporting.js';
-export { TaskExecutionError, InfrastructureError } from './compare.js';
-export type { ExecutionResult, GradeResult } from './compare.js';
-
 export { compatibilityIssues, assertCompatible } from './compatibility.js';
 export type { CompatibilityIssue } from './compatibility.js';
 export { createAcclimate } from './jobs.js';

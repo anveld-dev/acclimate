@@ -61,7 +61,7 @@ impl Evaluation {
             doc["passedCases"] = json!(self.held_out_passed_cases.unwrap_or_else(|| {
                 self.report.cases.iter().filter(|c| case_passes(c)).count() as i64
             }));
-            doc["error"] = json!(self.error.as_deref().map(safe_held_out_error));
+            doc["error"] = json!(self.error.as_ref().map(|_| SAFE_HELD_OUT_ERROR));
         }
         if self.split == "evolve" {
             doc["caseSummaries"] = json!(self.report.cases.iter().map(|case| {
@@ -84,9 +84,8 @@ pub(super) fn mean_score(case: &CaseReport) -> f64 {
         / case.rollouts.len().max(1) as f64
 }
 
-pub(super) fn safe_held_out_error(_: &str) -> &str {
-    "held-out-evaluation-failed"
-}
+/// The only held-out error detail that callers see, whatever the stored cause.
+pub(super) const SAFE_HELD_OUT_ERROR: &str = "held-out-evaluation-failed";
 
 fn wire_split(split: &str) -> &str {
     if split == "held_out" {
@@ -151,6 +150,24 @@ pub(super) fn passed_rollouts(case: &CaseReport) -> usize {
 
 pub(super) fn case_passes(case: &CaseReport) -> bool {
     passed_rollouts(case) >= PASS_COUNT
+}
+
+/// Cases in `after` that fail although the same case passed in `before`.
+pub(super) fn newly_failing<'a>(
+    before: &Report,
+    after: &'a Report,
+) -> impl Iterator<Item = &'a String> {
+    let passed: std::collections::HashSet<&str> = before
+        .cases
+        .iter()
+        .filter(|case| case_passes(case))
+        .map(|case| case.case_id.as_str())
+        .collect();
+    after
+        .cases
+        .iter()
+        .filter(move |case| !case_passes(case) && passed.contains(case.case_id.as_str()))
+        .map(|case| &case.case_id)
 }
 
 struct NewEvaluation<'a> {

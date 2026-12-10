@@ -1,6 +1,6 @@
 use super::{
     evaluations::{Report, case_passes},
-    optimizer::context::HistoryRound,
+    optimizer::context::{HistoryRound, lineage_rounds},
 };
 use crate::{BundleFile, proposal_edits::file_kind_for_path};
 use serde_json::{Value, json};
@@ -301,22 +301,15 @@ pub(super) fn compute_signals(
         let inc_delta = round.incumbent.as_ref().map_or(0.0, |e| e.noise_band);
         let decision = round.decision.as_deref();
         let round_reason = round.reason.as_deref();
-        let adopted_sample = if decision == Some("adopted") {
-            round.selection_sample()
-        } else {
-            None
-        };
+        // The schema pairs adopted_sample with decision='adopted' and the selection's sample.
+        let adopted_sample = round.adopted_sample.map(i64::from);
         let round_best = inc_score.map(|is| {
-            let prefix_lineage: Vec<LineageRound> = rounds[..idx]
-                .iter()
-                .rev()
-                .filter(|prev| {
-                    prev.evolve_revision == round.evolve_revision
-                        && prev.runtime == round.runtime
-                        && prev.channel == round.channel
-                })
-                .map(HistoryRound::to_lineage_round)
-                .collect();
+            let prefix_lineage = lineage_rounds(
+                &rounds[..idx],
+                round.evolve_revision,
+                &round.runtime,
+                &round.channel,
+            );
             retained_best_score(
                 &prefix_lineage,
                 round.parent_version_id,

@@ -53,14 +53,7 @@ impl AccessConfig {
         crate::auth::validate_grants(grants)?;
         let url = reqwest::Url::parse(&issuer)
             .map_err(|_| "ACCLIMATE_OIDC_ISSUER must be an absolute HTTPS issuer")?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || issuer.trim() != issuer
-        {
+        if !plain_https(&url) || issuer.trim() != issuer {
             return Err(
                 "ACCLIMATE_OIDC_ISSUER must be an absolute HTTPS issuer without credentials, query or fragment",
             );
@@ -110,6 +103,16 @@ impl AccessConfig {
             .iter()
             .any(|operator| operator.issuer == issuer && operator.subject == subject)
     }
+}
+
+/// An HTTPS URL with a host and without credentials, query or fragment.
+pub(crate) fn plain_https(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 #[cfg(test)]

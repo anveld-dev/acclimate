@@ -123,7 +123,7 @@ pub(crate) async fn create_bundle(
         .map_err(db)?;
     let id = Uuid::new_v4();
     let row = sqlx::query(
-        "INSERT INTO bundles(id,project_id,name,compatibility_target) VALUES($1,$2,$3,$4) RETURNING created_at",
+        "INSERT INTO bundles(id,project_id,name,compatibility_target) VALUES($1,$2,$3,$4) RETURNING created_at,origin,source_label",
     )
     .bind(id)
     .bind(&project)
@@ -138,6 +138,8 @@ pub(crate) async fn create_bundle(
         compatibility_target: req.compatibility_target,
         project_id: project,
         created_at: row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
+        origin: row.get("origin"),
+        source_label: row.get("source_label"),
     };
     crate::commands::finish_mutation(command, StatusCode::CREATED, &x).await
 }

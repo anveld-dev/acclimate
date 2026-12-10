@@ -45,14 +45,7 @@ impl MailConfig {
         let origin = get("ACCLIMATE_CONSOLE_ORIGIN")
             .ok_or("ACCLIMATE_CONSOLE_ORIGIN is required for invitations")?;
         let url = reqwest::Url::parse(&origin).map_err(|_| "Invalid invitation console origin")?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path() != "/"
-        {
+        if !crate::access_config::plain_https(&url) || url.path() != "/" {
             return Err("Invitation console origin must be an HTTPS origin");
         }
         let sender = get("ACCLIMATE_SMTP_FROM")

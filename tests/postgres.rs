@@ -62,6 +62,11 @@ async fn postgres_bundle_scope_and_immutable_payload() {
             .unwrap(),
     )
     .unwrap();
+    // A bundle made without a bundle setup reports the stored defaults, as listings do.
+    assert_eq!(
+        (&bundle["origin"], &bundle["sourceLabel"]),
+        (&json!("unknown"), &serde_json::Value::Null)
+    );
     let bid = bundle["id"].as_str().unwrap();
     // Stored operation keys are the canonical route.
     sqlx::query("UPDATE idempotency SET expires_at=now()-interval '1 second' WHERE project_id='project-a' AND path='/v1/workspaces/project-a/bundles' AND key=$1").bind(&bundle_key).execute(&db).await.unwrap();

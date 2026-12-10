@@ -62,6 +62,20 @@ fn exact_output(expected: &Value, output: &Value) -> bool {
         None => serde_json::from_str(&text).is_ok_and(|v| exact(expected, &v)),
     }
 }
+fn exact(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| exact(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| exact(v, w)))
+        }
+        _ => a == b,
+    }
+}
 pub(super) fn judge_data(grader: &Value, output: &Value, log: &[Value]) -> Value {
     let evidence = match log.last() {
         Some(entry) => {
@@ -86,11 +100,7 @@ async fn judge_runs(
 ) -> Result<Value, Failure> {
     let mut runs = vec![];
     for _ in 0..run_count {
-        {
-            let mut r = gateway.record.lock().unwrap();
-            r.budget_start = r.input.saturating_add(r.output);
-            r.capped = false;
-        }
+        gateway.record.lock().unwrap().reset_budget();
         let mut judgment = None;
         for _ in 0..3 {
             judgment = parse(&gateway.completion(JUDGE, data).await?, count);
@@ -353,23 +363,12 @@ mod tests {
     #[tokio::test]
     async fn judges_large_bundle_three_times_with_independent_budgets() {
         use axum::{Json, Router, routing::post};
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
         let app=Router::new().route("/",post(|Json(body):Json<Value>|async move {
             assert!(!body.to_string().contains("private-bundle"));
             Json(json!({"choices":[{"message":{"content":json!({"criteria":[{"passed":true,"reason":"matches"}]}).to_string()}}],"usage":{"prompt_tokens":32000,"completion_tokens":1}}))
         }));
-        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        let g = Gateway {
-            model: "judge".into(),
-            url: format!("http://{addr}"),
-            key: "private-key".into(),
-            cap: 64000,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, server) = gateway::fake_upstream(app).await;
+        let g = gateway::test_gateway("judge", url, "private-key", 64000);
         let exchange = json!({"request":{"messages":[{"role":"system","content":" private-bundle".repeat(40000)},{"role":"user","content":"question"}]},"response":{"choices":[{"message":{"content":"answer"}}]}});
         let data = judge_data(&json!({"criteria":["matches"]}), &Value::Null, &[exchange]);
         assert_eq!(
@@ -387,6 +386,15 @@ mod tests {
         assert!(exact_output(&json!(42), &json!("42")));
         assert!(!exact_output(&json!("42"), &json!(" 42")));
         assert!(!exact_output(&json!(42), &json!("bad")));
+    }
+    #[test]
+    fn exact_json() {
+        assert!(exact(
+            &json!({"b":[1],"a":false}),
+            &json!({"a":false,"b":[1.0]})
+        ));
+        assert!(!exact(&json!("1"), &json!(1)));
+        assert!(!exact(&json!([1, 2]), &json!([2, 1])));
     }
     #[test]
     fn strict_judgments_and_majority() {
@@ -427,8 +435,6 @@ mod tests {
     #[tokio::test]
     async fn unmappable_row_is_set_aside_and_the_rest_convert() {
         use axum::{Json, Router, routing::post};
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
         let app = Router::new().route(
             "/",
             post(|Json(body): Json<Value>| async move {
@@ -442,17 +448,8 @@ mod tests {
                 Json(json!({"choices":[{"message":{"content":mapping.to_string()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
             }),
         );
-        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        let g = Gateway {
-            model: "judge".into(),
-            url: format!("http://{addr}"),
-            key: "private-key".into(),
-            cap: 64000,
-            allowlist: "127.0.0.1".into(),
-            record: Default::default(),
-            serial: Default::default(),
-            closed: watch::channel(()).1,
-        };
+        let (url, server) = gateway::fake_upstream(app).await;
+        let g = gateway::test_gateway("judge", url, "private-key", 64000);
         let rows = [1, 2, 3].map(|n| json!({"row":n,"source":"file","q":"Question","a":"Answer"}));
         let material = json!({"rows":rows});
         let result = convert_rows(&g, Duration::from_secs(5), &material)

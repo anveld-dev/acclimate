@@ -23,15 +23,19 @@ const REMOVED_SETTINGS: &[&str] = &[
     "ACCLIMATE_EVALUATION_ABANDON_SECONDS",
 ];
 
+/// Service-wide singleton advisory lock: migrations, workers and crash recovery.
 const QUEUE_LOCK: i64 = 729183421001;
+/// Matches QUEUE_LOCK ($1) in pg_locks, which splits a bigint key into two oids.
+const QUEUE_LOCK_HELD: &str = "locktype='advisory' AND granted AND objsubid=1
+    AND classid=($1::int8 >> 32)::oid AND objid=($1::int8 & 4294967295)::oid";
 #[derive(Debug)]
-struct QueueOwnershipLost(&'static str);
-impl std::fmt::Display for QueueOwnershipLost {
+struct ServiceOwnershipLost(&'static str);
+impl std::fmt::Display for ServiceOwnershipLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invitation queue ownership lost: {}", self.0)
+        write!(f, "service singleton ownership lost: {}", self.0)
     }
 }
-impl std::error::Error for QueueOwnershipLost {}
+impl std::error::Error for ServiceOwnershipLost {}
 type RunResult = Result<(), Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
@@ -114,7 +118,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // EX_TEMPFAIL identifies lost singleton ownership to the supervisor.
-            let code = if error.is::<QueueOwnershipLost>() {
+            let code = if error.is::<ServiceOwnershipLost>() {
                 75
             } else {
                 1
@@ -325,7 +329,7 @@ async fn run() -> RunResult {
         },
         reason = monitor_lock(&db, &mut leader_guard, &runtime, leader_pid) => {
             ownership_lost = true;
-            Err(QueueOwnershipLost(reason).into())
+            Err(ServiceOwnershipLost(reason).into())
         },
     };
     runtime.begin_draining();
@@ -391,11 +395,18 @@ async fn monitor_lock(
     runtime: &RuntimeStatus,
     mut previous_pid: i32,
 ) -> &'static str {
+    let held_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND {QUEUE_LOCK_HELD})"
+    );
+    let competing_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE {QUEUE_LOCK_HELD} AND pid<>$2
+         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))"
+    );
     loop {
         let guard = connection.as_mut().expect("ownership connection assigned");
-        let probe = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND granted AND classid=169 AND objid=3333947977 AND objsubid=1)"
-        ).fetch_one(&mut **guard);
+        let probe = sqlx::query_scalar::<_, bool>(&held_sql)
+            .bind(QUEUE_LOCK)
+            .fetch_one(&mut **guard);
         if !matches!(
             tokio::time::timeout(Duration::from_secs(2), probe).await,
             Ok(Ok(true))
@@ -423,11 +434,11 @@ async fn monitor_lock(
                         return Ok::<_, sqlx::Error>((Some((guard, pid)), false));
                     }
                     // A stalled backend can keep its lock until it observes our disconnect.
-                    let competing: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
-                         AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                         AND granted AND classid=169 AND objid=3333947977 AND objsubid=1 AND pid<>$1)",
-                    ).bind(previous_pid).fetch_one(&mut *guard).await?;
+                    let competing: bool = sqlx::query_scalar(&competing_sql)
+                        .bind(QUEUE_LOCK)
+                        .bind(previous_pid)
+                        .fetch_one(&mut *guard)
+                        .await?;
                     Ok((None, competing))
                 };
                 match tokio::time::timeout(Duration::from_secs(5), reacquire).await {

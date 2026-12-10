@@ -34,6 +34,8 @@ pub struct Bundle {
     #[serde(rename = "workspaceId")]
     pub project_id: String,
     pub created_at: String,
+    pub origin: String,
+    pub source_label: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

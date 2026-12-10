@@ -20,6 +20,7 @@ mod memory;
 pub(super) mod optimizer;
 mod provider;
 mod regularization;
+mod release;
 mod round;
 mod schedule;
 pub(crate) mod tasks;
@@ -65,7 +66,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(&format!("{PREFIX}/tasks/imports"), get(imports::list))
         .route(
             &format!("{PREFIX}/tasks/imports/{{id}}"),
-            get(trial_work::import_status),
+            get(imports::import_status),
         )
         .route(IMPORT_ROUTE, post(imports::upload))
         .route(
@@ -76,16 +77,13 @@ pub(crate) fn routes() -> Router<AppState> {
             "/v1/workspaces/{project}/model-provider",
             get(provider::provider).put(provider::set_provider),
         )
-        .route(&format!("{PREFIX}/usage"), get(provider::usage))
-        .route(
-            &format!("{PREFIX}/blocked-versions"),
-            get(provider::blocked),
-        )
+        .route(&format!("{PREFIX}/usage"), get(release::usage))
+        .route(&format!("{PREFIX}/blocked-versions"), get(release::blocked))
         .route(
             &format!("{PREFIX}/blocked-versions/{{digest}}"),
-            axum::routing::delete(provider::unblock),
+            axum::routing::delete(release::unblock),
         )
-        .route(&format!("{PREFIX}/rollback"), post(provider::rollback))
+        .route(&format!("{PREFIX}/rollback"), post(release::rollback))
         .route(&format!("{PREFIX}/start"), post(start))
         .route(PREFIX, get(inspect).put(enroll))
         .route(&format!("{PREFIX}/pause"), post(pause))
@@ -506,7 +504,7 @@ fn serialize_held_out_error<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serde::Serialize::serialize(
-        &value.as_deref().map(evaluations::safe_held_out_error),
+        &value.as_ref().map(|_| evaluations::SAFE_HELD_OUT_ERROR),
         serializer,
     )
 }

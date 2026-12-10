@@ -343,7 +343,7 @@ impl Worker {
         let result = tokio::select! {
             _=async {
                 self.expired(&lease).await;
-                if matches!(lease.job,Job::Rollout{..}) {let _=ready.await;}
+                if rollout {let _=ready.await;}
             }=>None,
             result=self.rollout(&lease,&name,created)=>Some(result),
         };
@@ -368,23 +368,28 @@ impl Worker {
                 .await?
                 .error_for_status()?;
         } else if let Err(err) = cleanup {
-            self.error_report(&lease, err);
+            // The service ended the lease, so no result can carry the cleanup failure.
+            self.log_failure(&lease, err);
         }
         Ok(())
     }
-    fn error_report(&self, lease: &Lease, err: Failure) -> Value {
-        let mut message = err.message;
+    /// Logs the failure with lease and executor secrets redacted, and returns it redacted.
+    fn log_failure(&self, lease: &Lease, mut err: Failure) -> Failure {
         for secret in [&lease.provider.api_key, &lease.lease_token, &self.token] {
             if !secret.is_empty() {
-                message = message.replace(secret, "[redacted]");
+                err.message = err.message.replace(secret, "[redacted]");
             }
         }
-        eprintln!("{}: {}", err.code, message);
+        eprintln!("{}: {}", err.code, err.message);
+        err
+    }
+    fn error_report(&self, lease: &Lease, err: Failure) -> Value {
+        let Failure { code, message } = self.log_failure(lease, err);
         let counts = |record: &Mutex<Record>| {
             let r = record.lock().unwrap();
             json!({"input":r.input,"output":r.output})
         };
-        json!({"error":{"code":err.code,"message":message},"tokens":{"task":counts(&lease.task_record),"judge":counts(&lease.judge_record)}})
+        json!({"error":{"code":code,"message":message},"tokens":{"task":counts(&lease.task_record),"judge":counts(&lease.judge_record)}})
     }
 }
 fn lease_dir(root: &std::path::Path) -> std::io::Result<(tempfile::TempDir, fs::File)> {
@@ -759,20 +764,6 @@ fn removal_in_progress(error: &str, name: &str) -> bool {
         "removal of container {name} is already in progress"
     ))
 }
-fn exact(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| exact(x, y))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| exact(v, w)))
-        }
-        _ => a == b,
-    }
-}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let health = health_path();
@@ -1075,14 +1066,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-    #[test]
-    fn exact_json() {
-        assert!(exact(
-            &json!({"b":[1],"a":false}),
-            &json!({"a":false,"b":[1.0]})
-        ));
-        assert!(!exact(&json!("1"), &json!(1)));
-        assert!(!exact(&json!([1, 2]), &json!([2, 1])));
     }
 }

@@ -44,14 +44,16 @@ fn invalid() -> crate::ApiErr {
         "Invalid workspace request",
     )
 }
-fn id(v: &str) -> ApiResult<()> {
-    if v.is_empty()
-        || matches!(v, "." | "..")
-        || v.len() > 128
-        || !v
-            .bytes()
+/// The one workspace-ID grammar shared by workspace routes and operation keys.
+pub(crate) fn valid_workspace_id(v: &str) -> bool {
+    !v.is_empty()
+        && !matches!(v, "." | "..")
+        && v.len() <= 128
+        && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
+}
+fn id(v: &str) -> ApiResult<()> {
+    if !valid_workspace_id(v) {
         return Err(invalid());
     }
     Ok(())

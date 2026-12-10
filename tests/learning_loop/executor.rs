@@ -1,57 +1,6 @@
 use super::*;
 use acclimate_service::executor;
-
-pub(super) async fn post(app: &axum::Router, path: &str, token: &str, body: Value) -> (u16, Value) {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/internal/executor/leases{path}"))
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let bytes = to_bytes(response.into_body(), 2_097_152).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-pub(super) async fn act(
-    app: &axum::Router,
-    lease: &Value,
-    action: &str,
-    body: Value,
-) -> (u16, Value) {
-    post(
-        app,
-        &format!("/{}/{action}", lease["leaseId"].as_str().unwrap()),
-        lease["leaseToken"].as_str().unwrap(),
-        body,
-    )
-    .await
-}
-
-pub(super) async fn verify_provider(app: &axum::Router, token: &str, identity: &Value) {
-    let (status, probe) = post(app, "", token, json!({"executor":identity})).await;
-    assert_eq!(status, 200, "{probe}");
-    assert_eq!(probe["kind"], "probe");
-    let models: Vec<_> = probe["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| json!({"model":m,"ok":true,"usage":true,"message":null}))
-        .collect();
-    assert_eq!(
-        act(app, &probe, "result", json!({"models":models})).await.0,
-        204
-    );
-}
+use support::{act, post, verify_provider};
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]

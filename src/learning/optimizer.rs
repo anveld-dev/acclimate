@@ -1,6 +1,6 @@
 use super::{
     Tx,
-    evaluations::{CaseReport, Report, case_passes, mean_score, passed_rollouts},
+    evaluations::{CaseReport, Report, mean_score, newly_failing, passed_rollouts},
     memory, regularization,
 };
 use crate::{
@@ -31,6 +31,9 @@ pub enum ModelError {
     Format(String),
 }
 
+/// Claims allowed per optimizer call before it fails as `provider-failed`.
+pub(super) const OPTIMIZER_CALL_ATTEMPTS: i32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
     Propose,
@@ -39,6 +42,15 @@ pub enum OptimizerKind {
 }
 
 impl OptimizerKind {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "propose" => Some(Self::Propose),
+            "screen" => Some(Self::Screen),
+            "select" => Some(Self::Select),
+            _ => None,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Propose => "propose",
@@ -47,8 +59,6 @@ impl OptimizerKind {
         }
     }
 }
-
-pub(super) type Kind = OptimizerKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptimizerPrompt {
@@ -102,7 +112,7 @@ pub trait OptimizerModel: Send + Sync {
 #[derive(Clone, Copy)]
 pub(super) struct CallKey {
     pub round: Uuid,
-    pub kind: Kind,
+    pub kind: OptimizerKind,
     pub sample: i16,
 }
 
@@ -276,7 +286,7 @@ struct Input {
     admissible_samples: BTreeSet<i16>,
 }
 
-async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx::Error> {
+async fn render(tx: &mut Tx<'_>, round: &Pins, kind: OptimizerKind) -> Result<Input, sqlx::Error> {
     let (parent, parent_digest) = version(tx, round.parent_version_id).await?;
     let mut harness = json!(parent);
     harness["versionId"] = json!(round.parent_version_id);
@@ -311,7 +321,12 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         .map(|case| case.case_id.clone())
         .collect();
     let incumbent_score = incumbent.score.unwrap_or(0.0);
-    let lineage = context::lineage_rounds_for(&prior_rounds, round);
+    let lineage = context::lineage_rounds(
+        &prior_rounds,
+        round.evolve_revision,
+        &round.runtime,
+        &round.channel,
+    );
     let best_score = regularization::retained_best_score(
         &lineage,
         round.parent_version_id,
@@ -328,7 +343,6 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         incumbent.mean_task_tokens,
     );
     let (passing_cases, failing_cases) = regularization::case_split(&incumbent.report);
-    let previously_passing: BTreeSet<&str> = passing_cases.iter().map(String::as_str).collect();
     feedback["noiseBand"] = json!(signals.noise_band);
     feedback["bestScore"] = json!(signals.best_score);
     feedback["passingCaseIds"] = json!(passing_cases);
@@ -338,7 +352,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         "history": history, "regularization": signals.to_json(), "improvementMemory": memory,
     });
     let status = match kind {
-        Kind::Propose => {
+        OptimizerKind::Propose => {
             return Ok(Input {
                 data,
                 parent,
@@ -348,8 +362,8 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
                 admissible_samples: BTreeSet::new(),
             });
         }
-        Kind::Screen => "generated",
-        Kind::Select => "evaluated",
+        OptimizerKind::Screen => "generated",
+        OptimizerKind::Select => "evaluated",
     };
     let mut entries = Vec::new();
     let mut inadmissible_entries = Vec::new();
@@ -365,7 +379,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
             "sample": candidate.sample, "rationale": candidate.rationale,
             "diagnosis": candidate.diagnosis, "changes": candidate.changes,
         });
-        if matches!(kind, Kind::Select) {
+        if matches!(kind, OptimizerKind::Select) {
             let eval_id = candidate
                 .evaluation_id
                 .ok_or_else(|| invariant("Missing candidate evaluation ID"))?;
@@ -384,15 +398,8 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
             let mut evolve = evaluation.summary(true);
             evolve["fixed"] = json!(outcome.fixed);
             evolve["missed"] = json!(outcome.missed);
-            let regressed: BTreeSet<_> = evaluation
-                .report
-                .cases
-                .iter()
-                .filter(|case| {
-                    !case_passes(case) && previously_passing.contains(case.case_id.as_str())
-                })
-                .map(|case| &case.case_id)
-                .collect();
+            let regressed: BTreeSet<_> =
+                newly_failing(&incumbent.report, &evaluation.report).collect();
             let adm = regularization::admissibility(
                 incumbent_score,
                 signals.best_score,
@@ -421,7 +428,7 @@ async fn render(tx: &mut Tx<'_>, round: &Pins, kind: Kind) -> Result<Input, sqlx
         entries.push(entry);
     }
     data["candidates"] = json!(entries);
-    if matches!(kind, Kind::Select) && !inadmissible_entries.is_empty() {
+    if matches!(kind, OptimizerKind::Select) && !inadmissible_entries.is_empty() {
         data["inadmissibleCandidates"] = json!(inadmissible_entries);
     }
     Ok(Input {
@@ -438,13 +445,13 @@ pub(super) async fn enqueue_select_if_admissible(
     tx: &mut Tx<'_>,
     round: &Pins,
 ) -> Result<bool, sqlx::Error> {
-    let input = render(tx, round, Kind::Select).await?;
+    let input = render(tx, round, OptimizerKind::Select).await?;
     if input.admissible_samples.is_empty() {
         return Ok(false);
     }
     sqlx::query("INSERT INTO learning_optimizer_calls(round_id,kind,sample,input_digest) VALUES($1,$2,$3,$4)")
         .bind(round.id)
-        .bind(Kind::Select.name())
+        .bind(OptimizerKind::Select.name())
         .bind(0i16)
         .bind(digest(&input.data))
         .execute(&mut **tx)
@@ -459,11 +466,11 @@ pub(super) fn stored<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T,
 pub(super) async fn enqueue(
     tx: &mut Tx<'_>,
     round: &Pins,
-    kind: Kind,
+    kind: OptimizerKind,
     sample: i16,
 ) -> Result<(), sqlx::Error> {
     let input = render(tx, round, kind).await?;
-    if matches!(kind, Kind::Propose) {
+    if matches!(kind, OptimizerKind::Propose) {
         if sample == 1 {
             sqlx::query(
                 "UPDATE learning_rounds SET history_digest=$2,memory_digest=$3 WHERE id=$1",
@@ -655,7 +662,7 @@ fn validate_select(content: &str, samples: &BTreeSet<i16>) -> Result<Selection, 
 
 async fn call_with_retry<T>(
     model: &dyn OptimizerModel,
-    kind: Kind,
+    kind: OptimizerKind,
     data: &Value,
     validate: impl Fn(&str) -> Result<T, String>,
 ) -> (Result<T, ModelError>, i64) {
@@ -726,12 +733,12 @@ fn scan_proposal(
 
 async fn request(
     model: &dyn OptimizerModel,
-    kind: Kind,
+    kind: OptimizerKind,
     input: &Input,
     target: &str,
 ) -> (Result<CallOutput, ModelError>, i64) {
     let data = &input.data;
-    if matches!(kind, Kind::Propose) {
+    if matches!(kind, OptimizerKind::Propose) {
         let (result, tokens) = call_with_retry(model, kind, data, |content| {
             validate_proposal(content, input, target)
         })
@@ -744,14 +751,14 @@ async fn request(
         );
     }
     let samples = match kind {
-        Kind::Screen => &input.candidate_samples,
-        Kind::Select => &input.admissible_samples,
-        Kind::Propose => unreachable!(),
+        OptimizerKind::Screen => &input.candidate_samples,
+        OptimizerKind::Select => &input.admissible_samples,
+        OptimizerKind::Propose => unreachable!(),
     };
     let (result, tokens) = call_with_retry(model, kind, data, |content| match kind {
-        Kind::Screen => validate_screen(content, samples).map(|output| json!(output)),
-        Kind::Select => validate_select(content, samples).map(|output| json!(output)),
-        Kind::Propose => unreachable!(),
+        OptimizerKind::Screen => validate_screen(content, samples).map(|output| json!(output)),
+        OptimizerKind::Select => validate_select(content, samples).map(|output| json!(output)),
+        OptimizerKind::Propose => unreachable!(),
     })
     .await;
     (result.map(CallOutput::Clean), tokens)
@@ -761,8 +768,8 @@ pub(super) async fn run_call(s: &AppState, key: CallKey) -> Result<(), sqlx::Err
     let name = key.kind.name();
     let Some((attempt, input_digest)): Option<(i32, String)> = sqlx::query_as(
         "UPDATE learning_optimizer_calls SET status='running',attempts=attempts+1,claimed_at=now()
-         WHERE (round_id,kind,sample)=($1,$2,$3) AND status='queued' AND attempts<3 RETURNING attempts,input_digest")
-        .bind(key.round).bind(name).bind(key.sample).fetch_optional(&s.db).await?
+         WHERE (round_id,kind,sample)=($1,$2,$3) AND status='queued' AND attempts<$4 RETURNING attempts,input_digest")
+        .bind(key.round).bind(name).bind(key.sample).bind(OPTIMIZER_CALL_ATTEMPTS).fetch_optional(&s.db).await?
     else { return Ok(()); };
     let mut tx = s.db.begin().await?;
     let round = Pins::load(&mut tx, key.round).await?;

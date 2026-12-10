@@ -594,10 +594,7 @@ async fn result(
                     || (votes.iter().filter(|v| **v).count() >= 2) != verdict.passed
                     || criteria != Some(verdict.reasons.len())
                     || verdict.reasons.iter().any(|r| r.trim().is_empty())
-                    // An executor from before partial credit reports 1 or 0. Accept that while
-                    // it is replaced, so an upgrade does not fail the rollouts in flight.
-                    || !(judged_score_fits(verdict.score, votes, verdict.reasons.len())
-                        || verdict.score == f64::from(verdict.passed))
+                    || !judged_score_fits(verdict.score, votes, verdict.reasons.len())
                 {
                     return Err(invalid());
                 }

@@ -1,4 +1,4 @@
-import { ConfirmDialog, LearningConfirm } from './learning-confirm';
+import { ConfirmDialog, LearningConfirm } from './confirm-dialog';
 import { useBackgroundRefresh } from './use-background-refresh';
 import { Checkbox } from './ui/checkbox';
 import { Textarea } from './ui/textarea';
@@ -50,6 +50,7 @@ import {
 import { LearningImports, TaskId } from './task-review';
 import { LearningEvidence } from './learning-evidence';
 import { Panel } from './panel';
+import { ListToolbar } from './list-toolbar';
 import { Field } from './ui/field';
 import { StatusBadge, type StatusTone } from './status-badge';
 import { Button } from './ui/button';
@@ -920,7 +921,7 @@ export function LearningTasks({
           </>
         }
       >
-        <div role="group" aria-label="Filter tasks" className="list-toolbar">
+        <ListToolbar role="group" aria-label="Filter tasks">
           <div className="flex min-h-9 items-center gap-2">
             <label htmlFor="task-filter-split" className="text-sm text-muted-foreground">
               Split
@@ -999,7 +1000,7 @@ export function LearningTasks({
               <option value="console">Console</option>
             </NativeSelect>
           </div>
-        </div>
+        </ListToolbar>
         <div className="grid gap-3 p-4">
           {notice && (
             <p role="status" data-tone="info" className="rounded-md border px-3 py-2 text-sm">

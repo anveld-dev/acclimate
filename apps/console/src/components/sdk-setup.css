@@ -176,12 +176,6 @@
   font-size: var(--type-14);
   line-height: 21px;
 }
-.sdk-setup-workspace .sdk-run-command {
-  display: grid;
-  gap: 8px;
-  margin-top: 14px;
-}
-.sdk-setup-workspace .sdk-run-command > span,
 .sdk-setup-workspace .sdk-expected-output {
   color: var(--muted-foreground);
   font-size: var(--type-14);
@@ -258,17 +252,6 @@
 .sdk-setup-workspace .sdk-run-command-line > span {
   flex: 0 0 auto;
 }
-.sdk-setup-workspace .sdk-reporting-recipe-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.sdk-setup-workspace .sdk-reporting-recipe-heading h4 {
-  font-weight: 600;
-  font-size: var(--type-14);
-}
 .sdk-setup-workspace .sdk-reporting-code {
   padding: 12px;
   max-height: 480px;
@@ -301,17 +284,6 @@
   }
 }
 
-.sdk-recipe-file > .sdk-run-command {
-  margin: 0;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-}
-@container (min-width: 860px) {
-  .sdk-recipe-file > .sdk-run-command {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: center;
-  }
-}
 .sdk-setup-workspace .sdk-recipe-toolbar {
   flex-wrap: wrap;
 }

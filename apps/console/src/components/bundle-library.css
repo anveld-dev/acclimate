@@ -187,8 +187,6 @@
     grid-row: 1;
   }
 }
-@container bundle-directory (max-width: 31rem) {
-    }
 @media (pointer: coarse) {
   .bundle-published-channel a,
   .bundle-reference-trigger {

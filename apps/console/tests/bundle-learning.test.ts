@@ -733,7 +733,7 @@ test('setup explains each field and round detail links tasks and the current ver
   assert.match(html, /href="\?tab=tasks#task-case-a"/);
   assert.match(
     html,
-    /href="\?tab=tasks#task-00000000-0000-4000-8000-00000000000a"[^>]*><code aria-hidden="true">00000000…<\/code><span class="sr-only">00000000-0000-4000-8000-00000000000a/,
+    /href="\?tab=tasks#task-00000000-0000-4000-8000-00000000000a"[^>]*><code aria-hidden="true">00000000<\/code><span class="sr-only">00000000-0000-4000-8000-00000000000a/,
   );
   assert.match(html, /<time dateTime="2026-11-20T12:00:00Z"/);
 });

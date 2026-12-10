@@ -16,7 +16,6 @@ export function PageTitle({
   description,
   actions,
 }: {
-  eyebrow?: string;
   title: string;
   description: string;
   actions?: ReactNode;

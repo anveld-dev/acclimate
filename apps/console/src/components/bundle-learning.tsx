@@ -1,4 +1,4 @@
-import { LearningConfirm } from './learning-confirm';
+import { LearningConfirm } from './confirm-dialog';
 import { NativeSelect } from './ui/native-select';
 import { describeLearning, selectedModels } from '../lib/central-learning';
 import { useModelProvider } from './use-model-provider';

@@ -48,6 +48,7 @@ export function emptyListText(f: TaskFilters) {
 
 /** The first block of a UUID, or the whole id when it is already short. */
 export const shortTaskId = (id: string) => (id.length > 12 ? id.split('-')[0]!.slice(0, 8) : id);
+/** The Learning page opens the card with this element ID when the URL names it. */
 export const taskElementId = (id: string) => 'task-' + id;
 
 /** Reads the task a link points at, from `#task-<id>` or `?task=<id>`. */

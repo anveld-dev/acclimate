@@ -7,7 +7,6 @@ import {
   describeLearning,
   selectedModels,
   pendingTaskReads,
-  shortTaskId,
 } from '../src/lib/central-learning';
 import { TaskEditor } from '../src/components/learning-tasks';
 import { streamImport } from '../src/server/stream-import';
@@ -251,6 +250,4 @@ test('failure causes, new codes and short task IDs read plainly', () => {
   assert.equal(describeLearning('duplicate'), 'This row matches a task that already exists.');
   assert.match(describeLearning('no-admissible-candidates'), /score floor and token budget/);
   assert.match(describeLearning('provider-unavailable'), /ten minutes/);
-  assert.equal(shortTaskId('case-a'), 'case-a');
-  assert.equal(shortTaskId('00000000-0000-4000-8000-000000000001'), '00000000…');
 });

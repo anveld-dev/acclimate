@@ -11,6 +11,7 @@ import { Panel } from './panel';
 import { StatusBadge, type StatusTone } from './status-badge';
 import { CopyButton } from './copy-button';
 import { Button } from './ui/button';
+import { Disclosure, DisclosureContent, DisclosureTrigger } from './ui/disclosure';
 import { ConsoleLink } from './console-link';
 import { percent, shortId } from '../lib/format';
 
@@ -159,30 +160,34 @@ function CandidateChanges({
     <ul className="space-y-1">
       {paths.map((path) => (
         <li key={path}>
-          <details>
-            <summary className="cursor-pointer">
+          <Disclosure>
+            <DisclosureTrigger>
               Edit <code>{path}</code>
-            </summary>
-            {changes.edits
-              .filter((edit) => edit.path === path)
-              .map(({ oldText, newText }) => (
-                <Diff key={oldText} before={oldText} after={newText} />
-              ))}
-          </details>
+            </DisclosureTrigger>
+            <DisclosureContent>
+              {changes.edits
+                .filter((edit) => edit.path === path)
+                .map(({ oldText, newText }) => (
+                  <Diff key={oldText} before={oldText} after={newText} />
+                ))}
+            </DisclosureContent>
+          </Disclosure>
         </li>
       ))}
       {changes.files.map((file) => (
         <li key={file.path}>
-          <details>
-            <summary className="cursor-pointer">
+          <Disclosure>
+            <DisclosureTrigger>
               {file.op === 'delete' ? 'Delete' : 'Write'} <code>{file.path}</code>
-            </summary>
-            {!parentFiles && <p className="mt-2">Original file content is unavailable.</p>}
-            <Diff
-              before={parentFiles?.find(({ path }) => path === file.path)?.text}
-              after={file.op === 'write' ? file.text : undefined}
-            />
-          </details>
+            </DisclosureTrigger>
+            <DisclosureContent>
+              {!parentFiles && <p className="mt-2">Original file content is unavailable.</p>}
+              <Diff
+                before={parentFiles?.find(({ path }) => path === file.path)?.text}
+                after={file.op === 'write' ? file.text : undefined}
+              />
+            </DisclosureContent>
+          </Disclosure>
         </li>
       ))}
     </ul>
@@ -193,14 +198,16 @@ function CandidateChanges({
 function PredictedCases({ ids }: { ids: string[] }) {
   if (!ids.length) return <>None</>;
   return (
-    <details>
-      <summary className="cursor-pointer">
+    <Disclosure>
+      <DisclosureTrigger>
         {ids.length} {ids.length === 1 ? 'case' : 'cases'}
-      </summary>
-      <p className="mt-2 leading-relaxed">
-        <TaskList ids={ids} />
-      </p>
-    </details>
+      </DisclosureTrigger>
+      <DisclosureContent>
+        <p className="mt-2 leading-relaxed">
+          <TaskList ids={ids} />
+        </p>
+      </DisclosureContent>
+    </Disclosure>
   );
 }
 
@@ -444,12 +451,12 @@ export function ImprovementMemory({ memory }: { memory: LearningMemory }) {
             const record = records.get(attempt.round);
             const provenance = record?.provenance ?? attempt.provenance;
             return (
-              <details key={attempt.round}>
-                <summary className="cursor-pointer font-medium">
+              <Disclosure key={attempt.round}>
+                <DisclosureTrigger>
                   Round {attempt.round} · sample {attempt.sample}
                   {attempt.accepted && ' · Accepted'}
-                </summary>
-                <div className="pt-3">
+                </DisclosureTrigger>
+                <DisclosureContent className="pt-3">
                   <Details>
                     <Detail label="Files">{list(attempt.files)}</Detail>
                     <Detail label="Predicted">
@@ -477,8 +484,8 @@ export function ImprovementMemory({ memory }: { memory: LearningMemory }) {
                       )}
                     </Detail>
                   </Details>
-                </div>
-              </details>
+                </DisclosureContent>
+              </Disclosure>
             );
           })}
         </article>

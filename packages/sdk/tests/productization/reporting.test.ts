@@ -87,9 +87,9 @@ test('fresh receipt at the completed-pass boundary is sent by its awaited flush'
   } finally { reporter.close(); }
 });
 
-test('flush drops permanent 4xx errors while retaining 408/429, and enqueue prunes expired items before maxPending', async () => {
+test('flush drops permanent 4xx errors while retaining 401/403/408/429, and enqueue prunes expired items before maxPending', async () => {
   const statuses: number[] = [];
-  let nextStatus = 403;
+  let nextStatus = 400;
   const client = new AcclimateClient({
     baseUrl: 'https://example.test',
     token: 'receipt-only',
@@ -123,16 +123,16 @@ test('flush drops permanent 4xx errors while retaining 408/429, and enqueue prun
     source: 'network',
   });
   try {
-    // Permanent 4xx (403, 400, 404, 409) are dropped immediately after flush.
-    for (const status of [400, 401, 403, 404, 409]) {
+    // Permanent validation/conflict 4xx (400, 404, 409) are dropped immediately after flush.
+    for (const status of [400, 404, 409]) {
       nextStatus = status;
       assert.equal(reporter.enqueue(makeEvent(`perm-${status}`)), true);
       await reporter.flush();
       assert.equal(reporter.pendingCount, 0);
     }
 
-    // Transient 408 and 429 stay queued for future flush retries.
-    for (const status of [408, 429]) {
+    // Transient/auth failures (401, 403, 408, 429) stay queued for future flush retries.
+    for (const status of [401, 403, 408, 429]) {
       nextStatus = status;
       assert.equal(reporter.enqueue(makeEvent(`retry-${status}`)), true);
       await reporter.flush();
@@ -145,7 +145,12 @@ test('flush drops permanent 4xx errors while retaining 408/429, and enqueue prun
       await reporter.flush();
       assert.equal(reporter.pendingCount, 0);
     }
-    assert.ok(statuses.includes(408) && statuses.includes(429));
+    assert.ok(
+      statuses.includes(401) &&
+        statuses.includes(403) &&
+        statuses.includes(408) &&
+        statuses.includes(429),
+    );
   } finally {
     reporter.close();
   }

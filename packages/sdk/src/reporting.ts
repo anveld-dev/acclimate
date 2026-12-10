@@ -146,6 +146,8 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
               error instanceof ApiError &&
               error.status >= 400 &&
               error.status < 500 &&
+              error.status !== 401 &&
+              error.status !== 403 &&
               error.status !== 408 &&
               error.status !== 429
             ) {

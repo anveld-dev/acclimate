@@ -92,6 +92,8 @@ def full_stack_definition(definition, directory, public_port, issuer):
         # Compose tags these builds with the unique qualification project name.
         services[name].pop('image', None)
     services['proxy']['ports'] = [dict(target=443, published=str(public_port), host_ip='127.0.0.1', protocol='tcp')]
+    # Disposable qualification mounts host-owned 0600 Caddyfile and TLS key into root Caddy.
+    services['proxy']['cap_add'] = sorted(set(services['proxy'].get('cap_add', [])) | {'DAC_OVERRIDE'})
     services['proxy']['volumes'] = [volume for volume in services['proxy']['volumes']
                                    if volume['target'] != '/etc/caddy/Caddyfile'] + [
         dict(type='bind', source=str(directory / 'Caddyfile'), target='/etc/caddy/Caddyfile', read_only=True),

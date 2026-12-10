@@ -45,6 +45,7 @@ class BrowserFixture:
         self.env = env
         dev = getattr(world, 'dev_console', False)
         self.console = None
+        self.process = None
         try:
             self.console = ConsoleProcess(
                 ROOT,
@@ -57,6 +58,7 @@ class BrowserFixture:
                 timeout=30,
                 stop_timeout=15,
             ).start()
+            self.process = self.console.process
             if callable(getattr(world, 'acquire_browser', None)):
                 self._owns_browser = False
                 self.playwright = None

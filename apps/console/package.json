@@ -9,8 +9,7 @@
     "build": "vite build",
     "start": "node .output/server/index.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --tsconfig tsconfig.json --test tests/*.test.ts",
-    "dev:vite": "vite --host 127.0.0.1 --port 3100 --strictPort"
+    "test": "tsx --tsconfig tsconfig.json --test tests/*.test.ts"
   },
   "dependencies": {
     "@anveld/acclimate-sdk": "0.3.0",

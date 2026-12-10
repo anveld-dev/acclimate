@@ -19,18 +19,7 @@ if __name__ == '__main__' and (sys.version_info < (3,11) or importlib.util.find_
     sys.exit('Use Python 3.11+ to install BDD dependencies: python3 -m venv .venv-bdd && .venv-bdd/bin/pip install -r scripts/bdd/requirements.txt')
 sys.path.insert(0,str(ROOT))
 from scripts.bdd.coverage import write_report, catalog
-
-
-def pg_bin(explicit):
-    candidates=[Path(explicit)] if explicit else []
-    executable=shutil.which('pg_config')
-    if executable:
-        candidates.append(Path(subprocess.check_output([executable,'--bindir'],text=True).strip()))
-    candidates += list(Path('/opt/homebrew/opt').glob('postgresql*/bin'))+list(Path('/usr/lib/postgresql').glob('*/bin'))
-    for candidate in candidates:
-        if all((candidate/name).is_file() for name in ['postgres','initdb','pg_ctl','psql']):
-            return str(candidate)
-    sys.exit('PostgreSQL server binaries not found. Pass --pg-bin /path/to/postgresql/bin.')
+from scripts.productization.qualify import pg_bin
 
 
 def run_behave(command, out, parallel):

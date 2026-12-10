@@ -44,7 +44,7 @@ def inspect_layout(page, *, coarse=False):
         fileRows: [...document.querySelectorAll('.content-file-button')].filter(visible).map(rect),
         pointerCoarse: matchMedia('(pointer: coarse)').matches, anyPointerCoarse: matchMedia('(any-pointer: coarse)').matches,
         smallText: controls.filter(el => el.font < 14),
-        smallReadingText:[...document.querySelectorAll('.selected-file-path,.file-row-directory,.file-tree-label,.file-navigator-footer')].filter(visible).filter(el=>parseFloat(getComputedStyle(el).fontSize)<14).map(el=>({text:el.textContent.slice(0,90),font:parseFloat(getComputedStyle(el).fontSize)})),
+        smallReadingText:[...document.querySelectorAll('.selected-file-path,.file-tree-label,.file-navigator-footer')].filter(visible).filter(el=>parseFloat(getComputedStyle(el).fontSize)<14).map(el=>({text:el.textContent.slice(0,90),font:parseFloat(getComputedStyle(el).fontSize)})),
         smallTargets: coarse ? controls.filter(el => (['BUTTON','INPUT','TEXTAREA','SELECT','A'].includes(el.tag) || ['menuitem','textbox'].includes(el.role)) && (el.height < 44 || el.width < 44)) : [],
         controls};
     }''', dict(coarse=coarse))

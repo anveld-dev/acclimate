@@ -28,6 +28,19 @@ def port():
         return s.getsockname()[1]
 
 
+def pg_bin(explicit):
+    candidates = [Path(explicit)] if explicit else []
+    config = shutil.which('pg_config')
+    if config:
+        candidates.append(Path(subprocess.check_output([config, '--bindir'], text=True).strip()))
+    candidates += list(Path('/opt/homebrew/opt').glob('postgresql*/bin'))
+    candidates += list(Path('/usr/lib/postgresql').glob('*/bin'))
+    for candidate in candidates:
+        if all((candidate / name).is_file() for name in ('postgres', 'initdb', 'pg_ctl', 'psql')):
+            return str(candidate)
+    raise SystemExit('PostgreSQL server binaries not found. Pass --pg-bin /path/to/postgresql/bin.')
+
+
 class Harness:
     def __init__(self, pg_bin):
         self.pg_bin = Path(pg_bin)
@@ -117,7 +130,7 @@ class Harness:
 
     def call(self, method, route, body=None, actor='operator', status=None, key=None, extra_headers=None):
         data = json.dumps(body, separators=(',', ':')).encode() if body is not None else None
-        headers = {'Authorization': 'Bearer ' + self.tokens[actor], 'X-Acclimate-Scope': actor, 'Content-Type': 'application/json'}
+        headers = {'Authorization': 'Bearer ' + self.tokens[actor], 'Content-Type': 'application/json'}
         headers.update(extra_headers or {})
         if method == 'POST':
             headers['Idempotency-Key'] = key or secrets.token_hex(16)

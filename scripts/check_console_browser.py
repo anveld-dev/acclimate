@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from scripts.bdd.run import pg_bin
+from scripts.productization.qualify import pg_bin
 from scripts.bdd.world import World
 from playwright.sync_api import expect
 

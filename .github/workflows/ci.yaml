@@ -86,6 +86,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:starters
+      - run: npm run test:local
       - run: npm audit --audit-level=high
       - run: PYTHONPATH=python python -m unittest discover -s python/tests -v
   test:
@@ -135,6 +136,8 @@ jobs:
           /usr/lib/postgresql/16/bin/initdb --version
       - name: Test built console entrypoints
         run: npx --no-install tsx --tsconfig apps/console/tsconfig.json --test apps/console/tests/console-entrypoints.integration.ts
+      - name: Test the native repository starter against the built packages
+        run: npm run test:native-starter
       - run: npm run pack:verify -- --skip-build --console-runtime
       - run: cargo test --locked -p acclimate-executor
       - run: docker info && python executor/tests/sandbox.py -v
@@ -229,7 +232,7 @@ jobs:
       - name: Check the read-only console and sign-in protocol
         if: matrix.shard == 3
         run: |
-          python scripts/test_console_browser.py --pg-bin /usr/lib/postgresql/16/bin > artifacts/bdd/console-readonly.log &
+          python scripts/check_console_browser.py --pg-bin /usr/lib/postgresql/16/bin > artifacts/bdd/console-readonly.log &
           readonly_pid=$!
           status=0
           python scripts/testing/console_protocol.py --pg-bin /usr/lib/postgresql/16/bin --report artifacts/production-only/console-protocol.json || status=$?

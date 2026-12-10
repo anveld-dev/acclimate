@@ -25,7 +25,7 @@
     "test:codex-session": "tsx examples/codex-session-check.ts",
     "build:packages": "node scripts/build-packages.mjs",
     "typecheck:packages": "tsc --noEmit",
-    "test:packages": "tsx --test packages/*/tests/**/*.test.ts scripts/*.test.ts",
+    "test:packages": "tsx --test packages/*/tests/**/*.test.ts scripts/*.test.ts scripts/packaging/build-receipt.test.mjs executor/tests/*.test.mjs",
     "dev": "tsx scripts/start-production.ts dev",
     "local:up": "python3 -m scripts.local.stack up",
     "local:down": "python3 -m scripts.local.stack down",
@@ -56,7 +56,8 @@
     "mail:status": "python3 scripts/mailpit.py status",
     "mail:stop": "python3 scripts/mailpit.py stop",
     "test:email": "python3 scripts/testing/email_invitations.py",
-    "test:starters": "node --test scripts/packaging/starter-artifacts.test.mjs"
+    "test:starters": "node --test scripts/packaging/starter-artifacts.test.mjs scripts/packaging/native-starter-install.test.mjs",
+    "test:native-starter": "node --test examples/native-repository/test/adapters.test.mjs examples/native-repository/test/codex-policy.test.mjs examples/native-repository/test/crash.test.mjs examples/native-repository/test/lifecycle.test.mjs examples/native-repository/test/native-helpers.test.mjs examples/native-repository/test/repository.test.mjs"
   },
   "devDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.325",
@@ -79,40 +80,6 @@
       "picomatch": "file:packages/vendor/picomatch/picomatch-2.3.2-acclimate.1.tgz"
     },
     "picomatch@^3 || ^4": "file:packages/vendor/picomatch/picomatch-4.0.7-acclimate.1.tgz"
-  },
-  "exports": {
-    "./sdk": {
-      "types": "./dist/packages/sdk/src/index.d.ts",
-      "import": "./dist/packages/sdk/src/index.js"
-    },
-    "./codex-plugin": {
-      "types": "./dist/packages/codex-plugin/src/index.d.ts",
-      "import": "./dist/packages/codex-plugin/src/index.js"
-    },
-    "./claude-plugin": {
-      "types": "./dist/packages/claude-plugin/src/index.d.ts",
-      "import": "./dist/packages/claude-plugin/src/index.js"
-    },
-    "./pi-plugin": {
-      "types": "./dist/packages/pi-plugin/src/index.d.ts",
-      "import": "./dist/packages/pi-plugin/src/index.js"
-    },
-    "./cursor-plugin": {
-      "types": "./dist/packages/cursor-plugin/src/index.d.ts",
-      "import": "./dist/packages/cursor-plugin/src/index.js"
-    },
-    "./ai-sdk-plugin": {
-      "types": "./dist/packages/ai-sdk-plugin/src/index.d.ts",
-      "import": "./dist/packages/ai-sdk-plugin/src/index.js"
-    },
-    "./openai-agents-plugin": {
-      "types": "./dist/packages/openai-agents-plugin/src/index.d.ts",
-      "import": "./dist/packages/openai-agents-plugin/src/index.js"
-    },
-    "./langchain-plugin": {
-      "types": "./dist/packages/langchain-plugin/src/index.d.ts",
-      "import": "./dist/packages/langchain-plugin/src/index.js"
-    }
   },
   "engines": {
     "node": ">=22.22.0"

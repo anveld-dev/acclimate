@@ -11,6 +11,6 @@ The output is plain, self-contained HTML at [docs/site/index.html](../site/index
 
 Run `python3 scripts/build_docs.py` and `python3 scripts/check_docs.py` from the repository root. The check covers every page, local link/anchor, search target, source-page inventory, and unrendered diagram. It also checks source fingerprints and fails if the HTML is stale. Generated pages include a copy of their Markdown source and the pinned repository manifest.
 
-Optional browser QA uses `python3 scripts/test_docs_browser.py` with the Python `playwright` package and an installed Chrome. It creates an isolated headless context, checks all pages at five widths in both themes, tests navigation/search/keyboard flows, and denies external network requests. It never starts a server or uses a personal browser profile.
+Optional browser QA uses `python3 scripts/check_docs_browser.py` with the Python `playwright` package and an installed Chrome. It creates an isolated headless context, checks all pages at five widths in both themes, tests navigation/search/keyboard flows, and denies external network requests. It never starts a server or uses a personal browser profile.
 
 Keep the generated pages in sync with their sources. Serve or copy `docs/site/` as a unit if hosting is added later; publication is not part of this local build.

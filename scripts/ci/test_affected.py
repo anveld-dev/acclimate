@@ -26,7 +26,7 @@ class AffectedTests(unittest.TestCase):
     def test_shared_and_unknown_inputs_require_all_jobs(self):
         for path in ("src/main.rs", ".github/workflows/ci.yaml", "scripts/ci/affected.py",
                      "package-lock.json", "docs/acceptance/evidence.json", "features/steps/access.py",
-                     "docs/research/experiment.cc", "unknown"):
+                     "docs/design/experiment.cc", "unknown"):
             with self.subTest(path=path):
                 self.assertEqual(required_jobs(["docs/development.md", path]), FULL)
         self.assertEqual(required_jobs([]), FULL)
@@ -56,7 +56,7 @@ class AffectedTests(unittest.TestCase):
             source = root / "production.txt"
             source.write_text("tracked\n")
             base = commit("base")
-            docs = root / "docs" / "research"
+            docs = root / "docs" / "design"
             docs.mkdir(parents=True)
             note = docs / "line\nbreak.md"
             note.write_text("note\n")

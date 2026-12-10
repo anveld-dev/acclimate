@@ -227,6 +227,7 @@ struct Enrollment {
 struct Setting {
     domain: String,
     benchmark: String,
+    #[allow(dead_code)]
     #[serde(default)]
     policy_model: String,
 }
@@ -239,7 +240,7 @@ async fn enroll(
     let bundle = path(&bundle)?;
     let (mut tx, actor) = actor_tx(&s, &h, &project, "promote").await?;
     let mut request = body(raw)?;
-    let mut input: Enrollment = parse(&request)?;
+    let input: Enrollment = parse(&request)?;
 
     if input.max_rounds_per_day.is_some_and(|v| v < 1) {
         return Err(invalid("Daily round cap must be positive"));
@@ -256,14 +257,12 @@ async fn enroll(
     {
         return Err(invalid("Choose two different allowed provider models"));
     }
-    input.setting.policy_model.clone_from(&input.task_model);
     request["setting"]["policyModel"] = json!(input.task_model);
-    if !request["setting"].is_object()
-        || !crate::channels::valid_channel(&input.channel)
+    if !crate::channels::valid_channel(&input.channel)
         || [
             &input.setting.domain,
             &input.setting.benchmark,
-            &input.setting.policy_model,
+            &input.task_model,
         ]
         .iter()
         .any(|s| s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control))

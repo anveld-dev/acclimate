@@ -1,214 +1,14 @@
 use super::tasks::{self, Split, Task};
 use super::*;
-use calamine::{Reader, Xlsx};
 use futures_util::StreamExt;
+use parse::{choose_grading, parse_rows};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Seek};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+mod parse;
+
 const LIMIT: usize = 64 * 1024 * 1024;
-#[derive(Serialize)]
-struct Row {
-    row: i64,
-    material: Value,
-}
-fn fields(headers: &[String], values: impl Iterator<Item = Value>) -> Value {
-    Value::Object(headers.iter().cloned().zip(values).collect())
-}
-/// Pasted text holds one item per chunk, separated by lines of three or more dashes.
-/// Blank chunks are dropped, and text with no separator stays one chunk.
-fn split_paste(text: &str) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let bare = line.trim();
-        if bare.len() >= 3 && bare.bytes().all(|c| c == b'-') {
-            chunks.push(&text[start..offset]);
-            start = offset + line.len();
-        }
-        offset += line.len();
-    }
-    chunks.push(&text[start..]);
-    if chunks.len() == 1 {
-        return chunks
-            .into_iter()
-            .filter(|c| !c.trim().is_empty())
-            .collect();
-    }
-    chunks
-        .into_iter()
-        .map(|c| c.trim_matches(['\r', '\n']))
-        .filter(|c| !c.trim().is_empty())
-        .collect()
-}
-
-/// How an expected answer is graded. An explicit `grading` of `exact` or `criteria` wins.
-/// Otherwise an answer that is not a string, or is a string of at most 80 characters on one
-/// line, is compared exactly, and a longer or multi-line answer is judged against criteria.
-pub(super) fn grading(explicit: Option<&Value>, expected: &Value) -> Result<&'static str, String> {
-    match explicit {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) if s.trim().is_empty() => {}
-        Some(Value::String(s)) if s == "exact" => return Ok("exact"),
-        Some(Value::String(s)) if s == "criteria" => return Ok("criteria"),
-        Some(_) => return Err(r#"grading must be "exact" or "criteria""#.into()),
-    }
-    Ok(match expected.as_str() {
-        Some(s) if s.chars().count() > 80 || s.contains(['\n', '\r']) => "criteria",
-        _ => "exact",
-    })
-}
-
-/// Validate each row's grading choice and mark answer rows that need criteria, so the
-/// conversion drafts criteria from the expected answer instead of comparing it exactly.
-fn choose_grading(rows: &mut [Row]) -> ApiResult<()> {
-    for r in rows {
-        let Value::Object(fields) = &mut r.material else {
-            continue;
-        };
-        let expected = fields.get("expected").cloned().unwrap_or(Value::Null);
-        let choice = grading(fields.get("grading"), &expected)
-            .map_err(|e| invalid(format!("Row {}: {e}", r.row)))?;
-        if fields.contains_key("input") && fields.contains_key("expected") && choice == "criteria" {
-            fields.insert("grading".into(), json!("criteria"));
-        }
-    }
-    Ok(())
-}
-
-fn parse_rows(format: &str, mut file: impl Read + Seek) -> ApiResult<Vec<Row>> {
-    const MAX_ROWS: usize = 10_000;
-    let limit_error = || invalid("Import exceeds 10,000 rows");
-    let mut rows = Vec::new();
-    match format {
-        "csv" => {
-            let mut csv = csv::Reader::from_reader(file);
-            let headers = csv
-                .headers()
-                .map_err(|_| invalid("Invalid CSV header"))?
-                .iter()
-                .map(String::from)
-                .collect::<Vec<_>>();
-            for record in csv.records() {
-                if rows.len() >= MAX_ROWS {
-                    return Err(limit_error());
-                }
-                let r = record.map_err(|e| {
-                    invalid(format!(
-                        "Invalid CSV on line {}",
-                        e.position().map_or(1, |p| p.line())
-                    ))
-                })?;
-                rows.push(Row {
-                    row: r.position().unwrap().line() as i64,
-                    material: fields(&headers, r.iter().map(|v| json!(v))),
-                });
-            }
-        }
-        "xlsx" => {
-            // Bound expanded XML and use sparse cells so a distant cell cannot allocate a dense sheet.
-            let mut archive = zip::ZipArchive::new(&mut file)
-                .map_err(|_| invalid("Invalid spreadsheet archive"))?;
-            let mut remaining = 256 * 1024 * 1024u64;
-            for i in 0..archive.len() {
-                let entry = archive
-                    .by_index(i)
-                    .map_err(|_| invalid("Invalid spreadsheet entry"))?;
-                let count = std::io::copy(&mut entry.take(remaining + 1), &mut std::io::sink())
-                    .map_err(|_| invalid("Invalid spreadsheet entry"))?;
-                remaining = remaining
-                    .checked_sub(count)
-                    .ok_or_else(|| invalid("Spreadsheet exceeds expanded size limit"))?;
-            }
-            drop(archive);
-            file.rewind()
-                .map_err(|_| invalid("Unreadable spreadsheet"))?;
-            let mut book: Xlsx<_> = Xlsx::new(file).map_err(|_| invalid("Invalid spreadsheet"))?;
-            let names = book.sheet_names();
-            for (index, name) in names.iter().enumerate() {
-                let mut reader = book
-                    .worksheet_cells_reader(name)
-                    .map_err(|_| invalid("Invalid worksheet"))?;
-                let mut headers = std::collections::HashMap::new();
-                let mut header_row = None;
-                let mut material =
-                    std::collections::BTreeMap::<u32, serde_json::Map<String, Value>>::new();
-                while let Some(cell) = reader
-                    .next_cell()
-                    .map_err(|_| invalid("Invalid spreadsheet cell"))?
-                {
-                    let (row, col) = cell.get_position();
-                    let value = calamine::Data::from(cell.get_value().clone());
-                    if row == *header_row.get_or_insert(row) {
-                        headers.insert(col, value.to_string());
-                    } else if let Some(key) = headers.get(&col) {
-                        let v = match value {
-                            calamine::Data::Int(v) => json!(v),
-                            calamine::Data::Float(v) => json!(v),
-                            calamine::Data::Bool(v) => json!(v),
-                            calamine::Data::Empty => Value::Null,
-                            v => json!(v.to_string()),
-                        };
-                        if !material.contains_key(&row) && rows.len() + material.len() >= MAX_ROWS {
-                            return Err(limit_error());
-                        }
-                        material.entry(row).or_default().insert(key.clone(), v);
-                    }
-                }
-                for (row, obj) in material {
-                    // Excel worksheets have at most 1,048,576 rows.
-                    rows.push(Row {
-                        row: (index as i64) * 1_048_576 + i64::from(row) + 1,
-                        material: Value::Object(obj),
-                    });
-                }
-            }
-        }
-        "jsonl" => {
-            for (i, line) in BufReader::new(file).lines().enumerate() {
-                let line = line.map_err(|_| invalid("Expected UTF-8 JSONL"))?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if rows.len() >= MAX_ROWS {
-                    return Err(limit_error());
-                }
-                let line = if i == 0 {
-                    line.trim_start_matches('\u{feff}')
-                } else {
-                    &line
-                };
-                rows.push(Row {
-                    row: i as i64 + 1,
-                    material: serde_json::from_str(line)
-                        .map_err(|_| invalid(format!("Invalid JSON on line {}", i + 1)))?,
-                });
-            }
-        }
-        "text" => {
-            let mut text = String::new();
-            file.read_to_string(&mut text)
-                .map_err(|_| invalid("Expected UTF-8 text"))?;
-            let text = text.trim_start_matches('\u{feff}');
-            for chunk in split_paste(text) {
-                if rows.len() >= MAX_ROWS {
-                    return Err(limit_error());
-                }
-                rows.push(Row {
-                    row: rows.len() as i64 + 1,
-                    material: json!(chunk),
-                });
-            }
-        }
-        _ => return Err(invalid("Unsupported import format")),
-    }
-    if rows.is_empty() {
-        return Err(invalid("Import contains no rows"));
-    }
-    Ok(rows)
-}
 #[derive(Deserialize)]
 pub(super) struct Upload {
     filename: Option<String>,
@@ -239,6 +39,9 @@ pub(super) async fn upload(
         _ => source.rsplit_once('.').map_or("text", |(_, ext)| ext),
     }
     .to_ascii_lowercase();
+    if !matches!(format.as_str(), "csv" | "xlsx" | "jsonl" | "text") {
+        return Err(invalid("Unsupported import format"));
+    }
     // Release the authorization transaction while the client streams its body.
     tx.commit().await.map_err(db)?;
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(db)?);
@@ -298,18 +101,7 @@ pub(super) async fn upload(
         .await
         .map_err(db)?;
         for r in r {
-            let exact = r.material.get("grading") != Some(&json!("criteria"));
-            if let (Some(input), Some(expected), true) =
-                (r.material.get("input"), r.material.get("expected"), exact)
-            {
-                cards.push(ConvertedCard {
-                    row: r.row,
-                    group: format!("row:{}", r.row),
-                    input: input.clone(),
-                    grader: json!({"type":"exact","expected":expected}),
-                    criteria_drafted: false,
-                });
-            } else if json!({"row":r.row,"source":format!("row:{}",r.row),"material":r.material})
+            if json!({"row":r.row,"source":format!("row:{}",r.row),"material":r.material})
                 .to_string()
                 .len()
                 > crate::executor::trials::CONVERSION_BYTES
@@ -317,6 +109,17 @@ pub(super) async fn upload(
                 set_aside.push(SetAside {
                     row: r.row,
                     reason: "too-large".into(),
+                });
+            } else if let (Some(input), Some(expected)) =
+                (r.material.get("input"), r.material.get("expected"))
+                && r.material.get("grading") != Some(&json!("criteria"))
+            {
+                cards.push(ConvertedCard {
+                    row: r.row,
+                    group: format!("row:{}", r.row),
+                    input: input.clone(),
+                    grader: json!({"type":"exact","expected":expected}),
+                    criteria_drafted: false,
                 });
             }
         }
@@ -493,7 +296,7 @@ async fn apply_conversion(
     mut result: ConversionOutput,
 ) -> ApiResult<Vec<Value>> {
     let (p, b, source, author, digest): (String, Uuid, String, String, String) = sqlx::query_as(
-        "SELECT project_id,bundle_id,source,author,digest FROM learning_task_imports WHERE id=$1 AND outcome IS NULL FOR UPDATE",
+        "SELECT project_id,bundle_id,source,author,digest FROM learning_task_imports WHERE id=$1 AND outcome IS NULL AND failure IS NULL FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -556,12 +359,12 @@ async fn apply_conversion(
             .enumerate()
             .partition(|(i, _)| !duplicates.contains(i));
         result.cards = kept.into_iter().map(|(_, c)| c).collect();
+        let kept_rows: std::collections::HashSet<i64> =
+            result.cards.iter().map(|c| c.row).collect();
         for (_, c) in repeated {
-            states.insert(c.row, Some(DUPLICATE.into()));
-            result.set_aside.push(SetAside {
-                row: c.row,
-                reason: DUPLICATE.into(),
-            });
+            if !kept_rows.contains(&c.row) {
+                states.insert(c.row, Some(DUPLICATE.into()));
+            }
         }
     }
     let revision = if result.cards.is_empty() {
@@ -602,9 +405,10 @@ async fn apply_conversion(
                 .bind(&p).bind(b).bind(revision).bind(json!(batch)).execute(&mut **tx).await.map_err(db)?;
         }
     }
-    let set_aside_count = result.set_aside.len() as i64;
+    let converted_rows = states.values().filter(|r| r.is_none()).count() as i64;
+    let set_aside_rows = states.values().filter(|r| r.is_some()).count() as i64;
     sqlx::query("UPDATE learning_task_imports SET converted_rows=converted_rows+$2,set_aside_rows=set_aside_rows+$3 WHERE id=$1")
-        .bind(id).bind(states.len() as i64-set_aside_count).bind(set_aside_count).execute(&mut **tx).await.map_err(db)?;
+        .bind(id).bind(converted_rows).bind(set_aside_rows).execute(&mut **tx).await.map_err(db)?;
     let updates: Vec<_> = states
         .into_iter()
         .map(|(row, reason)| json!({"row":row,"reason":reason}))
@@ -612,6 +416,12 @@ async fn apply_conversion(
     sqlx::query("UPDATE learning_task_import_rows r SET status=CASE WHEN u.reason IS NULL THEN 'converted' ELSE 'set-aside' END,reason=u.reason FROM jsonb_to_recordset($2) AS u(row bigint,reason text) WHERE import_id=$1 AND row_number=u.row")
         .bind(id).bind(json!(updates)).execute(&mut **tx).await.map_err(db)?;
     Ok(cards)
+}
+
+fn import_document_sql(extra_fields: &str) -> String {
+    format!(
+        "jsonb_build_object('importId',id,'rows',row_count,'converted',converted_rows,'setAsideCount',set_aside_rows,'setAside',CASE WHEN $3 THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('row',row_number,'source',i.source,'reason',reason) ORDER BY row_number),'[]') FROM learning_task_import_rows WHERE import_id=i.id AND status='set-aside') ELSE '[]'::jsonb END,'message',failure,'pending',row_count-converted_rows-set_aside_rows,'status',CASE WHEN failure IS NOT NULL THEN 'failed' WHEN row_count=converted_rows+set_aside_rows THEN 'completed' ELSE 'pending' END{extra_fields})"
+    )
 }
 
 /// The fifty most recent imports, each shaped like the single-import response plus its
@@ -623,7 +433,11 @@ pub(super) async fn list(
 ) -> Reply {
     let b = path(&b)?;
     let (mut tx, actor) = actor_tx(&s, &h, &p, "read").await?;
-    let items: Value = sqlx::query_scalar("SELECT coalesce(jsonb_agg(doc ORDER BY created_at DESC,id),'[]') FROM (SELECT i.id,i.created_at,jsonb_build_object('importId',id,'rows',row_count,'converted',converted_rows,'setAsideCount',set_aside_rows,'setAside',CASE WHEN $3 THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('row',row_number,'source',i.source,'reason',reason) ORDER BY row_number),'[]') FROM learning_task_import_rows WHERE import_id=i.id AND status='set-aside') ELSE '[]'::jsonb END,'message',failure,'pending',row_count-converted_rows-set_aside_rows,'status',CASE WHEN failure IS NOT NULL THEN 'failed' WHEN row_count=converted_rows+set_aside_rows THEN 'completed' ELSE 'pending' END,'createdAt',created_at,'source',source) doc FROM learning_task_imports i WHERE (project_id,bundle_id)=($1,$2) AND outcome IS NULL ORDER BY created_at DESC,id LIMIT 50) recent")
+    let doc = import_document_sql(",'createdAt',created_at,'source',source");
+    let query = format!(
+        "SELECT coalesce(jsonb_agg(doc ORDER BY created_at DESC,id),'[]') FROM (SELECT i.id,i.created_at,{doc} doc FROM learning_task_imports i WHERE (project_id,bundle_id)=($1,$2) AND outcome IS NULL ORDER BY created_at DESC,id LIMIT 50) recent"
+    );
+    let items: Value = sqlx::query_scalar(&query)
         .bind(&p)
         .bind(b)
         .bind(actor.user_id.is_some())
@@ -639,123 +453,25 @@ pub(super) async fn import_status(
     h: auth::RequestAuth,
 ) -> Reply {
     let (mut tx, actor) = actor_tx(&s, &h, &p, "read").await?;
-    let doc=sqlx::query_scalar("SELECT jsonb_build_object('importId',id,'rows',row_count,'converted',converted_rows,'setAsideCount',set_aside_rows,'setAside',CASE WHEN $4 THEN (SELECT coalesce(jsonb_agg(jsonb_build_object('row',row_number,'source',i.source,'reason',reason) ORDER BY row_number),'[]') FROM learning_task_import_rows WHERE import_id=i.id AND status='set-aside') ELSE '[]'::jsonb END,'message',failure,'pending',row_count-converted_rows-set_aside_rows,'status',CASE WHEN failure IS NOT NULL THEN 'failed' WHEN row_count=converted_rows+set_aside_rows THEN 'completed' ELSE 'pending' END) FROM learning_task_imports i WHERE (project_id,bundle_id,id)=($1,$2,$3)").bind(p).bind(path(&b)?).bind(path(&id)?).bind(actor.user_id.is_some()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(||missing("Import not found"))?;
+    let doc_sql = import_document_sql("");
+    let query = format!(
+        "SELECT {doc_sql} FROM learning_task_imports i WHERE (project_id,bundle_id,id)=($1,$2,$4)"
+    );
+    let doc = sqlx::query_scalar(&query)
+        .bind(p)
+        .bind(path(&b)?)
+        .bind(actor.user_id.is_some())
+        .bind(path(&id)?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| missing("Import not found"))?;
     Ok(Json(doc))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn parses_csv_jsonl_and_paste() {
-        let csv = parse_rows(
-            "csv",
-            Cursor::new(b"input,expected\n\"multi\nline\",answer\nnext,ok\n"),
-        )
-        .unwrap();
-        assert_eq!(csv[0].row, 2);
-        assert_eq!(csv[1].row, 4);
-        assert_eq!(csv[0].material["input"], "multi\nline");
-        let rows = parse_rows(
-            "jsonl",
-            Cursor::new(b"\n{\"input\":null,\"expected\":false}\n"),
-        )
-        .unwrap();
-        assert_eq!(rows[0].row, 2);
-        assert_eq!(rows[0].material["expected"], false);
-        assert_eq!(
-            parse_rows("text", Cursor::new(b"two\nturns")).unwrap()[0].material,
-            "two\nturns"
-        );
-    }
-    #[test]
-    fn paste_splits_on_dash_lines() {
-        let rows = parse_rows("text", Cursor::new("a\n---\n\n ----- \r\nb\nc\n---\n")).unwrap();
-        let chunks: Vec<_> = rows.iter().map(|r| (r.row, r.material.clone())).collect();
-        assert_eq!(chunks, [(1, json!("a")), (2, json!("b\nc"))]);
-        // Two dashes or dashes inside a line are content, not separators.
-        assert_eq!(split_paste("x\n--\ny --- z"), ["x\n--\ny --- z"]);
-        assert!(parse_rows("text", Cursor::new("---\n \n---")).is_err());
-        let many = "q\n---\n".repeat(10_001);
-        assert!(parse_rows("text", Cursor::new(many)).is_err());
-    }
-    #[test]
-    fn grading_follows_shape_unless_chosen() {
-        let long = json!("x".repeat(81));
-        for (explicit, expected, choice) in [
-            (None, json!("x".repeat(80)), "exact"),
-            (None, long.clone(), "criteria"),
-            (None, json!("two\nlines"), "criteria"),
-            (None, json!(42), "exact"),
-            (None, json!({"a":"x".repeat(200)}), "exact"),
-            (None, Value::Null, "exact"),
-            (Some(json!("")), long.clone(), "criteria"),
-            (Some(json!("exact")), long.clone(), "exact"),
-            (Some(json!("criteria")), json!(true), "criteria"),
-        ] {
-            assert_eq!(grading(explicit.as_ref(), &expected).unwrap(), choice);
-        }
-        for bad in [json!("Exact"), json!(1), json!(["exact"])] {
-            assert!(grading(Some(&bad), &long).is_err());
-        }
-        let mut rows = vec![
-            Row {
-                row: 1,
-                material: json!({"input":"q","expected":long}),
-            },
-            Row {
-                row: 2,
-                material: json!({"input":"q","expected":"a"}),
-            },
-            Row {
-                row: 3,
-                material: json!({"question":"q","answer":long}),
-            },
-        ];
-        choose_grading(&mut rows).unwrap();
-        assert_eq!(rows[0].material["grading"], "criteria");
-        assert!(rows[1].material.get("grading").is_none());
-        assert!(rows[2].material.get("grading").is_none());
-        let mut bad = vec![Row {
-            row: 9,
-            material: json!({"grading":"fuzzy"}),
-        }];
-        assert!(
-            choose_grading(&mut bad)
-                .err()
-                .unwrap()
-                .2
-                .starts_with("Row 9:")
-        );
-    }
-    #[test]
-    fn parse_limits_and_bom() {
-        assert!(parse_rows("jsonl", Cursor::new("0\n".repeat(10001))).is_err());
-        assert_eq!(
-            parse_rows("jsonl", Cursor::new("\u{feff}42")).unwrap()[0].material,
-            42
-        );
-        let err = parse_rows("csv", Cursor::new("one,two\n1,2\n3\n"))
-            .err()
-            .unwrap();
-        assert!(err.2.contains("line 3"));
-    }
-
-    #[test]
-    fn spreadsheet_preserves_cell_types_and_source_rows() {
-        let rows = parse_rows(
-            "xlsx",
-            Cursor::new(include_bytes!(
-                "../../contracts/fixtures/learning-task-import.xlsx"
-            )),
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].row, 5);
-        assert_eq!(rows[0].material["input"].as_f64(), Some(42.0));
-        assert_eq!(rows[0].material["expected"], true);
-    }
-    use std::io::Cursor;
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires isolated PostgreSQL"]
@@ -842,5 +558,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn duplicate_cards_on_one_row_never_drive_converted_rows_negative(pool: sqlx::PgPool) {
+        let mut tx = pool.begin().await.unwrap();
+        let b = Uuid::new_v4();
+        let v = Uuid::new_v4();
+        let import_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,name) VALUES('p','p')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO bundles(id,project_id,name) VALUES($1,'p','b')")
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO versions(id,project_id,bundle_id,digest,payload,created_by) VALUES($1,'p',$2,$3,$4,'test')")
+            .bind(v)
+            .bind(b)
+            .bind(format!("sha256:{}", "a".repeat(64)))
+            .bind(&include_bytes!("../../contracts/fixtures/bundle-v1.json")[..])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO channels(project_id,bundle_id,name,revision,version_id) VALUES('p',$1,'stable',1,$2)")
+            .bind(b)
+            .bind(v)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO learning_loops(project_id,bundle_id,channel,setting,enrolled_by) VALUES('p',$1,'stable','{}','test')")
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"INSERT INTO learning_tasks(project_id,bundle_id,task_id,"group",input,grader,source,added_revision)
+               VALUES('p',$1,'live-1','g1','"dup-a"','{"type":"exact","expected":"x"}','console',1)"#,
+        )
+        .bind(b)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO learning_task_imports(id,project_id,bundle_id,source,digest,author,format,row_count) VALUES($1,'p',$2,'tickets.csv','digest','author','rows',2)")
+            .bind(import_id)
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO learning_task_import_rows(import_id,row_number,material) VALUES($1,1,'{}'),($1,2,'{}')")
+            .bind(import_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        // Row 1 emits two duplicate cards (both matching live/prior cards).
+        // Row 2 emits one duplicate card and one fresh card (so row 2 itself is converted).
+        let output: ConversionOutput = serde_json::from_value(json!({
+            "cards": [
+                {"row": 1, "group": "g-r1a", "input": "dup-a", "criteriaDrafted": false, "grader": {"type": "exact", "expected": "x"}},
+                {"row": 1, "group": "g-r1b", "input": "dup-a", "criteriaDrafted": false, "grader": {"type": "exact", "expected": "y"}},
+                {"row": 2, "group": "g-r2a", "input": "dup-a", "criteriaDrafted": false, "grader": {"type": "exact", "expected": "z"}},
+                {"row": 2, "group": "g-r2b", "input": "fresh-b", "criteriaDrafted": false, "grader": {"type": "exact", "expected": "w"}}
+            ],
+            "setAside": []
+        }))
+        .unwrap();
+
+        let created = write_conversion_output(&mut tx, import_id, output)
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["input"], "fresh-b");
+
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT converted_rows, set_aside_rows FROM learning_task_imports WHERE id=$1",
+        )
+        .bind(import_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1));
+
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT row_number, status, reason FROM learning_task_import_rows WHERE import_id=$1 ORDER BY row_number",
+        )
+        .bind(import_id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (1, "set-aside".into(), Some("duplicate".into())),
+                (2, "converted".into(), None),
+            ]
+        );
     }
 }

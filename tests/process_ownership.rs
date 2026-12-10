@@ -8,11 +8,25 @@ use std::{
 };
 use uuid::Uuid;
 
-struct Service(Child);
+struct Service {
+    child: Child,
+    stderr: tempfile::NamedTempFile,
+}
+impl Service {
+    fn dump_stderr(&self) -> String {
+        std::fs::read_to_string(self.stderr.path()).unwrap_or_default()
+    }
+}
 impl Drop for Service {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let stderr = self.dump_stderr();
+            if !stderr.is_empty() {
+                eprintln!("--- spawned service stderr ---\n{stderr}");
+            }
+        }
     }
 }
 fn address() -> String {
@@ -23,6 +37,8 @@ fn address() -> String {
         .to_string()
 }
 fn service_with_mail(url: &str, address: &str, mail: bool) -> Service {
+    let stderr = tempfile::NamedTempFile::new().unwrap();
+    let stderr_handle = stderr.reopen().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_acclimate-service"));
     command
         .env_clear().env("DATABASE_URL", url)
@@ -33,7 +49,8 @@ fn service_with_mail(url: &str, address: &str, mail: bool) -> Service {
         .env("ACCLIMATE_OPERATORS", r#"[{"issuer":"https://fixture.example","subject":"operator"}]"#)
         .env("ACCLIMATE_INTERNAL_BIND", "127.0.0.1:0")
         .env("ACCLIMATE_BIND", address)
-        .stdout(Stdio::null()).stderr(Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_handle));
     if mail {
         command
             .env("ACCLIMATE_SMTP_HOST", "localhost")
@@ -41,22 +58,31 @@ fn service_with_mail(url: &str, address: &str, mail: bool) -> Service {
             .env("ACCLIMATE_SMTP_FROM", "fixture@example.test")
             .env("ACCLIMATE_CONSOLE_ORIGIN", "https://fixture.example");
     }
-    Service(command.spawn().unwrap())
+    Service {
+        child: command.spawn().unwrap(),
+        stderr,
+    }
 }
 fn service(url: &str, address: &str) -> Service {
     service_with_mail(url, address, false)
 }
 async fn exit(service: &mut Service) -> ExitStatus {
-    tokio::time::timeout(Duration::from_secs(40), async {
+    match tokio::time::timeout(Duration::from_secs(40), async {
         loop {
-            if let Some(status) = service.0.try_wait().unwrap() {
+            if let Some(status) = service.child.try_wait().unwrap() {
                 break status;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("service did not exit within shutdown bound")
+    {
+        Ok(status) => status,
+        Err(_) => panic!(
+            "service did not exit within shutdown bound:\n{}",
+            service.dump_stderr()
+        ),
+    }
 }
 async fn status(address: &str, path: &str) -> Option<u16> {
     reqwest::Client::new()
@@ -70,10 +96,12 @@ async fn status(address: &str, path: &str) -> Option<u16> {
 async fn ready(service: &mut Service, address: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            assert!(
-                service.0.try_wait().unwrap().is_none(),
-                "service exited before readiness"
-            );
+            if let Some(status) = service.child.try_wait().unwrap() {
+                panic!(
+                    "service exited before readiness ({status}):\n{}",
+                    service.dump_stderr()
+                );
+            }
             if status(address, "/ready").await == Some(200) {
                 break;
             }
@@ -81,17 +109,23 @@ async fn ready(service: &mut Service, address: &str) {
         }
     })
     .await
-    .expect("service did not become ready");
+    .unwrap_or_else(|_| panic!("service did not become ready:\n{}", service.dump_stderr()));
 }
 async fn terminate(service: &mut Service) {
     assert!(
         Command::new("/bin/kill")
-            .args(["-TERM", &service.0.id().to_string()])
+            .args(["-TERM", &service.child.id().to_string()])
             .status()
             .unwrap()
             .success()
     );
-    assert_eq!(exit(service).await.code(), Some(0));
+    let status = exit(service).await;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "unexpected exit status ({status}):\n{}",
+        service.dump_stderr()
+    );
 }
 async fn lock_pid(db: &PgPool) -> i32 {
     sqlx::query_scalar("SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted AND classid=169 AND objid=3333947977 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
@@ -173,7 +207,7 @@ async fn real_process_ownership_readiness_recovery_and_shutdown() {
         Some(200),
         "database outage does not redefine process liveness"
     );
-    assert!(first.0.try_wait().unwrap().is_none());
+    assert!(first.child.try_wait().unwrap().is_none());
     sqlx::query(&format!("ALTER ROLE {name} LOGIN"))
         .execute(&admin)
         .await
@@ -216,8 +250,9 @@ async fn real_process_ownership_readiness_recovery_and_shutdown() {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             assert!(
-                restart.0.try_wait().unwrap().is_none(),
-                "service exited while reconnecting"
+                restart.child.try_wait().unwrap().is_none(),
+                "service exited while reconnecting:\n{}",
+                restart.dump_stderr()
             );
             let replacement = sqlx::query_scalar::<_, i32>(
                 "SELECT pid FROM pg_locks WHERE locktype='advisory' AND granted
@@ -318,7 +353,7 @@ async fn blocked_worker_is_cancelled_before_queue_ownership_is_released() {
     let started = std::time::Instant::now();
     assert!(
         Command::new("/bin/kill")
-            .args(["-TERM", &child.0.id().to_string()])
+            .args(["-TERM", &child.child.id().to_string()])
             .status()
             .unwrap()
             .success()

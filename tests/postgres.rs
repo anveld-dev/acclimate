@@ -11,13 +11,7 @@ use tower::ServiceExt;
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn postgres_bundle_scope_and_immutable_payload() {
-    let url = common::database_url();
-    let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool_with(4).await;
     let grants = vec![
         Grant {
             token: "reader".into(),
@@ -36,6 +30,8 @@ async fn postgres_bundle_scope_and_immutable_payload() {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(grants),
     };

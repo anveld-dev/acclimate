@@ -4,6 +4,7 @@ import { consoleClient } from './console-client';
 import { publicReport } from './delivery-detail-core';
 import { allPages } from './listing';
 import { requireSession, type Environment } from './selection';
+import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 export type DeliveryObservationsResult =
   | { ok: false; message: string }
@@ -19,10 +20,9 @@ export async function readDeliveryObservationsState(
     requireSession(env);
     if (
       !input ||
-      typeof input.workspaceId !== 'string' ||
-      !/^[^\x00-\x20\x7f/]{1,200}$/.test(input.workspaceId) ||
-      (input.cursor !== undefined && !/^[a-f0-9-]{36}$/i.test(input.cursor)) ||
-      (input.connectionId !== undefined && !/^[a-f0-9-]{36}$/i.test(input.connectionId))
+      !isScopeIdentifier(input.workspaceId) ||
+      (input.cursor !== undefined && !isUuid(input.cursor)) ||
+      (input.connectionId !== undefined && !isUuid(input.connectionId))
     )
       return { ok: false, message: 'Select a workspace and a valid delivery page.' };
     const api = consoleClient(env, fetcher);

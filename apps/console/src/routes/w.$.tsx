@@ -56,6 +56,7 @@ export const Route = createFileRoute('/w/$')({
             'round',
             'memory',
             'tab',
+            'task',
           ].includes(key) &&
           (typeof value === 'string' || typeof value === 'number'),
       ),
@@ -64,7 +65,9 @@ export const Route = createFileRoute('/w/$')({
     // Switching Learning sub-tabs needs no new data, except that Memory shows the latest
     // revision when the URL names none.
     const deps: Record<string, string | number> = Object.fromEntries(
-      Object.entries(search).filter(([key]) => key !== 'connectionTab' && key !== 'tab'),
+      Object.entries(search).filter(
+        ([key]) => key !== 'connectionTab' && key !== 'tab' && key !== 'task',
+      ),
     );
     if (learningTab(search) === 'memory' && deps.memory === undefined) deps.memory = 'latest';
     return { search: deps };

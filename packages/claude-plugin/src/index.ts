@@ -1,5 +1,5 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
+import type { DeliveryReceiptRequest } from '@anveld/acclimate-sdk';
+import { prepareNativeFiles, type NativeInput } from '@anveld/acclimate-sdk/native-files';
 
 /**
  * Project-scoped Claude settings copied from `baseDir` when you pass it. The
@@ -16,8 +16,11 @@ export const CLAUDE_PROJECT_OVERLAY = Object.freeze([
 ]);
 
 export interface PrepareClaudeOptions {
-  /** Accepted for parity with other plugins; filter memory in your application. */
-  approvedMemoryPaths?: string[];
+  /**
+   * Restrict memory files staged and returned to these bundle paths.
+   * When omitted, all memory files are staged. Pass `[]` to omit all memory.
+   */
+  approvedMemoryPaths?: readonly string[];
   /**
    * An existing checkout whose project settings, MCP servers, hooks and subagents
    * (see CLAUDE_PROJECT_OVERLAY) should apply to this session. Omit for a
@@ -57,6 +60,9 @@ export async function prepare(
     },
     prefix: 'acclimate-claude-',
     target: 'claude',
+    ...(options.approvedMemoryPaths !== undefined
+      ? { approvedMemoryPaths: options.approvedMemoryPaths }
+      : {}),
     ...(options.baseDir
       ? { overlay: { baseDir: options.baseDir, paths: CLAUDE_PROJECT_OVERLAY } }
       : {}),

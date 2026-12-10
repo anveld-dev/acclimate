@@ -1,4 +1,4 @@
-import { AcclimateUsageError } from './errors.js';
+import { AcclimateUsageError, ApiError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 import type { Selection } from './cache.js';
 import type { VerifiedVersion } from './types.js';
@@ -29,6 +29,8 @@ export interface ReceiptReporterOptions {
 }
 
 /** Explicit, opt-in, memory-only reporting. Failure never changes content delivery. */
+const MAX_RECEIPT_AGE_MS = 24 * 60 * 60 * 1000;
+
 export function createReceiptReporter(options: ReceiptReporterOptions) {
   const maxPending = options.maxPending ?? 100;
   if (!Number.isInteger(maxPending) || maxPending < 1 || maxPending > 1000)
@@ -98,10 +100,19 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
     }
     reportStage(verified, 'verified');
   }
+  function pruneExpired(): void {
+    const current = now();
+    for (const [id, item] of pending) {
+      if (current - item.queuedAt >= MAX_RECEIPT_AGE_MS) {
+        pending.delete(id);
+      }
+    }
+  }
   function enqueue(receipt: DeliveryReceiptRequest): boolean {
     if (closed) return false;
     if (receipt.workspaceId !== options.workspaceId || receipt.connectionId !== options.connectionId)
       throw new AcclimateUsageError('Receipt scope must match reporter scope', 'scope');
+    pruneExpired();
     if (pending.has(receipt.eventId)) return false;
     if (pending.size >= maxPending) return false;
     pending.set(receipt.eventId, { receipt: structuredClone(receipt), queuedAt: now() });
@@ -118,7 +129,7 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
       try {
         for (const [id, item] of pending) {
           if (closed) break;
-          if (now() - item.queuedAt >= 24 * 60 * 60 * 1000) {
+          if (now() - item.queuedAt >= MAX_RECEIPT_AGE_MS) {
             pending.delete(id);
             continue;
           }
@@ -130,8 +141,19 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
               id,
             );
             pending.delete(id);
-          } catch {
-            // Keep the exact event and key for the next explicit flush.
+          } catch (error) {
+            if (
+              error instanceof ApiError &&
+              error.status >= 400 &&
+              error.status < 500 &&
+              error.status !== 401 &&
+              error.status !== 403 &&
+              error.status !== 408 &&
+              error.status !== 429
+            ) {
+              pending.delete(id);
+            }
+            // Keep transient failures with the exact event and key for the next explicit flush.
           }
         }
       } finally {

@@ -1,0 +1,10 @@
+[package]
+name = "acclimate-executor-protocol"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }

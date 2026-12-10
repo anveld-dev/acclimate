@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 from scripts.bdd.coverage import assess, catalog, merge_shards
-from scripts.bdd.run import run_behave
+from scripts.bdd.run import run_behave, shard_partition
 
 class CoverageTests(unittest.TestCase):
     def test_parallel_report_retains_both_groups_and_propagates_worker_errors(self):
@@ -80,3 +80,27 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(catalog(root)['NEW-01']['name'], 'New action')
             feature.write_text('Feature: Added behavior\n  Scenario: New action\n    Given something\n')
             with self.assertRaises(ValueError): catalog(root)
+
+    def test_shard_partition_is_complete_disjoint_and_separates_heavy_behaviors(self):
+        inventory_path = Path(__file__).resolve().with_name('inventory.json')
+        inventory = json.loads(inventory_path.read_text())
+        for count in (1, 2, 3, 4, 5):
+            with self.subTest(count=count):
+                shards = shard_partition(inventory, count)
+                self.assertEqual(len(shards), count)
+                self.assertTrue(all(shards))
+                all_ids = [identifier for shard in shards for identifier in shard]
+                self.assertEqual(len(all_ids), len(inventory))
+                self.assertEqual(set(all_ids), set(inventory))
+                self.assertEqual(shards, shard_partition(inventory, count))
+                shard_of = {identifier: index for index, shard in enumerate(shards) for identifier in shard}
+                if count >= 2:
+                    self.assertNotEqual(shard_of['UI-LEARNING-01'], shard_of['LEARNING-01'])
+                if count >= 3:
+                    self.assertEqual(len({shard_of['UI-LEARNING-01'], shard_of['LEARNING-01'], shard_of['RUNTIME-01']}), 3)
+                    self.assertNotIn(shard_of['NATIVE-WALK-01'], {shard_of['UI-LEARNING-01'], shard_of['LEARNING-01']})
+                if count >= 4:
+                    self.assertEqual(
+                        len({shard_of['UI-LEARNING-01'], shard_of['LEARNING-01'], shard_of['RUNTIME-01'], shard_of['NATIVE-WALK-01']}),
+                        4,
+                    )

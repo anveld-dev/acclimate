@@ -7,8 +7,9 @@ x-logging: &logging
     max-file: "5"
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
     logging: *logging
+    security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_USER: acclimate
       POSTGRES_DB: acclimate
@@ -26,6 +27,8 @@ services:
   service:
     image: ${ACCLIMATE_SERVICE_IMAGE:-ghcr.io/anveld-dev/acclimate-service:${ACCLIMATE_VERSION:-local}}
     logging: *logging
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     build:
       context: .
       dockerfile: deploy/Dockerfile
@@ -55,12 +58,15 @@ services:
     profiles: [learning]
     image: ${ACCLIMATE_RUNNER_IMAGE:-ghcr.io/anveld-dev/acclimate-runner:${ACCLIMATE_VERSION:-local}}
     logging: *logging
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     build: executor/runner
     entrypoint: ["node", "-e", ""]
     network_mode: none
   acclimate-executor:
     profiles: [learning]
     logging: *logging
+    security_opt: [no-new-privileges:true]
     init: true
     stop_grace_period: 1h
     depends_on:
@@ -96,6 +102,8 @@ services:
   console:
     image: ${ACCLIMATE_CONSOLE_IMAGE:-ghcr.io/anveld-dev/acclimate-console:${ACCLIMATE_VERSION:-local}}
     logging: *logging
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     build:
       context: .
       dockerfile: deploy/console.Dockerfile
@@ -117,8 +125,11 @@ services:
       retries: 12
       start_period: 30s
   proxy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     logging: *logging
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
     environment:
       CONSOLE_HOST: ${CONSOLE_HOST:?Set CONSOLE_HOST to the public console hostname}
       API_HOST: ${API_HOST:?Set API_HOST to the public API hostname}

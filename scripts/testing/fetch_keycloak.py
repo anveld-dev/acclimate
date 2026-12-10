@@ -15,11 +15,16 @@ from urllib.request import Request, urlopen
 
 VERSION = '26.8.2'
 ROOT = Path(__file__).resolve().parents[2]
-if sys.version_info < (3, 12):
-    executable = ROOT/'.venv-bdd/bin/python'
-    if executable.exists() and Path(sys.executable).resolve() != executable.resolve():
-        os.execv(str(executable), [str(executable), __file__, *sys.argv[1:]])
-    sys.exit('Keycloak fetch requires Python 3.12+; use a Python 3.12+ .venv-bdd.')
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.testing.runtime import ensure_venv_python
+
+ensure_venv_python(
+    (3, 12),
+    ROOT / '.venv-bdd',
+    'Keycloak fetch requires Python 3.12+; use a Python 3.12+ .venv-bdd.',
+    script=__file__,
+)
 
 
 def fetch(output):

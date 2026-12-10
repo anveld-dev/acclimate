@@ -17,13 +17,7 @@ struct Harness {
 }
 impl Harness {
     async fn new() -> Self {
-        let url = common::database_url();
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(12)
-            .connect(&url)
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let db = common::pool_with(12).await;
         let project = format!("contract-{}", Uuid::new_v4());
         let grants = vec![
             Grant {
@@ -50,6 +44,8 @@ impl Harness {
                 access: common::access(),
                 runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
                 optimizer: None,
+                provider_key: None,
+                provider_http_hosts: Arc::from(""),
                 db: db.clone(),
                 grants: Arc::new(grants),
             }),
@@ -656,7 +652,47 @@ async fn only_canonical_route_spellings_exist_and_other_operation_paths_are_reje
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["code"], "invalid_content");
         assert_eq!(body["error"]["message"], "Unsupported operation path");
+        assert!(body["error"].as_object().unwrap().get("details").is_none());
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn bundle_creation_enforces_strict_fields_and_name_bounds() {
+    let h = Harness::new().await;
+    let (s, b, _) = h
+        .req(
+            "POST",
+            &h.root(),
+            Some("rw"),
+            Some("unknown-field"),
+            json!({"name": "ok", "extra": true}),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err_code(&b), "invalid_content");
+
+    let (s, b, _) = h
+        .req(
+            "POST",
+            &h.root(),
+            Some("rw"),
+            Some("long-name"),
+            json!({"name": "a".repeat(241)}),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(err_code(&b), "invalid_content");
+    let detail: Value = serde_json::from_slice(&b).unwrap();
+    assert!(
+        detail["error"]
+            .as_object()
+            .unwrap()
+            .get("details")
+            .is_none()
+    );
 }
 
 #[tokio::test]

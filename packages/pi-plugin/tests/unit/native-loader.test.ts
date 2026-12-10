@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { prepare } from '../../src/index.js';
 import { createPiResourceLoader } from '../../src/native.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { VerifiedVersion } from '@anveld/acclimate-sdk';
 
 const bundle: VerifiedVersion = {
   version: {

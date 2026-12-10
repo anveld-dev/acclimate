@@ -1,4 +1,4 @@
-import { cp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { packageNames, writeReleaseMetadata } from './packaging/release-metadata.mjs';
@@ -30,33 +30,23 @@ async function verifyLocalImports(directory, distributionRoot = resolve(director
 }
 
 // Compile with the repository's NodeNext configuration, then give each package its
-// own self-contained output tree. The source tree's relative cross-package imports
-// become the supported SDK package entry points in the distribution.
+// own self-contained output tree. Plugins import public `@anveld/acclimate-sdk`
+// entry points directly; fail closed if any relative SDK source import survives.
 for (const name of packageNames) {
   const output = join('packages', name, 'dist');
   await rm(output, { recursive: true, force: true });
   await cp(join('dist', 'packages', name, 'src'), output, { recursive: true });
-  async function rewrite(dir) {
+  async function assertNoSdkSourceImports(dir) {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       const file = join(dir, entry.name);
-      if (entry.isDirectory()) await rewrite(file);
+      if (entry.isDirectory()) await assertNoSdkSourceImports(file);
       else if (/\.(?:js|d\.ts)$/.test(entry.name)) {
         const text = await readFile(file, 'utf8');
-        const updated = text
-          .replaceAll('../../sdk/src/types.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/cache.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/validation.js', '@anveld/acclimate-sdk/validation')
-          .replaceAll('../../sdk/src/skills.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/telemetry.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/delivery-source.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/plugin-prep.js', '@anveld/acclimate-sdk')
-          .replaceAll('../../sdk/src/native-files.js', '@anveld/acclimate-sdk/native-files');
-        if (updated.includes('../../sdk/src/')) throw new Error(`Unmapped SDK import in ${file}`);
-        await writeFile(file, updated);
+        if (text.includes('../../sdk/src/')) throw new Error(`Relative SDK source import in ${file}`);
       }
     }
   }
-  if (name !== 'sdk') await rewrite(output);
+  if (name !== 'sdk') await assertNoSdkSourceImports(output);
   await verifyLocalImports(output);
 }
 await writePackageBuildReceipt(resolve('.'), buildInputs);

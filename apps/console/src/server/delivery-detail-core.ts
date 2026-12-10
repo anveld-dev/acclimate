@@ -2,6 +2,7 @@ import type { ConnectionObservation, Page } from '@anveld/acclimate-sdk';
 import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import { requireSession, type Environment } from './selection';
+import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 type Observation = NonNullable<ConnectionObservation['latestObservation']>;
 export type Report = Observation & { revision?: string | null; source?: string; delayed?: boolean };
@@ -13,8 +14,6 @@ export type DetailResult = { ok: true; detail: DeliveryDetail } | { ok: false; m
 export type SetupReportResult =
   | { state: 'empty' | 'error' }
   | { state: 'received'; report: Observation; app: string; appId: string };
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const identifier = /^[^\x00-\x20\x7f/]{1,200}$/;
 export function publicReport(report: Observation): Observation {
   const { eventId, stage, versionId, digest, occurredAt, receivedAt } = report;
   return { eventId, stage, versionId, digest, occurredAt, receivedAt };
@@ -39,11 +38,9 @@ export async function readSetupReportState(
     requireSession(env);
     if (
       !scope ||
-      typeof scope.workspaceId !== 'string' ||
-      !identifier.test(scope.workspaceId) ||
-      !uuid.test(scope.bundleId) ||
-      typeof scope.channel !== 'string' ||
-      !identifier.test(scope.channel)
+      !isScopeIdentifier(scope.workspaceId) ||
+      !isUuid(scope.bundleId) ||
+      !isScopeIdentifier(scope.channel)
     )
       return { state: 'error' };
     const client = consoleClient(env, fetcher);
@@ -79,10 +76,9 @@ export async function readDeliveryDetailState(
     requireSession(env);
     if (
       !input ||
-      typeof input.workspaceId !== 'string' ||
-      !identifier.test(input.workspaceId) ||
-      !uuid.test(input.connectionId) ||
-      (input.cursor !== undefined && !uuid.test(input.cursor))
+      !isScopeIdentifier(input.workspaceId) ||
+      !isUuid(input.connectionId) ||
+      (input.cursor !== undefined && !isUuid(input.cursor))
     )
       throw Error();
     const api = consoleClient(env, fetcher);

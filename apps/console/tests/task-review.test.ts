@@ -15,9 +15,10 @@ import {
   shortTaskId,
   type ImportSummary,
 } from '../src/lib/task-review';
-import { taskReviewRequest } from '../src/server/task-review-core';
 import { describeLearning } from '../src/lib/central-learning';
+import { taskReviewRequest } from '../src/server/task-review-core';
 import { consoleEnvironment } from './console-fixture';
+import { parseHtml } from './html-query';
 
 const env = { ...consoleEnvironment, CONSOLE_ALLOW_EDITS: 'true' };
 const scope = { workspaceId: 'example', bundleId: 'bundle' };
@@ -58,66 +59,77 @@ test('task links come from the fragment or the task search parameter', () => {
 
 test('cards carry a linkable id, a copy control and a rerun for failed checks', () => {
   const failed = card({ split: 'evolve', admission: 'set-aside', admissionReason: 'check-failed' });
-  const html = renderToStaticMarkup(
-    createElement(TaskEditor, { card: failed, edit: true, run: () => {}, recheck: () => {} }),
+  const doc = parseHtml(
+    renderToStaticMarkup(
+      createElement(TaskEditor, { card: failed, edit: true, run: () => {}, recheck: () => {} }),
+    ),
   );
-  assert.match(html, new RegExp(`<article[^>]*id="task-${id}"`));
-  assert.match(html, /6f1c2a9e/);
-  assert.match(html, /aria-label="Copy ID of task 6f1c2a9e"/);
-  assert.match(html, /Run check again/);
+  assert.equal(doc.byId(`task-${id}`)?.tag, 'article');
+  assert.ok(doc.text().includes('6f1c2a9e'));
+  assert.ok(doc.byAttr('aria-label', 'Copy ID of task 6f1c2a9e').length > 0);
+  assert.ok(doc.text().includes('Run check again'));
   // Try task is the primary action; Delete task waits behind the card's More menu.
-  assert.match(html, /data-variant="default"[^>]*>Try task</);
-  assert.match(html, /aria-label="More actions for task 6f1c2a9e"[^>]*aria-haspopup="menu"/);
-  assert.match(html, /data-tone="danger"[^>]*>Set aside</);
-  assert.match(html, /data-tone="neutral"[^>]*>evolve</);
-  for (const other of [card(), { ...failed, admissionReason: 'judge-unstable' }])
-    assert.doesNotMatch(
+  assert.ok(doc.byAttr('data-variant', 'default').some((el) => el.text() === 'Try task'));
+  const moreBtn = doc.byAttr('aria-label', 'More actions for task 6f1c2a9e')[0];
+  assert.equal(moreBtn?.attr('aria-haspopup'), 'menu');
+  assert.ok(doc.byAttr('data-tone', 'danger').some((el) => el.text() === 'Set aside'));
+  assert.ok(doc.byAttr('data-tone', 'neutral').some((el) => el.text() === 'evolve'));
+  for (const other of [card(), { ...failed, admissionReason: 'judge-unstable' }]) {
+    const otherDoc = parseHtml(
       renderToStaticMarkup(
         createElement(TaskEditor, { card: other, edit: true, run: () => {}, recheck: () => {} }),
       ),
-      /Run check again/,
     );
-  assert.doesNotMatch(
+    assert.equal(otherDoc.text().includes('Run check again'), false);
+  }
+  const readOnlyDoc = parseHtml(
     renderToStaticMarkup(createElement(TaskEditor, { card: failed, edit: false, run: () => {} })),
-    /Run check again|More actions|Try task/,
   );
-  const reference = renderToStaticMarkup(
-    createElement(TaskEditor, {
-      card: card({
-        sourceFile: 'example-agent-tasks.jsonl',
-        sourceRow: 3,
-        grader: { type: 'criteria', criteria: ['Be specific'], reference: 'Use the form.' },
+  assert.equal(readOnlyDoc.text().includes('Run check again'), false);
+  assert.equal(readOnlyDoc.text().includes('Try task'), false);
+  assert.equal(readOnlyDoc.byAttr('aria-label', /^More actions/).length, 0);
+  const referenceDoc = parseHtml(
+    renderToStaticMarkup(
+      createElement(TaskEditor, {
+        card: card({
+          sourceFile: 'example-agent-tasks.jsonl',
+          sourceRow: 3,
+          grader: { type: 'criteria', criteria: ['Be specific'], reference: 'Use the form.' },
+        }),
+        edit: false,
+        run: () => {},
       }),
-      edit: false,
-      run: () => {},
-    }),
+    ),
   );
-  assert.match(reference, /example-agent-tasks\.jsonl, row 3/);
-  assert.match(
-    reference,
-    /<details[^>]*><summary[^>]*>[\s\S]*Reference answer<\/summary>[\s\S]*Use the form\./,
-  );
+  assert.ok(referenceDoc.text().includes('example-agent-tasks.jsonl, row 3'));
+  const details = referenceDoc.byTag('details')[0];
+  assert.ok(details);
+  assert.ok(details.byTag('summary')[0]?.text().includes('Reference answer'));
+  assert.ok(details.text().includes('Use the form.'));
 });
 
 test('trial results show the score and the cause of a failure', () => {
   const render = (trial: Record<string, unknown>) =>
-    renderToStaticMarkup(
-      createElement(TaskEditor, {
-        card: card(),
-        edit: false,
-        run: () => {},
-        trial: { taskId: id, trialId: 't', ...trial } as never,
-      }),
-    );
-  assert.match(
-    render({ status: 'scored', verdict: { passed: false, score: 2 / 3, reasons: [] } }),
-    /Failed · Score 0\.667 · Judge reasoning/,
+    parseHtml(
+      renderToStaticMarkup(
+        createElement(TaskEditor, {
+          card: card(),
+          edit: false,
+          run: () => {},
+          trial: { taskId: id, trialId: 't', ...trial } as never,
+        }),
+      ),
+    ).text();
+  assert.ok(
+    render({ status: 'scored', verdict: { passed: false, score: 2 / 3, reasons: [] } }).includes(
+      'Failed · Score 0.667 · Judge reasoning',
+    ),
   );
   const failed = render({ status: 'failed', error: { code: 'sandbox-start' } });
-  assert.match(failed, /Executor error/);
-  assert.match(failed, /could not start a sandbox/);
-  assert.match(failed, /Error code: sandbox-start\./);
-  assert.match(render({ status: 'failed' }), /The trial did not finish\. Try again\./);
+  assert.ok(failed.includes('Executor error'));
+  assert.ok(failed.includes('could not start a sandbox'));
+  assert.ok(failed.includes('Error code: sandbox-start.'));
+  assert.ok(render({ status: 'failed' }).includes('The trial did not finish. Try again.'));
   assert.equal(describeTrialError('new-code'), 'The trial failed (new-code). Try again.');
   assert.match(
     describeTrialError('provider-rejected'),
@@ -212,24 +224,35 @@ test('past imports are listed from the service with their set-aside rows', async
     return Response.json({ items: imports });
   });
   assert.deepEqual(listed, imports);
-  const html = renderToStaticMarkup(createElement(ImportList, { imports }));
-  assert.ok(html.indexOf('answers.csv') < html.indexOf('conversations.txt'));
+  const doc = parseHtml(renderToStaticMarkup(createElement(ImportList, { imports })));
+  const items = doc.byTag('ul')[0]?.children.filter((el) => el.tag === 'li') ?? [];
+  assert.equal(items.length, 2);
+  const [newest, older] = items;
+  assert.ok(newest.text().includes('answers.csv'));
+  assert.ok(older.text().includes('conversations.txt'));
   // Each import shows its file, its date on one line and its counts as badges.
-  const [newest, older] = html.split('</li></ul></div></details></li>');
-  assert.match(
-    newest,
-    /<time dateTime="2026-11-20T10:00:00Z"[^>]*>Nov 20, 2026, 10:00 UTC<\/time>/,
+  const newestTime = newest.byTag('time')[0];
+  assert.equal(newestTime?.attr('dateTime'), '2026-11-20T10:00:00Z');
+  assert.equal(newestTime?.text(), 'Nov 20, 2026, 10:00 UTC');
+  assert.deepEqual(
+    newest.byAttr('data-slot', 'badge').map((b) => b.text()),
+    ['Completed', '3 rows', '1 converted', '0 pending', '2 set aside'],
   );
-  for (const badge of ['Completed', '3 rows', '1 converted', '0 pending', '2 set aside'])
-    assert.match(newest, new RegExp(`data-slot="badge"[^>]*>${badge}</span>`), badge);
-  for (const badge of ['Failed', '1 row', '0 converted', '1 pending', '0 set aside'])
-    assert.match(older, new RegExp(`data-slot="badge"[^>]*>${badge}</span>`), badge);
-  assert.match(html, /aria-label="Rows set aside from answers.csv"/);
-  assert.match(html, /Row 2: This row matches a task that already exists\./);
-  assert.match(html, /Row 3: The row is over 64 KiB\./);
-  assert.match(html, /Conversion failed Fix the material and import it again\./);
-  assert.doesNotMatch(html, /Set-aside rows/);
+  assert.deepEqual(
+    older.byAttr('data-slot', 'badge').map((b) => b.text()),
+    ['Failed', '1 row', '0 converted', '1 pending', '0 set aside'],
+  );
+  assert.ok(doc.byAttr('aria-label', 'Rows set aside from answers.csv').length > 0);
+  const docText = doc.text();
+  assert.ok(docText.includes('Row 2: This row matches a task that already exists.'));
+  assert.ok(docText.includes('Row 3: The row is over 64 KiB.'));
+  assert.ok(docText.includes('Conversion failed Fix the material and import it again.'));
+  assert.equal(docText.includes('Set-aside rows'), false);
   assert.equal(describeImportReason('no-reference').startsWith('No usable reference'), true);
   assert.equal(describeAdmissionReason('check-failed'), describeLearning('check-failed'));
-  assert.match(renderToStaticMarkup(createElement(ImportList, { imports: [] })), /No imports yet/);
+  assert.ok(
+    parseHtml(renderToStaticMarkup(createElement(ImportList, { imports: [] })))
+      .text()
+      .includes('No imports yet'),
+  );
 });

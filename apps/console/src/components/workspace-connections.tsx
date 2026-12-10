@@ -1,24 +1,45 @@
-import { readLearningChannel } from '../server/learning-loop';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
-import { SdkSetup } from './sdk-setup';
-import { isCurrentDelivery } from '../lib/delivery-release';
-import { WorkspaceEmptyState } from './workspace-empty-state';
-import { PageHeader } from './page-header';
-import { WorkspaceMenuButton } from './workspace-chrome';
-import { ListToolbar } from './list-toolbar';
-import { StatusBadge } from './status-badge';
-import { ReceiptTime } from './receipt-time';
-import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useRouterState } from '@tanstack/react-router';
-import type { DeliveryReceipt, ConnectionCredential, Page } from '@anveld/acclimate-sdk';
-import { Button } from './ui/button';
-import { DirectorySearch } from './ui/directory-search';
-import { ArrowUpRight, Check, ChevronRight, Plug, Plus } from 'lucide-react';
-import { Input } from './ui/input';
-import { Label } from './ui/label';
-import { NativeSelect } from './ui/native-select';
+import { ArrowUpRight } from 'lucide-react';
+import type { ConnectionCredential, DeliveryReceipt, Page } from '@anveld/acclimate-sdk';
+import { isCurrentDelivery } from '../lib/delivery-release';
+import { connectionHref as scopedConnectionHref } from '../lib/connection-navigation';
+import { credentialShellExports } from '../lib/credential-exports';
+import {
+  credentialRecoveryKey,
+  readCredentialRecovery,
+  saveCredentialRecovery,
+  type CredentialRecovery,
+} from '../lib/credential-recovery';
+import { bundleHref, workspaceHref } from '../navigation';
+import { readConnections, runConnectionCommand } from '../server/integration-actions';
+import type {
+  ConnectionCommand,
+  ConnectionsResult,
+  ConnectionsState,
+  IntegrationCommand,
+} from '../server/integration-core';
+import { readLearningChannel } from '../server/learning-loop';
+import {
+  ConnectionCredentialsTab,
+  type CredentialKind,
+} from './connection-credentials-tab';
+import { ConnectionDialogs } from './connection-dialogs';
+import {
+  ConnectionDirectory,
+  ConnectionFilterSummary,
+  filterConnections,
+} from './connection-directory';
 import { ConnectionReports } from './connection-reports';
+import { ConnectionSettingsTab } from './connection-settings-tab';
+import { ConnectionSetupTab } from './connection-setup-tab';
+import { ConsoleLink, consoleDestination } from './console-link';
+import { CopyButton } from './copy-button';
+import { PageHeader } from './page-header';
+import { ReceiptTime } from './receipt-time';
+import { PageTitle } from './shared';
+import { StatusBadge } from './status-badge';
+import { Button } from './ui/button';
 import {
   Dialog,
   DialogContent,
@@ -27,26 +48,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from './ui/dialog';
-import { ConsoleLink, consoleDestination } from './console-link';
-import { bundleHref, workspaceHref } from '../navigation';
-import { connectionHref as scopedConnectionHref } from '../lib/connection-navigation';
-import { CopyButton } from './copy-button';
-import { credentialShellExports } from '../lib/credential-exports';
-import { PageTitle } from './shared';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { Textarea } from './ui/textarea';
-import {
-  credentialRecoveryKey,
-  readCredentialRecovery,
-  saveCredentialRecovery,
-  type CredentialRecovery,
-} from '../lib/credential-recovery';
-import { readConnections, runConnectionCommand } from '../server/integration-actions';
-import type {
-  ConnectionCommand,
-  ConnectionsResult,
-  ConnectionsState,
-  IntegrationCommand,
-} from '../server/integration-core';
+import { WorkspaceMenuButton } from './workspace-chrome';
 
 export function WorkspaceConnections(props: {
   workspaceId: string;
@@ -67,28 +71,31 @@ function ConnectionPage({
 }) {
   const selectedId = typeof search.connection === 'string' ? search.connection : undefined;
   const pendingFocus = useRef('');
+  const readSequence = useRef(0);
   const [result, setResult] = useState<ConnectionsResult>(
     initial ?? { ok: false, message: 'Loading connections…' },
   );
   useEffect(() => {
-    let active = true;
+    const sequence = ++readSequence.current;
     if (
       initial &&
       (!selectedId || !initial.ok || initial.state.selected?.integration.id === selectedId)
     ) {
       setResult(initial);
-      return;
+      return () => {
+        readSequence.current += 1;
+      };
     }
     void readConnections({ data: { workspaceId, connectionId: selectedId } })
       .then((value) => {
-        if (active) setResult(value);
+        if (sequence === readSequence.current) setResult(value);
       })
       .catch(() => {
-        if (active)
+        if (sequence === readSequence.current)
           setResult({ ok: false, message: 'Could not read connections. Retrying automatically.' });
       });
     return () => {
-      active = false;
+      readSequence.current += 1;
     };
   }, [workspaceId, selectedId, initial]);
   useEffect(() => {
@@ -108,10 +115,14 @@ function ConnectionPage({
     return () => cancelAnimationFrame(frame);
   }, [result, selectedId]);
   async function refresh() {
+    const sequence = ++readSequence.current;
     try {
-      setResult(await readConnections({ data: { workspaceId, connectionId: selectedId } }));
+      const next = await readConnections({ data: { workspaceId, connectionId: selectedId } });
+      if (sequence === readSequence.current) setResult(next);
     } catch {
-      setResult({ ok: false, message: 'Could not read connections. Current state is unknown.' });
+      if (sequence === readSequence.current) {
+        setResult({ ok: false, message: 'Could not read connections. Current state is unknown.' });
+      }
     }
   }
   return (
@@ -189,20 +200,8 @@ function ConnectionWorkspace({
   const [defaultTab] = useState(() =>
     state.selected?.receipts.items.length ? 'delivery' : 'setup',
   );
-  const readCredential = selected?.credentials?.find(
-    (item) => item.kind === 'content-read' && !item.revokedAt,
-  );
   const [setupStep, setSetupStep] = useState<string>();
-  const [checkingDelivery, setCheckingDelivery] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [name, setName] = useState('');
-  const [bundleId, setBundle] = useState(
-    typeof search.bundleId === 'string' ? search.bundleId : (state.bundles[0]?.id ?? ''),
-  );
-  const bundle = state.bundles.find((item) => item.id === bundleId);
-  const [channel, setChannel] = useState(
-    typeof search.channel === 'string' ? search.channel : (bundle?.channels[0]?.name ?? ''),
-  );
   const [credential, setCredential] = useState<ConnectionCredential | null>(null);
   const [credentialId, setCredentialId] = useState('');
   const [confirm, setConfirm] = useState<'integration' | 'credential' | null>(null);
@@ -226,16 +225,6 @@ function ConnectionWorkspace({
       setError('Browser storage is unavailable. Credential issuance cannot start.');
     }
   }, [recoveryStorageKey]);
-  const recoveredOriginal = selected?.credentials?.find(
-    (item) => item.id === recovery?.credentialId,
-  );
-  const revokeCredentialId = credentialId.trim();
-  const knownRevokedCredential = selected?.credentials?.some(
-    (item) => item.id === revokeCredentialId && Boolean(item.revokedAt),
-  );
-  const revokeCredentialKind =
-    selected?.credentials?.find((item) => item.id === revokeCredentialId)?.kind ??
-    (recovery?.credentialId === revokeCredentialId ? recovery.kind : undefined);
   function persistRecovery(value: CredentialRecovery) {
     saveCredentialRecovery(sessionStorage, recoveryStorageKey, value);
     setRecovery(value);
@@ -260,41 +249,20 @@ function ConnectionWorkspace({
     setAccess(initialAccess);
   }, [initialQuery, initialAccess]);
   const bundleName = (id: string) => state.bundles.find((item) => item.id === id)?.name ?? id;
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const scopedRows = state.integrations.filter(
-    (item) =>
-      (!filterBundle || item.bundleId === filterBundle) &&
-      (!filterChannel || item.channel === filterChannel),
-  );
-  const rows = scopedRows.filter((item) => {
-    const fields = [
-      item.displayName,
-      item.id,
-      bundleName(item.bundleId),
-      item.bundleId,
-      item.channel,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return (
-      terms.every((term) => fields.includes(term)) &&
-      (access === 'all' || item.enabled === (access === 'enabled'))
-    );
+  const { scopedRows, rows, searchable } = filterConnections(state.integrations, {
+    filterBundle,
+    filterChannel,
+    query,
+    access,
+    bundleName,
   });
-  // A handful of connections reads at a glance; search appears once it helps.
-  const searchable = scopedRows.length > 5 || Boolean(query.trim()) || access !== 'all';
   const directorySearch = { ...search, q: query, access };
   const connectionHref = (id: string) =>
     scopedConnectionHref(state.workspaceId, directorySearch, id);
-  const guideHref = selected
-    ? bundleHref(
-        { workspaceId: state.workspaceId, bundleId: selected.bundleId, channel: selected.channel },
-        'connect',
-      )
-    : undefined;
   const binding = selected
     ? { workspaceId: state.workspaceId, bundleId: selected.bundleId, channel: selected.channel }
     : undefined;
+  const guideHref = binding ? bundleHref(binding, 'connect') : undefined;
   const connectionTabs = [
     ['setup', 'Setup'],
     ['delivery', 'Delivery reports'],
@@ -321,16 +289,9 @@ function ConnectionWorkspace({
       versionId: state.selected.currentVersionId,
       digest: state.selected.currentDigest,
     });
-  const setupSteps = [
-    { id: 'binding', title: 'Bundle & channel', done: true },
-    { id: 'credential', title: 'Read credential', done: Boolean(readCredential) },
-    { id: 'delivery', title: 'First delivery', done: Boolean(latestReport) },
-  ];
-  const currentStep = setupSteps.find((step) => !step.done)?.id ?? 'delivery';
-  const shownStep = setupStep ?? currentStep;
 
-  async function command(input: IntegrationCommand, target = binding) {
-    if (busy || !target) return;
+  async function command(input: IntegrationCommand, target = binding): Promise<boolean> {
+    if (busy || !target) return false;
     setBusy(true);
     setError('');
     if (
@@ -341,7 +302,7 @@ function ConnectionWorkspace({
     ) {
       setError('Resolve the pending credential issuance before issuing another credential.');
       setBusy(false);
-      return;
+      return false;
     }
     const signature = JSON.stringify({ ...target, ...input, key: undefined });
     if (!keys.current.has(signature)) keys.current.set(signature, crypto.randomUUID());
@@ -370,7 +331,7 @@ function ConnectionWorkspace({
           await refresh();
         }
         setError(result.message);
-        return;
+        return false;
       }
       keys.current.delete(signature);
       if (result.credential) {
@@ -384,7 +345,7 @@ function ConnectionWorkspace({
             'Credential created. Browser recovery data could not be cleared. Save this secret before closing.',
           );
         }
-        return;
+        return false;
       }
       if (result.receipts) {
         const page = result.receipts;
@@ -401,7 +362,6 @@ function ConnectionWorkspace({
       if (result.integration) {
         setCreated(result.integration.id);
         setCreating(false);
-        setName('');
         try {
           focusAfterNavigation('connection-selected-title');
           await navigate(
@@ -412,10 +372,11 @@ function ConnectionWorkspace({
             'Connection created, but its page could not open. Use Open connection or refresh.',
           );
         }
-        return;
+        return true;
       }
       setConfirm(null);
       if (input.action !== 'receipts') await refresh();
+      return false;
     } catch {
       setError(
         request.action === 'receipts'
@@ -424,860 +385,326 @@ function ConnectionWorkspace({
             ? 'Browser storage is unavailable. No credential issuance request was sent.'
             : 'Outcome unknown. Inspect the connection before repeating this action. Its status updates automatically; the same operation ID will be reused.',
       );
+      return false;
     } finally {
       setBusy(false);
     }
   }
-  function issuedCredentials(kind: 'content-read' | 'receipt-write') {
-    const items = (selected?.credentials ?? []).filter((item) => item.kind === kind);
-    return (
-      <div
-        className="connection-issued-credentials"
-        aria-label={
-          kind === 'content-read' ? 'Issued read credentials' : 'Issued receipt credentials'
-        }
-      >
-        {!items.length && (
-          <p className="connection-credential-empty">
-            No {kind === 'content-read' ? 'read' : 'receipt'} credentials yet.
-          </p>
-        )}
-        {items.map((item) => (
-          <div
-            key={item.id}
-            className="connection-credential-row"
-            data-revoked={Boolean(item.revokedAt)}
-          >
-            <div className="min-w-0">
-              <p className="connection-credential-title">
-                {item.kind === 'content-read' ? 'Read credential' : 'Receipt credential'} ·{' '}
-                {item.revokedAt ? 'Revoked' : 'Active'}
-              </p>
-              <code>{item.id}</code>
-              <span className="connection-credential-time">
-                {item.revokedAt ? 'Revoked ' : 'Created '}
-                <ReceiptTime value={item.revokedAt ?? item.createdAt} relative />
-              </span>
-            </div>
-            {!item.revokedAt && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="connection-credential-revoke"
-                aria-label={`Revoke ${item.kind === 'content-read' ? 'read' : 'receipt'} credential ${item.id}`}
-                disabled={!state.canManage || busy}
-                onClick={(event) => {
-                  revokeTriggerRef.current = event.currentTarget;
-                  setCredentialId(item.id);
-                  setConfirm('credential');
-                }}
-              >
-                Revoke
-              </Button>
-            )}
-          </div>
-        ))}
-      </div>
-    );
+
+  const credentialHandlers = {
+    onCheckCreation: (trigger: HTMLElement) => {
+      if (!selected || !recovery) return;
+      credentialTriggerRef.current = trigger;
+      void command({ action: 'issue', id: selected.id, kind: recovery.kind, key: recovery.key });
+    },
+    onCreateReplacement: (originalId: string, trigger: HTMLElement) => {
+      if (!selected || !recovery) return;
+      credentialTriggerRef.current = trigger;
+      void command({
+        action: 'issue',
+        id: selected.id,
+        kind: recovery.kind,
+        replacementOf: originalId,
+        key: crypto.randomUUID(),
+      });
+    },
+    onRevokeCredential: (id: string, trigger: HTMLElement) => {
+      revokeTriggerRef.current = trigger;
+      setCredentialId(id);
+      setConfirm('credential');
+    },
+  };
+  function issueCredential(kind: CredentialKind, trigger: HTMLElement) {
+    if (!selected) return;
+    credentialTriggerRef.current = trigger;
+    void command({ action: 'issue', id: selected.id, kind, key: crypto.randomUUID() });
   }
-  function credentialSection(kind: 'content-read' | 'receipt-write', className = '') {
-    if (!selected) return null;
-    const read = kind === 'content-read';
-    return (
-      <section className={`connection-credential-section ${className}`}>
-        <div className="connection-credential-heading">
-          <div className="min-w-0">
-            <h3>
-              {read ? 'Read credentials' : 'Receipt credentials'}
-              {!read && <span className="connection-optional">Optional</span>}
-            </h3>
-            <p>
-              {read
-                ? 'Your app’s SDK uses this to fetch published content.'
-                : 'Lets your app report what it delivered. Keep it separate from read access.'}
-            </p>
-          </div>
-          <Button
-            variant={read ? 'default' : 'outline'}
-            disabled={!state.canManage || busy || !selected.enabled || Boolean(recovery)}
-            onClick={(event) => {
-              credentialTriggerRef.current = event.currentTarget;
-              void command({ action: 'issue', id: selected.id, kind, key: crypto.randomUUID() });
-            }}
-          >
-            <Plus aria-hidden="true" />{' '}
-            {read ? 'Create read credential' : 'Create receipt credential'}
-          </Button>
-        </div>
-        {issuedCredentials(kind)}
-      </section>
-    );
-  }
-  const credentialRecovery = selected && recovery && (
-    <div className="space-y-3 rounded border border-amber-500/50 p-3" role="status">
-      <p>
-        We couldn’t confirm this {recovery.kind === 'content-read' ? 'read' : 'receipt'}{' '}
-        credential creation. Check its result before creating another credential. Previously issued
-        secrets cannot be retrieved.
-      </p>
-      {recovery.credentialId ? (
-        <>
-          <p className="break-all">
-            Original credential: {recovery.credentialId} ·{' '}
-            {recoveredOriginal?.revokedAt ? 'Revocation confirmed' : 'Revocation not confirmed'}
-          </p>
-          {!recoveredOriginal?.revokedAt ? (
-            <Button
-              variant="destructive"
-              disabled={busy || !state.canManage}
-              onClick={(event) => {
-                revokeTriggerRef.current = event.currentTarget;
-                setCredentialId(recovery.credentialId!);
-                setConfirm('credential');
-              }}
-            >
-              Confirm revoke original credential
-            </Button>
-          ) : (
-            <Button
-              disabled={busy || !state.canManage || !selected.enabled}
-              onClick={(event) => {
-                credentialTriggerRef.current = event.currentTarget;
-                void command({
-                  action: 'issue',
-                  id: selected.id,
-                  kind: recovery.kind,
-                  replacementOf: recovery.credentialId,
-                  key: crypto.randomUUID(),
-                });
-              }}
-            >
-              Create replacement credential
-            </Button>
-          )}
-        </>
-      ) : (
-        <Button
-          disabled={busy || !state.canManage}
-          onClick={(event) => {
-            credentialTriggerRef.current = event.currentTarget;
-            void command({
-              action: 'issue',
-              id: selected.id,
-              kind: recovery.kind,
-              key: recovery.key,
-            });
-          }}
-        >
-          Check creation result
-        </Button>
-      )}
-      <p className="text-sm text-muted-foreground">
-        {recovery.credentialId
-          ? 'A replacement uses a new operation ID and is available only after the original revocation is confirmed.'
-          : 'Checking reuses the original operation ID. It may confirm a credential whose secret is no longer available.'}
-      </p>
-    </div>
-  );
-  const directoryAbout = (
-    <div className="connection-directory-footnote">
-      <span>Workspace ID</span>
-      <code>{state.workspaceId}</code>
-      <CopyButton value={state.workspaceId} label="Copy workspace ID" iconOnly />
-      <span className="connection-directory-footnote-note">
-        A connection links an app to one bundle and channel. Give the app its connection ID and a content-read credential to scope delivery.
-      </span>
-    </div>
-  );
+
   return (
     <>
-      {selected ? (
-        <div className="connection-page-heading">
-          <PageHeader
-            title={selected.displayName}
-            titleId="connection-selected-title"
-            titleAccessory={
-              <StatusBadge tone={selected.enabled ? 'success' : 'neutral'}>
-                {selected.enabled ? 'Access enabled' : 'Access revoked'}
-              </StatusBadge>
-            }
-            utility={
-              <>
-                <WorkspaceMenuButton />
-                <ConsoleLink
-                  href={scopedConnectionHref(state.workspaceId, directorySearch)}
-                  className="workspace-back-link text-muted-foreground hover:text-foreground"
-                  onClick={(event) => {
-                    if (event.detail === 0) focusAfterNavigation('connection-entry-' + selected.id);
-                  }}
-                >
-                  Back to connections
-                </ConsoleLink>
-              </>
-            }
-          />
-        </div>
-      ) : (
-        <PageTitle
-          title="Connections"
-          description="App credentials and reported delivery for your bundles."
-          actions={
-            <Button
-              disabled={!state.canManage || busy || !state.bundles.length}
-              onClick={(event) => {
-                createTriggerRef.current = event.currentTarget;
-                setCreating(true);
-              }}
-            >
-              <Plus aria-hidden="true" /> New connection
-            </Button>
-          }
+      {!selected ? (
+        <ConnectionDirectory
+          state={state}
+          rows={rows}
+          scopedRows={scopedRows}
+          searchable={searchable}
+          query={query}
+          access={access}
+          filterBundle={filterBundle}
+          filterChannel={filterChannel}
+          busy={busy}
+          error={error}
+          created={created}
+          bundleName={bundleName}
+          connectionHref={connectionHref}
+          onQueryChange={setQuery}
+          onAccessChange={setAccess}
+          onResetFilters={() => {
+            setQuery('');
+            setAccess('all');
+            document.getElementById('connection-directory-search')?.focus();
+          }}
+          onStartCreate={(trigger) => {
+            createTriggerRef.current = trigger;
+            setCreating(true);
+          }}
+          onFocusAfterNavigation={focusAfterNavigation}
         />
-      )}
-      <div className="connection-workspace" data-selected={Boolean(state.selected)}>
-        <section
-          className={
-            selected
-              ? 'connection-selected-navigation space-y-3'
-              : 'connection-directory overflow-hidden rounded-md border bg-card'
-          }
-          aria-label="Workspace connections"
-        >
-          {selected && !rows.some((item) => item.id === selected.id) && (
-            <p className="text-sm">
-              The selected connection is outside the current directory filters.
-            </p>
-          )}
-          {(filterBundle || filterChannel || (selected && (query || access !== 'all'))) && (
-            <div className="text-sm">
-              Filtered to {filterBundle ? bundleName(filterBundle) : 'all bundles'}
-              {filterChannel ? ` / ${filterChannel}` : ''}
-              {query ? ' · ' + query : ''}
-              {access !== 'all' ? ' · ' + access : ''}.{' '}
-              <ConsoleLink
-                href={scopedConnectionHref(state.workspaceId, {}, selected?.id)}
-                className="underline"
-              >
-                Clear filters
-              </ConsoleLink>
-            </div>
-          )}
-          {!selected && (
-            <div className="connection-index-tools bg-card">
-              {searchable && (
-                <ListToolbar count={`${rows.length} of ${scopedRows.length} connections`}>
-                  <DirectorySearch
-                    id="connection-directory-search"
-                    label="Search connections"
-                    placeholder="Search app, bundle, channel or ID"
-                    value={query}
-                    onValueChange={setQuery}
-                  />
-                  <div className="connection-access-filter">
-                    <Label htmlFor="connection-directory-access">Access</Label>
-                    <NativeSelect
-                      id="connection-directory-access"
-                      value={access}
-                      onChange={(e) => setAccess(e.target.value)}
-                    >
-                      <option value="all">All access</option>
-                      <option value="enabled">Enabled</option>
-                      <option value="revoked">Revoked</option>
-                    </NativeSelect>
-                  </div>
-                </ListToolbar>
-              )}
-            </div>
-          )}
-          {!selected &&
-            (!rows.length &&
-            !query.trim() &&
-            access === 'all' &&
-            !filterBundle &&
-            !filterChannel &&
-            state.bundles.length > 0 &&
-            state.canManage ? (
-              <WorkspaceEmptyState
-                icon={Plug}
-                title="No connections yet"
-                description="A connection gives one app its own credentials for a bundle and channel, and can collect that app’s delivery reports. SDK clients can fetch content without one."
-                actions={
-                  <Button
-                    disabled={busy}
-                    onClick={(event) => {
-                      createTriggerRef.current = event.currentTarget;
-                      setCreating(true);
-                    }}
-                  >
-                    <Plus aria-hidden="true" /> Create your first connection
-                  </Button>
-                }
-              />
-            ) : !rows.length ? (
-              <div className="space-y-2 rounded border border-dashed p-4">
-                <p>
-                  {query.trim() || access !== 'all'
-                    ? 'No connections match your search and access filters.'
-                    : filterBundle || filterChannel
-                      ? 'No connections match these filters.'
-                      : !state.bundles.length
-                        ? 'Add a bundle before setting up app access.'
-                        : state.canManage
-                          ? 'Create a connection for app credentials and optional reporting.'
-                          : 'No connections yet. Ask a workspace administrator to configure app access.'}
-                </p>
-                {scopedRows.length > 0 && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setQuery('');
-                      setAccess('all');
-                      document.getElementById('connection-directory-search')?.focus();
-                    }}
-                  >
-                    Reset search and access
-                  </Button>
-                )}
-                {!state.bundles.length && (
+      ) : (
+        <>
+          <div className="connection-page-heading">
+            <PageHeader
+              title={selected.displayName}
+              titleId="connection-selected-title"
+              titleAccessory={
+                <StatusBadge tone={selected.enabled ? 'success' : 'neutral'}>
+                  {selected.enabled ? 'Access enabled' : 'Access revoked'}
+                </StatusBadge>
+              }
+              utility={
+                <>
+                  <WorkspaceMenuButton />
                   <ConsoleLink
-                    href={workspaceHref(state.workspaceId, 'bundles')}
-                    className="underline"
-                  >
-                    Go to bundles
-                  </ConsoleLink>
-                )}
-              </div>
-            ) : (
-              <div className="connection-list connection-ledger divide-y">
-                <div className="connection-index-head directory-heading" aria-hidden="true">
-                  <span>App</span>
-                  <span>Bundle</span>
-                  <span>Credentials</span>
-                  <span>Last report</span>
-                  <span>Access</span>
-                  <span />
-                </div>
-                {rows.map((item) => {
-                  const report = state.reports?.[item.id];
-                  const unrevoked = item.credentials?.filter((c) => !c.revokedAt);
-                  const reads = unrevoked?.filter((c) => c.kind === 'content-read').length ?? 0;
-                  const reporting =
-                    unrevoked?.filter((c) => c.kind === 'receipt-write').length ?? 0;
-                  return (
-                    <ConsoleLink
-                      key={item.id}
-                      href={connectionHref(item.id)}
-                      id={'connection-entry-' + item.id}
-                      onClick={(e) => {
-                        if (e.detail === 0) focusAfterNavigation('connection-selected-title');
-                      }}
-                      className="connection-row directory-row"
-                    >
-                      <span className="connection-cell connection-ledger-app">
-                        <strong>{item.displayName}</strong>
-                      </span>
-                      <span className="connection-cell connection-ledger-binding">
-                        <span className="sr-only">Bundle: </span>
-                        <span>{bundleName(item.bundleId)}</span>
-                        <code className="connection-channel">{item.channel}</code>
-                      </span>
-                      <span
-                        className="connection-cell"
-                        data-muted={!unrevoked || !(reads + reporting)}
-                      >
-                        <span className="sr-only">Credentials: </span>
-                        {!unrevoked
-                          ? 'Unavailable'
-                          : reads + reporting
-                            ? [reads && `${reads} read`, reporting && `${reporting} receipt`]
-                                .filter(Boolean)
-                                .join(' · ')
-                            : 'No credentials'}
-                      </span>
-                      <span className="connection-cell" data-muted={!report}>
-                        <span className="sr-only">Last report: </span>
-                        {report ? (
-                          <span>
-                            <span className="capitalize">{report.stage}</span> ·{' '}
-                            <ReceiptTime value={report.receivedAt} relative />
-                          </span>
-                        ) : (
-                          <span>{report === null ? 'No recent reports' : 'Unavailable'}</span>
-                        )}
-                      </span>
-                      <span className="connection-access" data-enabled={item.enabled}>
-                        {item.enabled ? 'Enabled' : 'Revoked'}
-                      </span>
-                      <ChevronRight size={16} className="connection-row-arrow" aria-hidden="true" />
-                    </ConsoleLink>
-                  );
-                })}
-              </div>
-            ))}
-          {!selected && !state.canManage && (
-            <p className="text-sm text-muted-foreground">
-              Credential changes are disabled for this console.
-            </p>
-          )}
-          {created && (
-            <p role="status">
-              Connection created.{' '}
-              <ConsoleLink href={connectionHref(created)} className="underline">
-                Open connection
-              </ConsoleLink>
-            </p>
-          )}
-        </section>
-        {!selected && directoryAbout}
-        {!selected && error && (
-          <p role="alert" className="rounded border border-destructive/30 p-4">
-            {error}
-          </p>
-        )}
-        {selected && (
-          <div
-            className="connection-detail space-y-4"
-            id="selected-connection-detail"
-            tabIndex={-1}
-          >
-            {error && (
-              <p role="alert" className="rounded border border-destructive/30 p-4">
-                {error}
-              </p>
-            )}
-            {!state.canManage && (
-              <p className="text-sm text-muted-foreground">
-                Credential changes are disabled for this console.
-              </p>
-            )}
-            {learningChannel === selected.channel && (
-              <p className="text-sm">
-                <ConsoleLink className="underline" href={bundleHref(binding!, 'learning')}>
-                  Receives versions adopted by the learning loop
-                </ConsoleLink>
-              </p>
-            )}
-            <dl className="connection-status-strip">
-              <div>
-                <dt>Bundle</dt>
-                <dd>
-                  <ConsoleLink
-                    href={bundleHref(binding!, 'content')}
-                    className="connection-strip-link"
-                  >
-                    {bundleName(selected.bundleId)}
-                  </ConsoleLink>
-                  <code className="connection-channel">{selected.channel}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Last report</dt>
-                {latestReport ? (
-                  <dd>
-                    <span className="capitalize">{latestReport.stage}</span>{' '}
-                    <span className="connection-strip-muted">
-                      · <ReceiptTime value={latestReport.receivedAt} relative />
-                    </span>
-                  </dd>
-                ) : (
-                  <dd className="connection-strip-muted">No delivery report</dd>
-                )}
-              </div>
-              <div>
-                <dt>Release</dt>
-                <dd>
-                  {latestReport && (
-                    <StatusBadge tone={currentDelivery ? 'success' : 'warning'}>
-                      {currentDelivery ? 'Current' : 'Behind'}
-                    </StatusBadge>
-                  )}
-                  <span className={latestReport ? 'connection-strip-muted' : undefined}>
-                    Revision {state.selected!.currentRevision}
-                  </span>
-                </dd>
-              </div>
-            </dl>
-            <Tabs
-              value={tab}
-              onValueChange={async (value) => {
-                await navigate({ ...consoleDestination(tabHref(value)), resetScroll: false });
-              }}
-            >
-              <TabsList
-                variant="line"
-                aria-label="Connection sections"
-                className="console-page-tabs"
-              >
-                {connectionTabs.map(([value, label]) => (
-                  <TabsTrigger key={value} value={value}>
-                    {label}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-              <TabsContent value="setup" className="min-w-0">
-                <h2 className="sr-only">Connection setup</h2>
-                <div className="connection-setup-grid">
-                  <div className="connection-setup-checklist workspace-panel">
-                    <div className="connection-setup-progress">
-                      <span>Setup</span>
-                      <span>{setupSteps.filter((step) => step.done).length} of 4 done</span>
-                      <span className="connection-setup-meter" aria-hidden="true">
-                        <span
-                          style={{
-                            width: `${(setupSteps.filter((step) => step.done).length / 4) * 100}%`,
-                          }}
-                        />
-                      </span>
-                    </div>
-                    <ol aria-label="Setup checklist">
-                      {setupSteps.map((step, index) => (
-                        <li key={step.id}>
-                          <button
-                            type="button"
-                            className="connection-setup-step"
-                            aria-current={shownStep === step.id ? 'step' : undefined}
-                            onClick={() => setSetupStep(step.id)}
-                          >
-                            <span
-                              className="connection-setup-mark"
-                              data-state={
-                                step.done ? 'done' : step.id === currentStep ? 'current' : 'todo'
-                              }
-                              aria-hidden="true"
-                            >
-                              {step.done ? <Check /> : index + 1}
-                            </span>
-                            <span className="min-w-0">
-                              <span className="sr-only">{index + 1}. </span>
-                              {step.title}
-                              <small>
-                                {step.done ? 'Done' : step.id === currentStep ? 'Current' : 'To do'}
-                              </small>
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                  <div className="min-w-0 space-y-3">
-                    {shownStep === 'binding' && (
-                      <section className="workspace-panel connection-step-panel">
-                        <h3>Bundle &amp; channel</h3>
-                        <p>
-                          This connection’s credentials read{' '}
-                          <ConsoleLink href={bundleHref(binding!, 'content')} className="underline">
-                            {bundleName(selected.bundleId)}
-                          </ConsoleLink>{' '}
-                          on the <code className="connection-channel">{selected.channel}</code>{' '}
-                          channel.
-                        </p>
-                        <div className="connection-step-actions">
-                          <Button asChild variant="outline">
-                            <ConsoleLink href={guideHref!}>Full setup guide</ConsoleLink>
-                          </Button>
-                        </div>
-                      </section>
-                    )}
-                    {shownStep === 'credential' && (
-                      <div className="workspace-panel connection-step-panel">
-                        {!selected.enabled && (
-                          <p>This connection is revoked; new credentials cannot be issued.</p>
-                        )}
-                        {credentialSection('content-read')}
-                        {credentialRecovery}
-                      </div>
-                    )}
-                    {shownStep === 'delivery' && (
-                      <section className="workspace-panel connection-step-panel connection-recipe-panel">
-                        <div className="connection-step-header">
-                          <div className="min-w-0">
-                            <h3>
-                              {latestReport
-                                ? 'Delivery reported'
-                                : 'Waiting for the first delivery'}
-                            </h3>
-                            <p>
-                              {latestReport ? (
-                                <>
-                                  Latest report received{' '}
-                                  <ReceiptTime value={latestReport.receivedAt} />
-                                </>
-                              ) : (
-                                'Install the SDK, configure access, then run the delivery check from your app. With optional reporting enabled, your app’s report appears here.'
-                              )}
-                            </p>
-                          </div>
-                          {shownStep === 'delivery' && (
-                            <Button
-                              variant="outline"
-                              disabled={checkingDelivery}
-                              onClick={async () => {
-                                setCheckingDelivery(true);
-                                try {
-                                  await refresh();
-                                } finally {
-                                  setCheckingDelivery(false);
-                                }
-                              }}
-                            >
-                              Refresh delivery reports
-                            </Button>
-                          )}
-                        </div>
-                        <SdkSetup
-                          state={{
-                            ...binding!,
-                            publicApiUrl: state.publicApiUrl,
-                            bundleName: bundleName(selected.bundleId),
-                          }}
-                          role={state.canManage ? 'admin' : undefined}
-                          step={shownStep}
-                        />
-                        {shownStep === 'delivery' && (
-                          <div className="connection-step-actions connection-recipe-footer">
-                            <span>Optional delivery reports:</span>
-                            <ConsoleLink href={tabHref('credentials')}>
-                              Receipt credentials
-                            </ConsoleLink>
-                            <ConsoleLink href={guideHref! + '#reporting'}>
-                              Reporting recipe
-                            </ConsoleLink>
-                          </div>
-                        )}
-                      </section>
-                    )}
-                  </div>
-                </div>
-              </TabsContent>
-              <TabsContent value="credentials" className="connection-credentials">
-                <h2 className="sr-only">App credentials</h2>
-                <p className="connection-tab-intro" id="app-credentials">
-                  Credentials work only for {bundleName(selected.bundleId)} on the{' '}
-                  <code className="connection-channel">{selected.channel}</code> channel. Each
-                  secret appears once; save it in your app’s secret manager.
-                </p>
-                {(busy || !selected.enabled || recovery) && (
-                  <p className="connection-tab-notice">
-                    {busy
-                      ? 'An operation is in progress.'
-                      : !selected.enabled
-                        ? 'This connection is revoked; new credentials cannot be issued.'
-                        : 'Resolve the pending credential creation before issuing another credential.'}
-                  </p>
-                )}
-                {credentialRecovery}
-                {credentialSection('content-read', 'workspace-panel')}
-                {credentialSection('receipt-write', 'workspace-panel')}
-                <Disclosure className="connection-advanced">
-                  <DisclosureTrigger>Advanced credential actions</DisclosureTrigger>
-                  <DisclosureContent className="connection-advanced-content">
-                    <Label htmlFor="connection-credential-id">Revoke by credential ID</Label>
-                    <div className="flex flex-wrap gap-2">
-                      <Input
-                        id="connection-credential-id"
-                        className="min-w-0 flex-1 basis-52"
-                        value={credentialId}
-                        onChange={(event) => setCredentialId(event.target.value)}
-                        placeholder="Credential ID, not its secret"
-                      />
-                      <Button
-                        variant="outline"
-                        disabled={
-                          !state.canManage || busy || !credentialId.trim() || knownRevokedCredential
-                        }
-                        onClick={(event) => {
-                          revokeTriggerRef.current = event.currentTarget;
-                          setConfirm('credential');
-                        }}
-                      >
-                        Revoke credential
-                      </Button>
-                    </div>
-                    {knownRevokedCredential && (
-                      <p className="text-sm text-muted-foreground">
-                        This credential is already revoked.
-                      </p>
-                    )}
-                  </DisclosureContent>
-                </Disclosure>
-              </TabsContent>
-              <TabsContent value="delivery" className="min-w-0 space-y-3">
-                <ConnectionReports
-                  key={selected.id}
-                  action={
-                    <Button asChild variant="outline" size="sm">
-                      <ConsoleLink
-                        href={
-                          workspaceHref(state.workspaceId, 'delivery') +
-                          '?connection=' +
-                          encodeURIComponent(selected.id)
-                        }
-                      >
-                        View delivery <ArrowUpRight size={14} />
-                      </ConsoleLink>
-                    </Button>
-                  }
-                  receipts={receiptPage}
-                  channel={selected.channel}
-                  currentRevision={state.selected!.currentRevision}
-                  currentVersionId={state.selected!.currentVersionId}
-                  setupHref={guideHref!}
-                  busy={busy}
-                  onLoadOlder={() => {
-                    if (receiptPage.nextCursor)
-                      void command({
-                        action: 'receipts',
-                        id: selected.id,
-                        cursor: receiptPage.nextCursor,
-                      });
-                  }}
-                />
-              </TabsContent>
-              <TabsContent value="settings" className="connection-settings">
-                <section className="workspace-panel connection-settings-section">
-                  <h3>Identifiers</h3>
-                  <p>Use these IDs in SDK configuration and support requests.</p>
-                  <dl className="connection-identities">
-                    <div>
-                      <dt>Workspace</dt>
-                      <dd>{state.workspaceName}</dd>
-                    </div>
-                    <div>
-                      <dt>Workspace ID</dt>
-                      <dd>
-                        <code>{state.workspaceId}</code>
-                        <CopyButton value={state.workspaceId} label="Copy workspace ID" iconOnly />
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>Bundle ID</dt>
-                      <dd>
-                        <code>{selected.bundleId}</code>
-                        <CopyButton value={selected.bundleId} label="Copy bundle ID" iconOnly />
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>Connection ID</dt>
-                      <dd>
-                        <code>{selected.id}</code>
-                        <CopyButton value={selected.id} label="Copy connection ID" iconOnly />
-                      </dd>
-                    </div>
-                  </dl>
-                </section>
-                <section className="workspace-panel connection-settings-section connection-danger-zone">
-                  <div>
-                    <h3>Revoke this connection</h3>
-                    <p>
-                      {selected.enabled
-                        ? 'Block all credentials for this app. This cannot recall cached files or stop prepared sessions.'
-                        : 'This connection is revoked. Its credentials no longer have access.'}
-                    </p>
-                  </div>
-                  <Button
-                    variant="destructive"
-                    disabled={!state.canManage || busy || !selected.enabled}
+                    href={scopedConnectionHref(state.workspaceId, directorySearch)}
+                    className="workspace-back-link text-muted-foreground hover:text-foreground"
                     onClick={(event) => {
-                      revokeTriggerRef.current = event.currentTarget;
-                      setConfirm('integration');
+                      if (event.detail === 0)
+                        focusAfterNavigation('connection-entry-' + selected.id);
                     }}
                   >
-                    Revoke connection
-                  </Button>
-                </section>
-              </TabsContent>
-            </Tabs>
-          </div>
-        )}
-      </div>
-      <Dialog
-        open={creating}
-        onOpenChange={(open) => {
-          if (!busy) setCreating(open);
-        }}
-      >
-        <DialogContent size="decision" returnFocusRef={createTriggerRef}>
-          <DialogHeader>
-            <DialogTitle>New connection</DialogTitle>
-            <DialogDescription>
-              Name the app and choose the bundle and channel it can use. Next, create its
-              credentials and add them to your app.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-2">
-            <Label htmlFor="connection-name">Display name</Label>
-            <Input
-              id="connection-name"
-              placeholder="e.g. Support assistant"
-              disabled={busy}
-              maxLength={120}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
+                    Back to connections
+                  </ConsoleLink>
+                </>
+              }
             />
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="connection-bundle">Bundle</Label>
-            <NativeSelect
-              id="connection-bundle"
-              disabled={busy}
-              value={bundleId}
-              onChange={(event) => {
-                const id = event.target.value;
-                setBundle(id);
-                setChannel(state.bundles.find((item) => item.id === id)?.channels[0]?.name ?? '');
-              }}
+          <div className="connection-workspace" data-selected={true}>
+            <section
+              className="connection-selected-navigation space-y-3"
+              aria-label="Workspace connections"
             >
-              {state.bundles.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name} · {item.id}
-                </option>
-              ))}
-            </NativeSelect>
+              {!rows.some((item) => item.id === selected.id) && (
+                <p className="text-sm">
+                  The selected connection is outside the current directory filters.
+                </p>
+              )}
+              <ConnectionFilterSummary
+                workspaceId={state.workspaceId}
+                selectedId={selected.id}
+                filterBundle={filterBundle}
+                filterChannel={filterChannel}
+                query={query}
+                access={access}
+                bundleName={bundleName}
+              />
+              {created && (
+                <p role="status">
+                  Connection created.{' '}
+                  <ConsoleLink href={connectionHref(created)} className="underline">
+                    Open connection
+                  </ConsoleLink>
+                </p>
+              )}
+            </section>
+            <div
+              className="connection-detail space-y-4"
+              id="selected-connection-detail"
+              tabIndex={-1}
+            >
+              {error && (
+                <p role="alert" className="rounded border border-destructive/30 p-4">
+                  {error}
+                </p>
+              )}
+              {!state.canManage && (
+                <p className="text-sm text-muted-foreground">
+                  Credential changes are disabled for this console.
+                </p>
+              )}
+              {learningChannel === selected.channel && (
+                <p className="text-sm">
+                  <ConsoleLink className="underline" href={bundleHref(binding!, 'learning')}>
+                    Receives versions adopted by the learning loop
+                  </ConsoleLink>
+                </p>
+              )}
+              <dl className="connection-status-strip">
+                <div>
+                  <dt>Bundle</dt>
+                  <dd>
+                    <ConsoleLink
+                      href={bundleHref(binding!, 'content')}
+                      className="connection-strip-link"
+                    >
+                      {bundleName(selected.bundleId)}
+                    </ConsoleLink>
+                    <code className="connection-channel">{selected.channel}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Last report</dt>
+                  {latestReport ? (
+                    <dd>
+                      <span className="capitalize">{latestReport.stage}</span>{' '}
+                      <span className="connection-strip-muted">
+                        · <ReceiptTime value={latestReport.receivedAt} relative />
+                      </span>
+                    </dd>
+                  ) : (
+                    <dd className="connection-strip-muted">No delivery report</dd>
+                  )}
+                </div>
+                <div>
+                  <dt>Release</dt>
+                  <dd>
+                    {latestReport && (
+                      <StatusBadge tone={currentDelivery ? 'success' : 'warning'}>
+                        {currentDelivery ? 'Current' : 'Behind'}
+                      </StatusBadge>
+                    )}
+                    <span className={latestReport ? 'connection-strip-muted' : undefined}>
+                      Revision {state.selected!.currentRevision}
+                    </span>
+                  </dd>
+                </div>
+              </dl>
+              <Tabs
+                value={tab}
+                onValueChange={async (value) => {
+                  await navigate({ ...consoleDestination(tabHref(value)), resetScroll: false });
+                }}
+              >
+                <TabsList
+                  variant="line"
+                  aria-label="Connection sections"
+                  className="console-page-tabs"
+                >
+                  {connectionTabs.map(([value, label]) => (
+                    <TabsTrigger key={value} value={value}>
+                      {label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+                <TabsContent value="setup" className="min-w-0">
+                  <ConnectionSetupTab
+                    selected={selected}
+                    binding={binding!}
+                    bundleName={bundleName(selected.bundleId)}
+                    publicApiUrl={state.publicApiUrl}
+                    guideHref={guideHref!}
+                    tabHref={tabHref}
+                    latestReport={latestReport}
+                    canManage={state.canManage}
+                    busy={busy}
+                    recovery={recovery}
+                    setupStep={setupStep}
+                    onSelectStep={setSetupStep}
+                    onRefresh={refresh}
+                    onIssueReadCredential={(trigger) => issueCredential('content-read', trigger)}
+                    {...credentialHandlers}
+                  />
+                </TabsContent>
+                <TabsContent value="credentials" className="connection-credentials">
+                  <ConnectionCredentialsTab
+                    selected={selected}
+                    bundleName={bundleName(selected.bundleId)}
+                    canManage={state.canManage}
+                    busy={busy}
+                    recovery={recovery}
+                    credentialId={credentialId}
+                    onCredentialIdChange={setCredentialId}
+                    onIssue={issueCredential}
+                    {...credentialHandlers}
+                  />
+                </TabsContent>
+                <TabsContent value="delivery" className="min-w-0 space-y-3">
+                  <ConnectionReports
+                    key={selected.id}
+                    action={
+                      <Button asChild variant="outline" size="sm">
+                        <ConsoleLink
+                          href={
+                            workspaceHref(state.workspaceId, 'delivery') +
+                            '?connection=' +
+                            encodeURIComponent(selected.id)
+                          }
+                        >
+                          View delivery <ArrowUpRight size={14} aria-hidden="true" />
+                        </ConsoleLink>
+                      </Button>
+                    }
+                    receipts={receiptPage}
+                    channel={selected.channel}
+                    currentRevision={state.selected!.currentRevision}
+                    currentVersionId={state.selected!.currentVersionId}
+                    setupHref={guideHref!}
+                    busy={busy}
+                    onLoadOlder={() => {
+                      if (receiptPage.nextCursor)
+                        void command({
+                          action: 'receipts',
+                          id: selected.id,
+                          cursor: receiptPage.nextCursor,
+                        });
+                    }}
+                  />
+                </TabsContent>
+                <TabsContent value="settings" className="connection-settings">
+                  <ConnectionSettingsTab
+                    workspaceId={state.workspaceId}
+                    workspaceName={state.workspaceName}
+                    selected={selected}
+                    canManage={state.canManage}
+                    busy={busy}
+                    onRevokeConnection={(trigger) => {
+                      revokeTriggerRef.current = trigger;
+                      setConfirm('integration');
+                    }}
+                  />
+                </TabsContent>
+              </Tabs>
+            </div>
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="connection-channel">Channel</Label>
-            <NativeSelect
-              id="connection-channel"
-              disabled={busy}
-              value={channel}
-              onChange={(event) => setChannel(event.target.value)}
-            >
-              {bundle?.channels.map((item) => (
-                <option key={item.name} value={item.name}>
-                  {item.name}
-                </option>
-              ))}
-            </NativeSelect>
-          </div>
-          {error && (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          )}
-          <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setCreating(false)}>
-              Cancel
-            </Button>
-            <Button
-              disabled={
-                !state.canManage ||
-                busy ||
-                !name.trim() ||
-                !bundle?.channels.some((item) => item.name === channel)
-              }
-              onClick={() =>
-                void command(
-                  { action: 'create', displayName: name, key: crypto.randomUUID() },
-                  { workspaceId: state.workspaceId, bundleId, channel },
-                )
-              }
-            >
-              {busy ? 'Creating…' : 'Create connection'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </>
+      )}
+      <ConnectionDialogs
+        creating={creating}
+        confirm={confirm}
+        workspaceId={state.workspaceId}
+        bundles={state.bundles}
+        selected={selected}
+        initialBundleId={filterBundle}
+        initialChannel={filterChannel}
+        credentialId={credentialId}
+        recovery={recovery}
+        busy={busy}
+        canManage={state.canManage}
+        error={error}
+        createTriggerRef={createTriggerRef}
+        revokeTriggerRef={revokeTriggerRef}
+        bundleName={bundleName}
+        onCreatingChange={setCreating}
+        onConfirmChange={setConfirm}
+        onCreate={({ displayName, bundleId, channel }) =>
+          command(
+            { action: 'create', displayName, key: crypto.randomUUID() },
+            { workspaceId: state.workspaceId, bundleId, channel },
+          )
+        }
+        onRevoke={(kind, targetCredentialId) => {
+          if (!selected) return;
+          void command(
+            kind === 'integration'
+              ? { action: 'revoke', id: selected.id, key: crypto.randomUUID() }
+              : {
+                  action: 'revokeCredential',
+                  id: selected.id,
+                  credentialId: targetCredentialId,
+                  key: crypto.randomUUID(),
+                },
+          );
+        }}
+      />
       <Dialog
         open={credential !== null}
         onOpenChange={(open) => {
@@ -1295,9 +722,9 @@ function ConnectionWorkspace({
               once. Save it in your application's secret manager.
             </DialogDescription>
           </DialogHeader>
-          <Label>Credential ID</Label>
+          <p className="text-sm font-medium leading-none">Credential ID</p>
           <code className="text-xs break-all">{credential?.id}</code>
-          <Label>Secret</Label>
+          <p className="text-sm font-medium leading-none">Secret</p>
           <Textarea
             aria-label="One-time credential secret"
             className="max-h-40 w-full resize-y rounded border bg-muted p-3 font-mono text-sm break-all"
@@ -1342,91 +769,6 @@ function ConnectionWorkspace({
               }}
             >
               I saved it · close
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={confirm !== null}
-        onOpenChange={(open) => {
-          if (!open && !busy) setConfirm(null);
-        }}
-      >
-        <DialogContent size="decision" returnFocusRef={revokeTriggerRef}>
-          <DialogHeader>
-            <DialogTitle>
-              Revoke {confirm === 'integration' ? 'connection' : 'credential'}?
-            </DialogTitle>
-            <DialogDescription>
-              This blocks future service access. It cannot remove application caches or stop an
-              existing prepared session.
-            </DialogDescription>
-          </DialogHeader>
-          {selected && (
-            <dl className="space-y-2 rounded-md border p-3 text-sm">
-              <div>
-                <dt className="text-muted-foreground">App connection</dt>
-                <dd className="break-words font-medium">{selected.displayName}</dd>
-                <dd className="break-all font-mono text-xs">{selected.id}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Workspace</dt>
-                <dd className="break-all">{state.workspaceId}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Bundle / channel</dt>
-                <dd className="break-words">
-                  {bundleName(selected.bundleId)} / {selected.channel}
-                </dd>
-                <dd className="break-all font-mono text-xs">{selected.bundleId}</dd>
-              </div>
-              {confirm === 'credential' && (
-                <div>
-                  <dt className="text-muted-foreground">Credential to revoke</dt>
-                  <dd className="break-all font-mono text-xs">{revokeCredentialId}</dd>
-                  <dd>
-                    {revokeCredentialKind === 'content-read'
-                      ? 'Read credential (content-read)'
-                      : revokeCredentialKind === 'receipt-write'
-                        ? 'Receipt credential (receipt-write)'
-                        : 'Credential kind is unavailable for this ID.'}
-                  </dd>
-                </div>
-              )}
-            </dl>
-          )}
-          {error && (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          )}
-          <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setConfirm(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={
-                busy ||
-                !selected ||
-                !state.canManage ||
-                (confirm === 'credential' && knownRevokedCredential)
-              }
-              onClick={() => {
-                if (selected)
-                  void command(
-                    confirm === 'integration'
-                      ? { action: 'revoke', id: selected.id, key: crypto.randomUUID() }
-                      : {
-                          action: 'revokeCredential',
-                          id: selected.id,
-                          credentialId: credentialId.trim(),
-                          key: crypto.randomUUID(),
-                        },
-                  );
-              }}
-            >
-              {busy ? 'Revoking…' : 'Revoke'}
             </Button>
           </DialogFooter>
         </DialogContent>

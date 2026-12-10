@@ -58,18 +58,26 @@ class ApiError(AcclimateError):
         self.details = details
 
 
+TransportErrorCode = Literal["transport.unreachable", "transport.timeout"]
+
+
 class TransportError(AcclimateError):
     """The SDK could not reach the service. Only this error means "outage".
 
     An explicitly configured offline policy may apply.
     """
 
+    code: TransportErrorCode
     service_url: str | None
 
     def __init__(
-        self, message: str = "HTTP transport failed", service_url: str | None = None
+        self,
+        message: str = "HTTP transport failed",
+        service_url: str | None = None,
+        *,
+        code: TransportErrorCode = "transport.unreachable",
     ):
-        super().__init__("transport.unreachable", message)
+        super().__init__(code, message)
         self.service_url = service_url
 
 
@@ -77,6 +85,7 @@ __all__ = [
     "AcclimateError",
     "ApiError",
     "TransportError",
+    "TransportErrorCode",
     "UsageError",
     "UsageErrorCode",
 ]

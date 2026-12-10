@@ -12,15 +12,15 @@ use uuid::Uuid;
 
 async fn fixture() -> (AppState, String) {
     // Only the isolated runner's explicit URL is accepted; never fall back to DATABASE_URL.
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let p = format!("recovery-{}", Uuid::new_v4());
     (
         AppState {
             access: common::access(),
             runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
             optimizer: None,
+            provider_key: None,
+            provider_http_hosts: Arc::from(""),
             db,
             grants: Arc::new(vec![Grant {
                 token: "recovery-test".into(),
@@ -473,4 +473,138 @@ async fn version_close_requires_write_and_release_close_is_route_scoped() {
             .0,
         201
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn outcome_distinguishes_401_from_403_and_rejects_unknown_scope_fields_and_bad_promote_paths()
+{
+    let (mut state, p) = fixture().await;
+    let mut grants = (*state.grants).clone();
+    grants.push(Grant {
+        token: "other-project".into(),
+        principal_id: "other-principal".into(),
+        project_id: format!("other-{p}"),
+        rights: vec!["read".into(), "write".into(), "promote".into()],
+    });
+    grants.push(Grant {
+        token: "promote-only".into(),
+        principal_id: "promoter".into(),
+        project_id: p.clone(),
+        rights: vec!["promote".into()],
+    });
+    state.grants = Arc::new(grants);
+    let app = router(state.clone());
+    let op_uri = format!("/v1/workspaces/{p}/operations/missing-op");
+
+    // Unauthenticated or unknown bearer token without operationPath must be 401, not 403.
+    assert_eq!(
+        common::send_json(&app, "GET", &op_uri, &[], json!(null))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        common::send_json(
+            &app,
+            "GET",
+            &op_uri,
+            &[("authorization", "Bearer unknown-token")],
+            json!(null),
+        )
+        .await
+        .0,
+        401
+    );
+    // Authenticated for another workspace (no rights on p) must be 403.
+    assert_eq!(
+        common::send_json(
+            &app,
+            "GET",
+            &op_uri,
+            &[("authorization", "Bearer other-project")],
+            json!(null),
+        )
+        .await
+        .0,
+        403
+    );
+    // Promote-only authority on p reaches operation lookup.
+    let (status, body) = common::send_json(
+        &app,
+        "GET",
+        &op_uri,
+        &[("authorization", "Bearer promote-only")],
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "not_observed");
+
+    // OperationScope denies unknown query/body fields.
+    assert_eq!(
+        common::send_json(
+            &app,
+            "GET",
+            &format!("{op_uri}?unexpected=1"),
+            &[("authorization", "Bearer recovery-test")],
+            json!(null),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("{op_uri}/close"),
+            "missing-op",
+            &json!({"unexpected": true}),
+            false,
+            None,
+        )
+        .await
+        .0,
+        400
+    );
+
+    // channels::promote rejects invalid bundle UUID or channel BEFORE begin_mutation creates idempotency rows.
+    let bad_key = Uuid::new_v4().to_string();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/workspaces/{p}/bundles/not-a-uuid/channels/stable/releases"),
+            &bad_key,
+            &json!({"versionId": Uuid::new_v4(), "expectedRevision": "0", "unevaluatedReason": "x"}),
+            false,
+            None,
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/workspaces/{p}/bundles/{}/channels/bad$channel/releases", Uuid::new_v4()),
+            &bad_key,
+            &json!({"versionId": Uuid::new_v4(), "expectedRevision": "0", "unevaluatedReason": "x"}),
+            false,
+            None,
+        )
+        .await
+        .0,
+        400
+    );
+    let leaked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM idempotency WHERE project_id=$1 AND key=$2")
+            .bind(&p)
+            .bind(&bad_key)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(leaked, 0);
 }

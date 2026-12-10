@@ -77,15 +77,86 @@ fn legacy_modes_and_implicit_databases_are_rejected_before_connecting() {
         ("DATABASE_URL", "postgresql://localhost/fixture"),
         ("DATABASE_URL", "host=localhost dbname=postgres"),
         ("ACCLIMATE_BIND", "invalid"),
+        ("ACCLIMATE_INTERNAL_BIND", "invalid"),
+        ("ACCLIMATE_INTERNAL_BIND", ":3001"),
+        ("ACCLIMATE_INTERNAL_BIND", "::1"),
+        ("ACCLIMATE_INTERNAL_BIND", "executor-listener:"),
+        ("ACCLIMATE_INTERNAL_BIND", "executor-listener:70000"),
     ] {
         let output = service("127.0.0.1:0").env(name, value).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(output.status.code(), Some(1), "{name}={value}");
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(
             !error.contains("Connection refused"),
-            "{name}: config was not validated first"
+            "{name}={value}: config was not validated first"
         );
     }
+}
+
+#[test]
+fn valid_internal_bind_hostnames_and_ipv6_pass_preflight_and_cli_parses_before_connecting() {
+    for value in ["executor-listener:3001", "[::1]:3001"] {
+        let output = service("127.0.0.1:0")
+            .env("ACCLIMATE_INTERNAL_BIND", value)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !error.contains("ACCLIMATE_INTERNAL_BIND must be host:port"),
+            "{value}: {error}"
+        );
+    }
+
+    let bad_uuid = Command::new(env!("CARGO_BIN_EXE_acclimate-service"))
+        .args(["--revoke-executor-token", "not-a-uuid"])
+        .env_clear()
+        .env("DATABASE_URL", "postgresql://fixture@127.0.0.1:1/fixture")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(bad_uuid.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_uuid.stderr);
+    assert!(!err.contains("database connection failed"), "{err}");
+
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_acclimate-service"))
+        .args(["--set-model-provider", "workspace"])
+        .env_clear()
+        .env("DATABASE_URL", "postgresql://fixture@127.0.0.1:1/fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin.take().unwrap().write_all(b"{not-json").unwrap();
+    let bad_json = cmd.wait_with_output().unwrap();
+    assert_eq!(bad_json.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_json.stderr);
+    assert!(err.contains("invalid model provider document"), "{err}");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_acclimate-service"))
+        .args(["--set-model-provider", "workspace"])
+        .env_clear()
+        .env("DATABASE_URL", "postgresql://fixture@127.0.0.1:1/fixture")
+        .env("ACCLIMATE_PROVIDER_ENCRYPTION_KEY", "not-hex")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cmd.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"baseUrl":"https://api.example/v1","allowedModels":["gpt-5"],"apiKey":"k"}"#,
+        )
+        .unwrap();
+    let bad_key = cmd.wait_with_output().unwrap();
+    assert_eq!(bad_key.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&bad_key.stderr);
+    assert!(err.contains("64 hex characters"), "{err}");
 }
 
 #[test]

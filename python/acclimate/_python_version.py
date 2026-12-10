@@ -10,6 +10,7 @@ MINIMUM = (3, 11)
 
 
 def require_supported_python(version_info=None):
+    # type: (tuple[int, int, int, str, int] | tuple[int, ...] | None) -> None
     version = sys.version_info if version_info is None else version_info
     if tuple(version[:2]) < MINIMUM:
         raise ImportError(

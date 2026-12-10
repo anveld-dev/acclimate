@@ -58,9 +58,7 @@ impl Evaluation {
             "error":self.error
         });
         if self.split == "held_out" {
-            doc["passedCases"] = json!(self.held_out_passed_cases.unwrap_or_else(|| {
-                self.report.cases.iter().filter(|c| case_passes(c)).count() as i64
-            }));
+            doc["passedCases"] = json!(self.held_out_passed_cases.unwrap_or(0));
             doc["error"] = json!(self.error.as_ref().map(|_| SAFE_HELD_OUT_ERROR));
         }
         if self.split == "evolve" {
@@ -97,7 +95,6 @@ fn wire_split(split: &str) -> &str {
 
 const EVALUATION_SCOPE: &str =
     "FROM learning_evaluations e JOIN learning_rounds r ON r.id=e.round_id
-    JOIN learning_loops l USING (project_id,bundle_id)
     WHERE (r.project_id,r.bundle_id)=($1,$2)";
 
 pub(super) async fn round_documents(

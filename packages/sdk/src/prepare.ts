@@ -13,6 +13,7 @@ import {
   type DeliveredVersion,
 } from './delivery-source.js';
 import { AcclimateUsageError } from './errors.js';
+import { ensurePrivateDirectory } from './private-fs.js';
 import type { DeliveryReporter } from './reporting.js';
 import { DeliveryError, validatePayload } from './validation.js';
 
@@ -84,8 +85,9 @@ export function systemPrompt(payload: BundlePayload): string {
  * home directory. `client.prepare()` uses it when `cacheDir` is omitted; pass it
  * to `resolveAndCache` so every entry point shares one cache.
  */
-export async function defaultCacheDir(): Promise<string> {
-  return join(await realpath(homedir()), '.cache', 'acclimate', 'typescript');
+export async function defaultCacheDir(env?: Record<string, string | undefined>): Promise<string> {
+  const home = env?.HOME || (process.platform === 'win32' ? env?.USERPROFILE : undefined) || homedir();
+  return join(await realpath(home), '.cache', 'acclimate', 'typescript');
 }
 
 function extractInstructions(payload: BundlePayload): string {
@@ -240,38 +242,6 @@ export async function prepareDelivery(
   );
 }
 
-async function ensureSafeRoot(input: string): Promise<string> {
-  if (process.platform === 'win32')
-    throw new DeliveryError('unsupported_platform', 'Private filesystem helpers require POSIX');
-  const root = resolve(input),
-    parts = root.split('/').filter(Boolean);
-  let cursor = '/';
-  for (const part of parts) {
-    cursor = join(cursor, part);
-    try {
-      const s = await lstat(cursor);
-      if (s.isSymbolicLink() || !s.isDirectory())
-        throw new DeliveryError(
-          'unsafe_destination',
-          'Destination contains a symlink or non-directory',
-        );
-    } catch (e: any) {
-      if (e?.code !== 'ENOENT') throw e;
-      await mkdir(cursor, { mode: 0o700 });
-      await chmod(cursor, 0o700);
-    }
-  }
-  const real = await realpath(root);
-  if (real !== root)
-    throw new DeliveryError('unsafe_destination', 'Destination resolves through a symlink');
-  const final = await lstat(root);
-  if ((final.mode & 0o077) !== 0 || (process.getuid && final.uid !== process.getuid()))
-    throw new DeliveryError(
-      'unsafe_destination',
-      'Existing directory must be private and owned by the current user',
-    );
-  return root;
-}
 export async function prepareFiles(
   version: VerifiedVersion,
   destination: string,
@@ -280,7 +250,7 @@ export async function prepareFiles(
   if (options.collision !== undefined && options.collision !== 'error')
     throw new AcclimateUsageError('Only collision="error" is supported', 'collision');
   validatePayload(version.payload);
-  const root = await ensureSafeRoot(destination),
+  const root = await ensurePrivateDirectory(destination, 'unsafe_destination'),
     rootReal = await realpath(root);
   const prepared: PreparedFile[] = [],
     createdFiles: string[] = [],

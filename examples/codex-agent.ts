@@ -25,8 +25,6 @@ const bundleId = process.env.ACCLIMATE_BUNDLE;
 const connectionId = process.env.ACCLIMATE_CONNECTION;
 if (!token || !bundleId || !connectionId) throw new Error('Set ACCLIMATE_TOKEN, ACCLIMATE_BUNDLE and ACCLIMATE_CONNECTION.');
 const model = process.env.ACCLIMATE_CODEX_MODEL ?? 'gpt-6-luna';
-if (!['gpt-6-luna', 'gpt-5.6-luna'].includes(model))
-  throw new Error('Only Luna models are allowed.');
 const reporter = optionalReceipts(process.env, workspaceId);
 const client = new AcclimateClient({
   baseUrl,
@@ -42,8 +40,8 @@ const delivery = await client.prepare({
   materialize: false,
   reporter,
 });
-const prepared = await prepare(delivery);
 try {
+  const prepared = await prepare(delivery);
   await withNativeSessionInputs(prepared, async () => {
     const thread = new Codex().startThread({
       model,
@@ -57,7 +55,7 @@ try {
     const memory = prepared.memoryFiles
       .map((f) => `Approved memory file: ${f.absolutePath}`)
       .join('\n');
-    const turn = await thread.runStreamed(`${prompt}\n${memory}`, {
+    const turn = await thread.runStreamed(memory ? `${prompt}\n${memory}` : prompt, {
       signal: AbortSignal.timeout(110_000),
     });
     const observeStart = observeStartOnce(

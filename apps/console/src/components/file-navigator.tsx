@@ -1,7 +1,8 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
+import { useIsomorphicLayoutEffect } from './use-isomorphic-layout-effect';
 
 const railPreference = 'acclimate.files.collapsed';
 
@@ -31,7 +32,7 @@ export function FileNavigator({
   const body = useRef<HTMLDivElement>(null);
   const previousPath = useRef(selectedPath);
   const chosenPath = useRef<string | null>(null);
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     try {
       setRailCollapsed(sessionStorage.getItem(railPreference) === 'true');
     } catch {
@@ -39,8 +40,8 @@ export function FileNavigator({
     }
     setReady(true);
   }, []);
-  useLayoutEffect(() => {
-    const frame = body.current?.closest<HTMLElement>('.content-workspace, .history-files-grid');
+  useIsomorphicLayoutEffect(() => {
+    const frame = body.current?.closest<HTMLElement>('.content-workspace');
     const query = window.matchMedia('(max-width: 899px)');
     let measured = false;
     const fallback = () => {
@@ -67,7 +68,7 @@ export function FileNavigator({
     query.addEventListener('change', fallback);
     return () => query.removeEventListener('change', fallback);
   }, []);
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const changed = previousPath.current !== selectedPath;
     previousPath.current = selectedPath;
     // Observe the committed selection, not a link click: dirty-route guards can
@@ -78,7 +79,7 @@ export function FileNavigator({
     if (body.current?.contains(document.activeElement)) toggle.current?.focus();
     setExpanded(false);
   }, [selectedPath, compact]);
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     // Reflow must never leave keyboard focus inside the now-hidden desktop rail.
     if (compact && !expanded && body.current?.contains(document.activeElement))
       toggle.current?.focus();
@@ -86,7 +87,7 @@ export function FileNavigator({
   const collapsed = !compact && collapsible && railCollapsed;
   const visible = compact ? expanded : !collapsed;
   const railAction = collapsed ? 'Expand file sidebar' : 'Collapse file sidebar';
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (collapsed && body.current?.contains(document.activeElement)) railToggle.current?.focus();
     if (compact && document.activeElement === railToggle.current) toggle.current?.focus();
   }, [collapsed, compact]);

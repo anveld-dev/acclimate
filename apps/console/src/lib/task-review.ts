@@ -111,9 +111,7 @@ export const scoreText = (score?: number) =>
   typeof score === 'number' ? 'Score ' + (Math.round(score * 1000) / 1000).toFixed(3) : '';
 
 export function describeImportReason(reason: string) {
-  return reason === 'duplicate'
-    ? 'This row matches a task that already exists.'
-    : describeLearning(reason);
+  return describeLearning(reason);
 }
 
 export function describeAdmissionReason(reason: string) {

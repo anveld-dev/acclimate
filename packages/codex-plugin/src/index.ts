@@ -1,5 +1,5 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
+import type { DeliveryReceiptRequest } from '@anveld/acclimate-sdk';
+import { prepareNativeFiles, type NativeInput } from '@anveld/acclimate-sdk/native-files';
 
 export interface PreparedCodexVersion {
   cwd: string;
@@ -17,7 +17,7 @@ export interface PreparedCodexVersion {
 /** Stage verified bundle resources where Codex natively discovers repository instructions and skills. */
 export async function prepare(
   version: NativeInput,
-  _options: { approvedMemoryPaths?: string[] } = {},
+  options: { approvedMemoryPaths?: readonly string[] } = {},
 ): Promise<PreparedCodexVersion> {
   const staged = await prepareNativeFiles(version, {
     mapping: {
@@ -27,6 +27,9 @@ export async function prepare(
     },
     prefix: 'acclimate-codex-',
     target: 'codex',
+    ...(options.approvedMemoryPaths !== undefined
+      ? { approvedMemoryPaths: options.approvedMemoryPaths }
+      : {}),
   });
   return {
     cwd: staged.cwd,

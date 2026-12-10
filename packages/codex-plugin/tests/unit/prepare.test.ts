@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { access, readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
 import { prepare } from '../../src/index.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { VerifiedVersion } from '@anveld/acclimate-sdk';
 
 const bundle = (): VerifiedVersion => ({
   version: {
@@ -176,4 +177,36 @@ test('accepts client.prepare() output so start receipts survive native preparati
   assert.equal(started, 1);
   await Promise.all([prepared.cleanup(), prepared.cleanup()]);
   assert.equal(released, 1);
+});
+
+test('Codex forwards approvedMemoryPaths for filtering, empty omission and unknown-path rejection', async () => {
+  const input = bundle();
+  input.payload.files.push({ path: 'memory/extra.md', kind: 'memory', text: 'Extra memory.' });
+
+  const filtered = await prepare(input, { approvedMemoryPaths: ['memory/extra.md'] });
+  try {
+    assert.deepEqual(
+      filtered.memoryFiles.map((file) => ({ path: file.path, text: file.text })),
+      [{ path: 'memory/extra.md', text: 'Extra memory.' }],
+    );
+    await assert.rejects(
+      access(path.join(filtered.cwd, '.acclimate', 'memory', 'memory', 'context.md')),
+      { code: 'ENOENT' },
+    );
+  } finally {
+    await filtered.cleanup();
+  }
+
+  const omitted = await prepare(input, { approvedMemoryPaths: [] });
+  try {
+    assert.deepEqual(omitted.memoryFiles, []);
+    await assert.rejects(access(path.join(omitted.cwd, '.acclimate')), { code: 'ENOENT' });
+  } finally {
+    await omitted.cleanup();
+  }
+
+  await assert.rejects(
+    prepare(input, { approvedMemoryPaths: ['memory/missing.md'] }),
+    /Approved memory not found/,
+  );
 });

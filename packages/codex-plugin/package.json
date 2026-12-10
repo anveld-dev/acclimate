@@ -2,6 +2,15 @@
   "name": "@anveld/acclimate-codex-plugin",
   "version": "0.3.0",
   "description": "Acclimate integration for the Codex SDK.",
+  "keywords": [
+    "acclimate",
+    "agents",
+    "codex",
+    "openai-codex-sdk",
+    "skills"
+  ],
+  "homepage": "https://acclimate.anveld.dev/docs/guides/coding-agents#codex",
+  "bugs": "https://github.com/anveld-dev/acclimate/issues",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

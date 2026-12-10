@@ -287,6 +287,8 @@ async fn upgrade_removes_old_workflows_and_preserves_delivery() {
         access: common::access(),
         runtime: Arc::default(),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         grants: Arc::new(vec![Grant {
             token: "upgrade-reader".into(),
             principal_id: "upgrade-reader".into(),

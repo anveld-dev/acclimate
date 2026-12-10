@@ -1,5 +1,6 @@
 import { requireSession, actorScope, type Environment } from './selection';
 import { allPages } from './listing';
+import { isUuid, isWorkspaceId } from '../lib/identifiers';
 export type AccessIdentity = {
   userId: string;
   issuer: string;
@@ -69,9 +70,22 @@ export type AccessResult =
   | { ok: false; message: string };
 class Denied extends Error {}
 class SessionExpired extends Denied {}
+export class AccessServiceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'AccessServiceError';
+  }
+}
 /** True when the service or session refused the caller (including an expired session). */
 export function accessDenied(error: unknown): boolean {
-  return error instanceof Denied;
+  return (
+    error instanceof Denied ||
+    (error instanceof AccessServiceError && (error.status === 401 || error.status === 403))
+  );
 }
 class LastAdmin extends Error {}
 export function accessTransport(env: Environment, fetcher: typeof fetch) {
@@ -93,37 +107,13 @@ export function accessTransport(env: Environment, fetcher: typeof fetch) {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      if (response.status === 401 && error?.error?.code === 'invalid_session')
-        throw new SessionExpired();
-      if (
-        [
-          'not_found',
-          'email_not_verified',
-          'invitation_closed',
-          'already_member',
-          'invitation_exists',
-          'invitation_limit',
-          'resend_unavailable',
-          'email_unavailable',
-        ].includes(error?.error?.code) &&
-        path.includes('/invitations')
-      ) {
-        const problem = new Error(String(error.error.message).slice(0, 500));
-        problem.name = 'InvitationError';
-        throw problem;
-      }
-      if (
-        ['invalid_content', 'not_found', 'machine_token_limit', 'machine_token_inactive'].includes(
-          error?.error?.code,
-        ) &&
-        path.includes('/machine-tokens')
-      ) {
-        const problem = new Error(String(error.error.message).slice(0, 500));
-        problem.name = 'MachineTokenError';
-        throw problem;
-      }
+      const code = typeof error?.error?.code === 'string' ? error.error.code : '';
+      const message =
+        typeof error?.error?.message === 'string' ? error.error.message.slice(0, 500) : '';
+      if (response.status === 401 && code === 'invalid_session') throw new SessionExpired();
+      if (response.status === 409 && code === 'last_admin') throw new LastAdmin();
+      if (code) throw new AccessServiceError(response.status, code, message);
       if ([401, 403].includes(response.status)) throw new Denied();
-      if (response.status === 409 && error?.error?.code === 'last_admin') throw new LastAdmin();
       throw new Error('Unavailable');
     }
     return response.status === 204 ? undefined : response.json();
@@ -131,17 +121,20 @@ export function accessTransport(env: Environment, fetcher: typeof fetch) {
 }
 const failure = (
   error: unknown,
-): { ok: false; message: string; requiresSignIn?: boolean; denied?: boolean } => ({
-  ok: false,
-  ...(error instanceof SessionExpired ? { requiresSignIn: true } : {}),
-  ...(error instanceof Denied ? { denied: true } : {}),
-  message:
-    error instanceof LastAdmin
-      ? 'Add another administrator before removing or demoting the final administrator.'
-      : error instanceof Denied
-        ? 'Access denied. Sign in with an identity authorized for this action.'
-        : 'Could not confirm the service response. Refresh access before repeating an action.',
-});
+): { ok: false; message: string; requiresSignIn?: boolean; denied?: boolean } => {
+  const denied = accessDenied(error);
+  return {
+    ok: false,
+    ...(error instanceof SessionExpired ? { requiresSignIn: true } : {}),
+    ...(denied ? { denied: true } : {}),
+    message:
+      error instanceof LastAdmin
+        ? 'Add another administrator before removing or demoting the final administrator.'
+        : denied
+          ? 'Access denied. Sign in with an identity authorized for this action.'
+          : 'Could not confirm the service response. Refresh access before repeating an action.',
+  };
+};
 async function projects(request: ReturnType<typeof accessTransport>): Promise<AccessProject[]> {
   // Preserve the terminal page allowed after 1000 continuation cursors.
   return allPages(async (cursor) => {
@@ -163,7 +156,7 @@ export async function readAccessState(
     const request = accessTransport(env, fetcher);
     const value = await request('/v1/auth/session');
     if (
-      !userId(value.userId) ||
+      !isUuid(value.userId) ||
       typeof value.issuer !== 'string' ||
       typeof value.subject !== 'string' ||
       !value.subject
@@ -214,13 +207,6 @@ export async function readWorkspaceAccessState(
     nextMemberCursor: members.nextCursor,
   };
 }
-const workspaceId = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  !['.', '..'].includes(value) &&
-  /^[a-zA-Z0-9_.-]{1,128}$/.test(value);
-const userId = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 export async function accessCommand(
   env: Environment,
   input: AccessCommand,
@@ -254,8 +240,7 @@ export async function accessCommand(
           message: 'Your account changed. Review workspace adoption again before confirming.',
         };
       if (
-        !workspaceId(input.workspaceId) ||
-        ['.', '..'].includes(input.workspaceId) ||
+        !isWorkspaceId(input.workspaceId) ||
         typeof input.reason !== 'string' ||
         !input.reason.trim() ||
         input.reason.length > 2000
@@ -275,7 +260,7 @@ export async function accessCommand(
       };
       if (
         adoption.workspaceId !== input.workspaceId ||
-        !userId(adoption.userId) ||
+        !isUuid(adoption.userId) ||
         typeof adoption.reason !== 'string' ||
         typeof adoption.createdAt !== 'string'
       )
@@ -284,7 +269,7 @@ export async function accessCommand(
     }
     if (input.kind === 'createProject') {
       if (
-        !workspaceId(input.id) ||
+        !isWorkspaceId(input.id) ||
         typeof input.name !== 'string' ||
         !input.name.trim() ||
         input.name.length > 200
@@ -293,7 +278,7 @@ export async function accessCommand(
       const p = await request('/v1/workspaces', 'POST', { id: input.id, name: input.name.trim() });
       return { ok: true, kind: input.kind, project: { id: p.id, name: p.name, role: p.role } };
     }
-    if (!workspaceId(input.workspaceId) || !userId(input.userId))
+    if (!isWorkspaceId(input.workspaceId) || !isUuid(input.userId))
       return { ok: false, message: 'Enter a workspace and verified user ID.' };
     const path = `/v1/workspaces/${encodeURIComponent(input.workspaceId)}`;
     const value = await request(`${path}/users/${encodeURIComponent(input.userId)}`);
@@ -324,7 +309,7 @@ export async function accessCommand(
 function safeMember(value: VerifiedUser): VerifiedUser {
   if (
     !value ||
-    !userId(value.id) ||
+    !isUuid(value.id) ||
     typeof value.issuer !== 'string' ||
     typeof value.subject !== 'string'
   )
@@ -351,7 +336,7 @@ export async function readMembershipPage(
   | { ok: false; message: string; denied?: boolean }
 > {
   try {
-    if (!workspaceId(project) || (cursor !== undefined && !/^[0-9a-f]{1,512}$/i.test(cursor)))
+    if (!isWorkspaceId(project) || (cursor !== undefined && !/^[0-9a-f]{1,512}$/i.test(cursor)))
       throw new Denied();
     const request = accessTransport(env, fetcher);
     const page = await request(

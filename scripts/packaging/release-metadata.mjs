@@ -27,7 +27,7 @@ export async function releaseMetadata(root) {
   const rootManifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const nativePeers = {};
   for (const [name, version] of [
-    ['@openai/codex-sdk', rootManifest.dependencies?.['@openai/codex-sdk']],
+    ['@openai/codex-sdk', rootManifest.devDependencies?.['@openai/codex-sdk']],
     ['@anthropic-ai/claude-agent-sdk', rootManifest.devDependencies?.['@anthropic-ai/claude-agent-sdk']],
   ]) {
     if (version) nativePeers[name] = version;
@@ -51,7 +51,7 @@ export async function releaseMetadata(root) {
       storage: 'Owner-only local persistent filesystem with flock, atomic rename and fsync',
     },
     nativePeers,
-    publication: 'Operator-distributed artifacts; no registry or download endpoint implied',
+    publication: 'Published on GitHub Releases, npm, PyPI and GHCR; verify downloads against SHA256SUMS',
   };
 }
 

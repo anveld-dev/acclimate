@@ -2,6 +2,15 @@
   "name": "@anveld/acclimate-cursor-plugin",
   "version": "0.3.0",
   "description": "Acclimate integration for the Cursor SDK.",
+  "keywords": [
+    "acclimate",
+    "agents",
+    "cursor",
+    "cursor-sdk",
+    "skills"
+  ],
+  "homepage": "https://acclimate.anveld.dev/docs/guides/coding-agents#cursor",
+  "bugs": "https://github.com/anveld-dev/acclimate/issues",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

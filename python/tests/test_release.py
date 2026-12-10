@@ -1,13 +1,14 @@
 """Acclimate.release and Acclimate.rollback against an in-memory service."""
-import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import tempfile
-import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+try:
+    from _fake_service import canonical_payload_bytes, payload_sha256, serve_fake_http
+except ImportError:
+    from tests._fake_service import canonical_payload_bytes, payload_sha256, serve_fake_http
 from acclimate import Acclimate, ApiError, UsageError
 from acclimate._jobs import payload_digest
 
@@ -24,56 +25,41 @@ class FakeService:
     def __init__(self):
         self.versions, self.releases, self.writes = {}, {}, []
         self.move_during_release = False
-        service = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def reply(self, status, value):
-                data = json.dumps(value).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_GET(self):
-                url = urlsplit(self.path)
-                if url.path.endswith("/bundles"):
-                    return self.reply(200, {"items": [{"id": BUNDLE, "name": "support"}], "nextCursor": None})
-                channel = url.path.split("/channels/")[1].split("/")[0]
-                limit = int(parse_qs(url.query).get("limit", ["20"])[0])
-                return self.reply(200, {"items": service.history(channel)[:limit], "nextBeforeRevision": None})
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                service.writes.append((self.path, self.headers["Idempotency-Key"], body))
-                if self.path.endswith("/versions"):
-                    version = service.add_version(body["payload"], body["parentVersionId"])
-                    if service.move_during_release:
-                        service.release("stable", service.history("stable")[-1]["version"]["id"], "Someone else")
-                    return self.reply(201, version)
-                channel = self.path.split("/channels/")[1].split("/")[0]
-                history = service.history(channel)
-                if body["expectedRevision"] != (history[0]["revision"] if history else "0"):
-                    return self.reply(409, {"error": {"code": "revision_conflict", "message": "Channel revision changed",
-                                                      "requestId": "fake"}})
-                return self.reply(201, service.release(channel, body["versionId"], body["unevaluatedReason"]))
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+    def handle(self, method: str, raw_path: str, headers: dict[str, str], raw_body: bytes):
+        url = urlsplit(raw_path)
+        if method == "GET":
+            if url.path.endswith("/bundles"):
+                return 200, {"items": [{"id": BUNDLE, "name": "support"}], "nextCursor": None}
+            channel = url.path.split("/channels/")[1].split("/")[0]
+            limit = int(parse_qs(url.query).get("limit", ["20"])[0])
+            return 200, {"items": self.history(channel)[:limit], "nextBeforeRevision": None}
+        body = json.loads(raw_body)
+        self.writes.append((raw_path, headers["idempotency-key"], body))
+        if raw_path.endswith("/versions"):
+            version = self.add_version(body["payload"], body["parentVersionId"])
+            if self.move_during_release:
+                self.release("stable", self.history("stable")[-1]["version"]["id"], "Someone else")
+            return 201, version
+        channel = raw_path.split("/channels/")[1].split("/")[0]
+        history = self.history(channel)
+        if body["expectedRevision"] != (history[0]["revision"] if history else "0"):
+            return 409, {
+                "error": {
+                    "code": "revision_conflict",
+                    "message": "Channel revision changed",
+                    "requestId": "fake",
+                }
+            }
+        return 201, self.release(channel, body["versionId"], body["unevaluatedReason"])
 
     def history(self, channel):
         return self.releases.setdefault(channel, [])
 
     def add_version(self, body, parent):
-        encoded = json.dumps({"schemaVersion": body["schemaVersion"], "files": [
-            {"path": f["path"], "kind": f["kind"], "text": f["text"]} for f in body["files"]]},
-            separators=(",", ":"), ensure_ascii=False) + "\n"
+        encoded = canonical_payload_bytes(body)
         version = {"id": str(uuid.uuid4()), "bundleId": BUNDLE, "parentVersionId": parent,
-                   "digest": "sha256:" + hashlib.sha256(encoded.encode()).hexdigest(), "createdAt": "now"}
+                   "digest": payload_sha256(encoded), "createdAt": "now"}
         self.versions[version["id"]] = version
         return version
 
@@ -90,13 +76,14 @@ class FakeService:
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.service = FakeService()
-        self.addCleanup(self.service.server.server_close)
-        self.addCleanup(self.service.server.shutdown)
+        server_ctx = serve_fake_http(self.service.handle)
+        server = server_ctx.__enter__()
+        self.addCleanup(server_ctx.__exit__, None, None, None)
         first = self.service.add_version(payload("One.\n"), None)
         self.first = self.service.release("stable", first["id"], "First version")
         cache = tempfile.TemporaryDirectory()
         self.addCleanup(cache.cleanup)
-        self.acclimate = Acclimate(self.service.url, "project", "token", cache_dir=cache.name)
+        self.acclimate = Acclimate(server.url, "project", "token", cache_dir=cache.name)
 
     def test_release_uploads_a_child_version_and_skips_an_identical_payload(self):
         self.assertEqual(payload_digest(payload("One.\n")), self.first["version"]["digest"])

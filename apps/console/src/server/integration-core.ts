@@ -10,6 +10,7 @@ import type {
   Page,
 } from '@anveld/acclimate-sdk';
 import { requireSession, actorScope, type Environment } from './selection';
+import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 export type IntegrationCommand =
   | { action: 'create'; displayName: string; key: string }
@@ -36,7 +37,6 @@ export type IntegrationResult =
       receipts?: Page<DeliveryReceipt>;
       integration?: Connection;
     };
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Preserve the terminal page allowed after 1000 continuation cursors.
 const MAX_LISTING_PAGES = 1001;
 function failure(error?: unknown): IntegrationResult {
@@ -60,7 +60,7 @@ function issuedMetadata(value: unknown): IssuedCredentialMetadata | undefined {
   const record = value as Record<string, unknown>;
   if (
     typeof record.credentialId !== 'string' ||
-    !uuid.test(record.credentialId) ||
+    !isUuid(record.credentialId) ||
     !['content-read', 'receipt-write'].includes(String(record.kind)) ||
     !(
       record.revokedAt === null ||
@@ -90,7 +90,7 @@ async function context(env: Environment, fetcher: typeof fetch) {
 }
 async function workspaceContext(env: Environment, workspaceId: string, fetcher: typeof fetch) {
   requireSession(env);
-  if (!validScopePart(workspaceId) || !env.CONSOLE_SERVICE_TOKEN) throw Error('Select a workspace');
+  if (!isScopeIdentifier(workspaceId) || !env.CONSOLE_SERVICE_TOKEN) throw Error('Select a workspace');
   const client = consoleClient(env, fetcher);
   const projects = await allPages(
     (cursor) => client.listWorkspaces({ limit: 100, cursor }),
@@ -143,7 +143,7 @@ export async function integrationCommand(
   const mutating = input.action !== 'receipts';
   if (mutating && env.CONSOLE_ALLOW_EDITS !== 'true')
     return { ok: false, message: 'Editing is disabled for this console.' };
-  if (mutating && (!('key' in input) || !uuid.test(input.key)))
+  if (mutating && (!('key' in input) || !isUuid(input.key)))
     return { ok: false, message: 'Invalid operation ID.' };
   try {
     const c = await context(env, fetcher);
@@ -162,10 +162,10 @@ export async function integrationCommand(
       return { ok: true, integration };
     } else {
       const integration = c.integrations.find((item) => item.id === input.id);
-      if (!uuid.test(input.id) || !integration)
+      if (!isUuid(input.id) || !integration)
         return { ok: false, message: 'Connection is outside the selected bundle and channel.' };
       if (input.action === 'receipts') {
-        if (input.cursor && !uuid.test(input.cursor))
+        if (input.cursor && !isUuid(input.cursor))
           return { ok: false, message: 'Invalid history cursor.' };
         const receipts = await readReceiptPage(c.client, integration, input.cursor);
         return { ok: true, receipts };
@@ -176,7 +176,7 @@ export async function integrationCommand(
         if (input.replacementOf) {
           const original = integration.credentials?.find((item) => item.id === input.replacementOf);
           if (
-            !uuid.test(input.replacementOf) ||
+            !isUuid(input.replacementOf) ||
             !original ||
             original.kind !== input.kind ||
             !original.revokedAt
@@ -198,7 +198,7 @@ export async function integrationCommand(
       if (input.action === 'revoke')
         await c.client.revokeConnection(c.workspaceId, input.id, input.key);
       if (input.action === 'revokeCredential') {
-        if (!uuid.test(input.credentialId)) return { ok: false, message: 'Invalid credential ID.' };
+        if (!isUuid(input.credentialId)) return { ok: false, message: 'Invalid credential ID.' };
         await c.client.revokeConnectionCredential(
           c.workspaceId,
           input.id,
@@ -226,9 +226,9 @@ export async function connectionCommand(
 ): Promise<IntegrationResult> {
   if (
     !input ||
-    !validScopePart(input.workspaceId) ||
-    !validScopePart(input.bundleId) ||
-    !validScopePart(input.channel)
+    !isScopeIdentifier(input.workspaceId) ||
+    !isScopeIdentifier(input.bundleId) ||
+    !isScopeIdentifier(input.channel)
   )
     return { ok: false, message: 'An explicit workspace, bundle and channel are required.' };
   return integrationCommand(
@@ -241,10 +241,6 @@ export async function connectionCommand(
     input,
     fetcher,
   );
-}
-
-function validScopePart(value: unknown): value is string {
-  return typeof value === 'string' && /^[^\x00-\x20\x7f/]{1,200}$/.test(value);
 }
 
 export type ConnectionBundle = {

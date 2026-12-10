@@ -4,6 +4,7 @@ version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+acclimate-executor-protocol = { path = "protocol" }
 acclimate-provider-address = { path = "provider-address" }
 axum = "0.8"
 chrono = "0.4"

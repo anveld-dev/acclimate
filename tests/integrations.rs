@@ -96,9 +96,7 @@ fn message(v: &Value) -> &str {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn opt_in_credentials_are_scoped_revocable_and_receipts_idempotent() {
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let p = format!("receipt-{}", Uuid::new_v4());
     let b = Uuid::new_v4();
     let v = Uuid::new_v4();
@@ -134,6 +132,8 @@ async fn opt_in_credentials_are_scoped_revocable_and_receipts_idempotent() {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(vec![Grant {
             token: "operator".into(),
@@ -517,7 +517,7 @@ async fn opt_in_credentials_are_scoped_revocable_and_receipts_idempotent() {
         call(&app, "GET", &payload, read, Value::Null).await.0,
         StatusCode::FORBIDDEN
     );
-    call(
+    let (revoke_status, revoked_conn) = call(
         &app,
         "POST",
         &format!("{endpoint}/revoke"),
@@ -525,6 +525,41 @@ async fn opt_in_credentials_are_scoped_revocable_and_receipts_idempotent() {
         json!({}),
     )
     .await;
+    assert_eq!(revoke_status, StatusCode::OK, "{revoked_conn}");
+    assert_eq!(revoked_conn["enabled"], false);
+    assert_eq!(revoked_conn["credentials"].as_array().unwrap().len(), 3);
+    assert!(
+        !revoked_conn
+            .to_string()
+            .contains(issued["secret"].as_str().unwrap())
+    );
+    assert!(!revoked_conn.to_string().contains(read));
+    assert!(!revoked_conn.to_string().contains(write));
+    // Revoking credentials and connections records mutation_audit entries.
+    let (revoke_cred_status, _) = call(
+        &app,
+        "POST",
+        &format!(
+            "{endpoint}/credentials/{}/revoke",
+            issued["id"].as_str().unwrap()
+        ),
+        "operator",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(revoke_cred_status, StatusCode::OK);
+    let audit_paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM mutation_audit WHERE project_id=$1 ORDER BY id")
+            .bind(&p)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(
+        audit_paths
+            .iter()
+            .any(|path| path.ends_with("/credentials"))
+    );
+    assert!(audit_paths.iter().any(|path| path.ends_with("/revoke")));
     event["versionId"] = json!(v);
     // Revoking the connection disables its credentials: they are no longer known.
     let (status, body) = call(&app, "POST", &receipt, write, event).await;
@@ -545,9 +580,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let project = format!("dx-{}", Uuid::new_v4());
     let bundle = Uuid::new_v4();
     let parent = Uuid::new_v4();
@@ -588,6 +621,8 @@ async fn fixture() -> Fixture {
             access: common::access(),
             runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
             optimizer: None,
+            provider_key: None,
+            provider_http_hosts: Arc::from(""),
             db,
             grants: Arc::new(grants),
         },
@@ -698,5 +733,62 @@ async fn observations_expose_one_latest_retained_receipt_without_admin_metadata(
         .0,
         StatusCode::FORBIDDEN
     );
+    // GET /receipts supports recent cursor pagination, rejects expired/unknown cursors with 400,
+    // and does not perform an unindexed global DELETE on read.
+    let receipts_url = format!(
+        "/v1/workspaces/{}/connections/{integration}/receipts",
+        f.project
+    );
+    let (s, page1) = call(
+        &app,
+        "GET",
+        &format!("{receipts_url}?limit=1"),
+        "reader",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page1}");
+    assert_eq!(page1["items"].as_array().unwrap().len(), 1);
+    let cursor = page1["nextCursor"].as_str().unwrap();
+    let (s, page2) = call(
+        &app,
+        "GET",
+        &format!("{receipts_url}?limit=1&cursor={cursor}"),
+        "reader",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page2}");
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert!(page2["nextCursor"].is_null());
+    let old_still_present: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM integration_receipts WHERE project_id=$1 AND integration_id=$2",
+    )
+    .bind(&f.project)
+    .bind(integration)
+    .fetch_one(&f.state.db)
+    .await
+    .unwrap();
+    assert_eq!(old_still_present, 3);
+    let expired_id: Uuid = sqlx::query_scalar(
+        "SELECT event_id FROM integration_receipts WHERE integration_id=$1 AND received_at < now()-interval '30 days'",
+    )
+    .bind(integration)
+    .fetch_one(&f.state.db)
+    .await
+    .unwrap();
+    for bad_cursor in [Uuid::new_v4(), expired_id] {
+        let (s, err_body) = call(
+            &app,
+            "GET",
+            &format!("{receipts_url}?cursor={bad_cursor}"),
+            "reader",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{err_body}");
+        assert_eq!(err_body["error"]["code"], "invalid_content");
+        assert_eq!(err_body["error"]["message"], "Invalid or expired cursor");
+    }
     f.state.db.close().await;
 }

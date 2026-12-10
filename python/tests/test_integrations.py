@@ -1,11 +1,22 @@
 import asyncio
+import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
+import threading
 import unittest
+from unittest.mock import Mock, patch
 
+try:
+    from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
+except ImportError:
+    from tests._fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
 from acclimate import (
+    AcclimateClient,
+    AsyncAcclimateClient,
     DeliveryError,
+    DeliveryReporter,
     SkillLookup,
     extract_bundle_skills,
     render_bundle_prompt,
@@ -196,6 +207,160 @@ class IntegrationsTest(unittest.TestCase):
                 self.assertIn("Check severity.", read_fn("triage", None))
 
         asyncio.run(run())
+
+    def test_integrations_with_delivery_handles_receipts_and_failure_cleanup(self) -> None:
+        verified = _verified_bundle()
+        raw_payload = canonical_payload_bytes(verified["payload"])
+        digest = payload_sha256(raw_payload)
+        verified["version"]["digest"] = digest
+        verified["resolution"]["version"]["digest"] = digest
+        events: list[dict] = []
+
+        def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes):
+            path = path_only(raw_path)
+            if path.endswith("/receipts") and method == "POST":
+                events.append(json.loads(body))
+                return 200, {}
+            if path.endswith("/channels/stable"):
+                return 200, verified["resolution"]
+            if path.endswith("/payload"):
+                return 200, raw_payload
+            return 200, verified["version"]
+
+        conn = "a7100000-0000-4000-8000-000000000001"
+        with serve_fake_http(handle) as server, tempfile.TemporaryDirectory() as tmp:
+            cache = Path(os.path.realpath(tmp)) / "cache"
+            client = AcclimateClient(server.url, "tok", "app", connection_id=conn)
+            async_client = AsyncAcclimateClient.from_sync(client)
+            reporter = DeliveryReporter(client, "ws-1", conn)
+            try:
+                # 1. Sync materialize=False -> all 4 integrations emit prepared & started once.
+                for name, mod in (
+                    ("claude", claude),
+                    ("langchain", langchain),
+                    ("openai_agents", openai_agents),
+                    ("pydantic_ai", pydantic_ai),
+                ):
+                    with self.subTest(integration=name, mode="sync_non_materialized"):
+                        events.clear()
+                        delivery = client.prepare(
+                            "ws-1", "bun-int", channel="stable", cache_dir=cache, reporter=reporter, materialize=False
+                        )
+                        with mod.prepare(delivery) as prepared:
+                            started = prepared.report_started()
+                            self.assertIsNotNone(started)
+                            self.assertEqual(started["stage"], "started")
+                        self.assertTrue(reporter.wait(2))
+                        stages = [e["stage"] for e in events]
+                        self.assertEqual(stages.count("prepared"), 1)
+                        self.assertEqual(stages.count("started"), 1)
+
+                # 2. Async materialize=False -> prepared & started once.
+                async def check_async() -> None:
+                    for name, mod in (
+                        ("claude", claude),
+                        ("langchain", langchain),
+                        ("openai_agents", openai_agents),
+                        ("pydantic_ai", pydantic_ai),
+                    ):
+                        with self.subTest(integration=name, mode="async_non_materialized"):
+                            events.clear()
+                            delivery = await async_client.prepare(
+                                "ws-1", "bun-int", channel="stable", cache_dir=cache, reporter=reporter, materialize=False
+                            )
+                            async with mod.prepare(delivery) as prepared:
+                                started = prepared.report_started()
+                                self.assertIsNotNone(started)
+                                self.assertEqual(started["stage"], "started")
+                            self.assertTrue(reporter.wait(2))
+                            stages = [e["stage"] for e in events]
+                            self.assertEqual(stages.count("prepared"), 1)
+                            self.assertEqual(stages.count("started"), 1)
+
+                asyncio.run(check_async())
+
+                # 3. Materialized PreparedDelivery does NOT duplicate "prepared" receipt.
+                events.clear()
+                mat = client.prepare("ws-1", "bun-int", channel="stable", cache_dir=cache, reporter=reporter)
+                with langchain.prepare(mat) as prepared:
+                    self.assertIsNotNone(prepared.report_started())
+                self.assertTrue(reporter.wait(2))
+                self.assertEqual([e["stage"] for e in events].count("prepared"), 1)
+
+                # 4. Validation failure releases inline PreparedDelivery & suppresses cleanup errors.
+                for name, mod in (
+                    ("claude", claude),
+                    ("langchain", langchain),
+                    ("openai_agents", openai_agents),
+                    ("pydantic_ai", pydantic_ai),
+                ):
+                    with self.subTest(integration=name, mode="failure_cleanup"):
+                        failing = client.prepare("ws-1", "bun-int", channel="stable", cache_dir=cache)
+                        staged_dir = failing.directory
+                        self.assertTrue(os.path.isdir(staged_dir))
+                        with self.assertRaises(DeliveryError):
+                            mod.prepare(failing, approved_memory_paths=["memory/does-not-exist.md"])
+                        self.assertFalse(os.path.exists(staged_dir))
+
+                        # Secondary cleanup exception does not mask validation error.
+                        failing2 = client.prepare("ws-1", "bun-int", channel="stable", cache_dir=cache)
+                        with patch.object(failing2, "cleanup", side_effect=OSError("cleanup boom")):
+                            with self.assertRaises(DeliveryError):
+                                mod.prepare(failing2, approved_memory_paths=["memory/does-not-exist.md"])
+
+                # 5. Claude overlay errors emit code="invalid_overlay" and clean up temp dir + release.
+                failing_overlay = client.prepare("ws-1", "bun-int", channel="stable", cache_dir=cache)
+                overlay_dir = failing_overlay.directory
+                with self.assertRaises(DeliveryError) as ov_err:
+                    claude.prepare(failing_overlay, base_dir="relative/path")
+                self.assertEqual(ov_err.exception.code, "invalid_overlay")
+                self.assertFalse(os.path.exists(overlay_dir))
+
+                # 6. PreparedClaudeVersion.cleanup() is lock-guarded and runs _release in finally.
+                release_mock = Mock()
+                claude_tmp = tempfile.mkdtemp(prefix="acclimate-claude-test-", dir=os.path.realpath(tmp))
+                prepared_claude = claude.PreparedClaudeVersion(
+                    cwd=claude_tmp,
+                    version_id="v1",
+                    digest=digest,
+                    instruction_path=None,
+                    skill_paths=[],
+                    memory_files=[],
+                    overlay_files=[],
+                    report_started=lambda: None,
+                    release=release_mock,
+                )
+                with patch.object(shutil, "rmtree", side_effect=OSError("rmtree failed")):
+                    with self.assertRaises(OSError):
+                        prepared_claude.cleanup()
+                release_mock.assert_called_once_with()
+
+                # Thread-safe concurrent cleanup on PreparedClaudeVersion.
+                release_concurrent = Mock()
+                claude_tmp2 = tempfile.mkdtemp(prefix="acclimate-claude-test2-", dir=os.path.realpath(tmp))
+                prepared_claude2 = claude.PreparedClaudeVersion(
+                    cwd=claude_tmp2,
+                    version_id="v1",
+                    digest=digest,
+                    instruction_path=None,
+                    skill_paths=[],
+                    memory_files=[],
+                    overlay_files=[],
+                    report_started=lambda: None,
+                    release=release_concurrent,
+                )
+                barrier = threading.Barrier(4)
+                threads = [
+                    threading.Thread(target=lambda: (barrier.wait(), prepared_claude2.cleanup()))
+                    for _ in range(4)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                release_concurrent.assert_called_once_with()
+            finally:
+                reporter.close()
 
 
 if __name__ == "__main__":

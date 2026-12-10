@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -16,7 +17,10 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
-def build_test_image(cleanup, *args):
+def build_test_image(cleanup, *args, env_var=None):
+    existing = os.environ.get(env_var, "").strip() if env_var else ""
+    if existing:
+        return docker("image", "inspect", "--format", "{{.Id}}", existing)
     tag = "acclimate-executor-test:" + uuid.uuid4().hex
     image = docker("build", "-q", "-t", tag, *args)
     cleanup(docker, "image", "rm", tag)
@@ -44,8 +48,12 @@ requires_docker = unittest.skipUnless(docker_available(), "Docker daemon unavail
 class SandboxGate(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.runner = build_test_image(cls.addClassCleanup, "executor/runner")
-        cls.executor = build_test_image(cls.addClassCleanup, "-f", "executor/Dockerfile", ".")
+        cls.runner = build_test_image(
+            cls.addClassCleanup, "executor/runner", env_var="ACCLIMATE_TEST_RUNNER_IMAGE"
+        )
+        cls.executor = build_test_image(
+            cls.addClassCleanup, "-f", "executor/Dockerfile", ".", env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE"
+        )
 
     def exercise(self, runtime, case):
         expected = uuid.uuid4().hex
@@ -54,6 +62,7 @@ class SandboxGate(unittest.TestCase):
         volume = docker("volume", "create")
         offered = threading.Event()
         done = threading.Event()
+        heartbeat_seen = threading.Event()
         errors = []
         results = []
         beats = []
@@ -184,7 +193,10 @@ class SandboxGate(unittest.TestCase):
                             text=True,
                             check=True,
                         )
-                        time.sleep(1.1)
+                        test.assertTrue(
+                            heartbeat_seen.wait(5),
+                            "Timed out waiting for executor heartbeat",
+                        )
                     if case == "expired":
                         (container,) = docker(
                             "ps",
@@ -220,6 +232,7 @@ class SandboxGate(unittest.TestCase):
                 test.assertEqual(token, "Bearer lease-token")
                 if action == "heartbeat":
                     beats.append(1)
+                    heartbeat_seen.set()
                     if case == "expired" and expired_container:
                         return 409, {}
                     return 200, {}
@@ -307,10 +320,21 @@ class SandboxGate(unittest.TestCase):
                     else:
                         self.fail("Worker did not exit after draining")
         finally:
+            unwinding = sys.exc_info()[0] is not None
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            attached = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", "volume=" + volume],
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+            for container in attached:
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True)
             server.shutdown()
             server.server_close()
-            docker("volume", "rm", volume)
+            if unwinding:
+                subprocess.run(["docker", "volume", "rm", volume], capture_output=True)
+            else:
+                docker("volume", "rm", volume)
 
     def test_rollouts(self):
         runtime = os.environ.get("ACCLIMATE_SANDBOX_RUNTIME", "docker")
@@ -346,9 +370,13 @@ class SandboxGate(unittest.TestCase):
                  self.executor],
                 capture_output=True, text=True, timeout=120)
         finally:
+            unwinding = sys.exc_info()[0] is not None
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
             # Removing the volume fails if the preflight left a sandbox behind.
-            docker("volume", "rm", volume)
+            if unwinding:
+                subprocess.run(["docker", "volume", "rm", volume], capture_output=True)
+            else:
+                docker("volume", "rm", volume)
 
     def test_missing_runtime_stops_the_executor_at_startup(self):
         if "runsc" in json.loads(docker("info", "--format", "{{json .Runtimes}}")):

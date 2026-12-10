@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, access } from 'node:fs/promises';
+import path from 'node:path';
 import { prepare } from '../../src/index.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { VerifiedVersion } from '@anveld/acclimate-sdk';
 
 const verified: VerifiedVersion = {
   version: { id: 'v3', bundleId: 'b', parentVersionId: null, digest: 'd', createdAt: 'now' },
@@ -52,4 +53,41 @@ test('Pi rejects malformed skill paths and duplicate payload paths before stagin
   const prefix = structuredClone(verified);
   prefix.payload.files.push({ path: 'memory', kind: 'memory', text: 'file collides with memory/' });
   await assert.rejects(prepare(prefix), /file\/directory path collision/);
+});
+
+test('Pi forwards approvedMemoryPaths for filtering, empty omission and unknown-path rejection', async () => {
+  const multiMemory = structuredClone(verified);
+  multiMemory.payload.files.push({ path: 'memory/extra.md', kind: 'memory', text: 'Extra memory.' });
+
+  const filtered = await prepare(multiMemory, { approvedMemoryPaths: ['memory/extra.md'] });
+  try {
+    assert.deepEqual(
+      filtered.memoryFiles.map((file) => ({ path: file.path, text: file.text })),
+      [{ path: 'memory/extra.md', text: 'Extra memory.' }],
+    );
+    assert.deepEqual(
+      filtered.resources.filter((resource) => resource.kind === 'memory').map((r) => r.path),
+      ['memory/extra.md'],
+    );
+    await assert.rejects(
+      access(path.join(filtered.cwd, '.acclimate', 'memory', 'memory', 'private.md')),
+      { code: 'ENOENT' },
+    );
+  } finally {
+    await filtered.cleanup();
+  }
+
+  const omitted = await prepare(multiMemory, { approvedMemoryPaths: [] });
+  try {
+    assert.deepEqual(omitted.memoryFiles, []);
+    assert.equal(omitted.resources.some((resource) => resource.kind === 'memory'), false);
+    await assert.rejects(access(path.join(omitted.cwd, '.acclimate')), { code: 'ENOENT' });
+  } finally {
+    await omitted.cleanup();
+  }
+
+  await assert.rejects(
+    prepare(multiMemory, { approvedMemoryPaths: ['memory/missing.md'] }),
+    /Approved memory not found/,
+  );
 });

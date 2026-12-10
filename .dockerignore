@@ -1,6 +1,7 @@
 **
 !Cargo.toml
 !Cargo.lock
+!build.rs
 !src/
 !src/**
 !migrations/
@@ -11,6 +12,8 @@
 !packages/
 !packages/**
 !apps/
+!apps/brand/
+!apps/brand/**
 !apps/console/
 !apps/console/**
 !apps/keycloak-theme/

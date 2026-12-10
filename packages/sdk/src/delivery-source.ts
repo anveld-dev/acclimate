@@ -3,6 +3,9 @@ import type { DeliveryReceiptRequest, VerifiedVersion } from './types.js';
 /** Internal symbol attached to non-staged Delivery handles to signal one-time preparation. */
 export const NOTIFY_PREPARED = Symbol.for('acclimate.delivery.notifyPrepared');
 
+/** Internal symbol attached to `AcclimateJob.prepare()` snapshots to retain start receipts. */
+export const BIND_RECEIPTS = Symbol.for('acclimate.delivery.receipts');
+
 /**
  * The result of `client.prepare()`. Plugins accept it in place of a verified
  * version so `reportStarted()` receipts survive preparation.
@@ -23,6 +26,10 @@ export interface NativeSource {
 
 interface PreparableDelivery extends DeliveredVersion {
   [NOTIFY_PREPARED]?: () => void;
+}
+
+interface ReceiptBoundVersion extends VerifiedVersion {
+  [BIND_RECEIPTS]?: () => Readonly<DeliveryReceiptRequest> | null;
 }
 
 /**
@@ -73,9 +80,11 @@ export function extractNativeSource(input: NativeInput): NativeSource {
       release: createIdempotentCleanup(() => delivery.cleanup()),
     };
   }
+  const boundReportStarted = (input as Partial<ReceiptBoundVersion>)[BIND_RECEIPTS];
   return {
     version: input as VerifiedVersion,
-    reportStarted: () => null,
+    reportStarted:
+      typeof boundReportStarted === 'function' ? () => boundReportStarted() : () => null,
     release: createIdempotentCleanup(async () => {}),
   };
 }

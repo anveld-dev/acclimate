@@ -2,18 +2,16 @@ import { AcclimateUsageError, ApiError, TransportError } from './errors.js';
 import type { DeliveryObservation, DeliveryObserver } from './reporting.js';
 import { createHash } from 'node:crypto';
 import {
-  chmod,
-  mkdir,
+  lstat,
   readFile,
   readdir,
   rename,
   rm,
-  stat,
   writeFile,
-  lstat,
 } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { AcclimateClient } from './client.js';
+import { ensurePrivateDirectory } from './private-fs.js';
 import type {
   BundlePayload,
   ChannelResolution,
@@ -52,36 +50,6 @@ function validateVersion(v: VersionMetadata, bundleId: string): void {
     );
 }
 
-async function ensurePrivateDir(path: string): Promise<void> {
-  if (process.platform === 'win32')
-    throw new DeliveryError('unsupported_platform', 'Private filesystem helpers require POSIX');
-  const abs = resolve(path);
-  const parsed = abs.split('/');
-  let current = '/';
-  for (const part of parsed.filter(Boolean)) {
-    current = join(current, part);
-    try {
-      const s = await stat(current);
-      const ls = await lstat(current);
-      if (ls.isSymbolicLink() || !s.isDirectory())
-        throw new DeliveryError('unsafe_cache', 'Cache path contains a symlink or non-directory');
-    } catch (e: any) {
-      if (e?.code !== 'ENOENT') throw e;
-      try {
-        await mkdir(current, { mode: 0o700 });
-        await chmod(current, 0o700);
-      } catch (createError: any) {
-        if (createError?.code !== 'EEXIST') throw createError;
-      }
-    }
-  }
-  const final = await lstat(abs);
-  if ((final.mode & 0o077) !== 0 || (process.getuid && final.uid !== process.getuid()))
-    throw new DeliveryError(
-      'unsafe_cache',
-      'Existing directory must be private and owned by the current user',
-    );
-}
 function keyFor(client: AcclimateClient, parts: string[]): string {
   if (client.connectionId) {
     return createHash('sha256')
@@ -101,7 +69,21 @@ async function loadEntry(dir: string): Promise<any | null> {
       fs = await lstat(file);
     if (fs.isSymbolicLink() || !fs.isFile())
       throw new DeliveryError('unsafe_cache', 'Cache entry file contains a symlink or non-file');
-    return JSON.parse(await readFile(file, 'utf8'));
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(file, 'utf8'));
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        await rm(dir, { recursive: true, force: true });
+        return null;
+      }
+      throw error;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      await rm(dir, { recursive: true, force: true });
+      return null;
+    }
+    return parsed;
   } catch (e: any) {
     if (e?.code === 'ENOENT') return null;
     throw e;
@@ -151,7 +133,7 @@ export async function resolveAndCache(
     );
   if (typeof policy.cacheDir !== 'string' || !policy.cacheDir)
     throw new AcclimateUsageError('cacheDir is required', 'cacheDir');
-  await ensurePrivateDir(policy.cacheDir);
+  await ensurePrivateDirectory(policy.cacheDir, 'unsafe_cache');
   if ('channel' in selection) {
     const mapDir = join(
       resolve(policy.cacheDir),
@@ -324,7 +306,7 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 async function saveEntry(dir: string, value: unknown): Promise<void> {
-  await ensurePrivateDir(dir);
+  await ensurePrivateDirectory(dir, 'unsafe_cache');
   const current = await lstat(dir);
   if (current.isSymbolicLink() || !current.isDirectory())
     throw new DeliveryError('unsafe_cache', 'Cache entry is not a private directory');
@@ -343,10 +325,10 @@ async function evict(root: string, max: number, keep: string): Promise<void> {
   const items: Array<{ path: string; size: number; time: number }> = [];
   let total = 0;
   for (const ent of entries) {
-    if (!ent.isDirectory() || ent.name.includes('.tmp-')) continue;
+    if (!ent.isDirectory()) continue;
     const p = join(root, ent.name);
     try {
-      const s = await stat(join(p, 'entry.json'));
+      const s = await lstat(join(p, 'entry.json'));
       items.push({ path: p, size: s.size, time: s.mtimeMs });
       total += s.size;
     } catch {}

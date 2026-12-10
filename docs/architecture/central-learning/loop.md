@@ -113,7 +113,7 @@ A change to held-out tasks alone does not start a round. An adoption that lacks 
 
 ### Reusing scores
 
-Today every round re-scores its incumbent even when nothing changed. A round reuses the most recent evolve evaluation of the incumbent when the version digest, task revision, task model, judge model and runtime identity all match. It then enters `proposing` directly. Held-out scoring reuses a stored result under the same rule, so a `kept` round on an unchanged set runs no held-out rollouts.
+A round reuses the most recent evolve evaluation of the incumbent when the version digest, task revision, task model, judge model and runtime identity all match. It then enters `proposing` directly. Held-out scoring reuses a stored result under the same rule, so a `kept` round on an unchanged set runs no held-out rollouts.
 
 Memory write-back and history read the incumbent's evaluation from the current round, so a reusing round gets a copied evaluation row that points at the original's rollouts. The constraints this touches are listed in [API and data](api-and-data.md).
 
@@ -151,7 +151,7 @@ Rollback and automatic revert both add the removed version's payload digest to a
 
 History does not mark a round as reverted, and the optimizer is given no score, task, count or note about a revert. The memory attempt stays, because memory is append-only, and rule 5 already lets the optimizer override an adopted edit. The optimizer can see in a later round's history that a candidate was dropped as blocked. That is a small leak of held-out signal when the block came from an automatic revert. It is accepted and listed with the assumed decisions.
 
-A person who wants the optimizer to learn why a change was bad writes an evolve task for it. A held-out task rewritten that way is [retired from held-out](tasks-and-grading.md).
+A person who wants the optimizer to learn why a change was bad writes a new evolve task for it without reusing held-out task content (see [held-out custody](tasks-and-grading.md#held-out-custody)).
 
 If queued rollouts lack a matching live executor for five continuous minutes, the worker ends the round with `no-matching-executor`. This leaves the failed-round counter unchanged. If the round had already adopted and was scoring held-out, its release stays, and the loop raises the `regression-check-incomplete` alert and emails administrators. The next round pins the identity that a live executor declared most recently.
 

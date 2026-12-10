@@ -26,10 +26,8 @@ function highlight(line: string, language: Snippet['language']): ReactNode[] {
     const index = match.index ?? 0;
     if (index > last) out.push(line.slice(last, index));
     const kind = match[1] ? 'com' : match[2] ? 'str' : match[3] ? 'kw' : 'fn';
-    // The call the page is about gets the signal underline.
-    const marked = kind === 'fn' && match[0] === 'expect';
     out.push(
-      <span key={index} className={`lp-syn-${kind}`} data-mark={marked || undefined}>
+      <span key={index} className={`lp-syn-${kind}`}>
         {match[0]}
       </span>,
     );

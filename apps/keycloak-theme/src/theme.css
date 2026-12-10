@@ -1,5 +1,5 @@
 @import '@fontsource-variable/inter';
-@import '../../console/src/theme/tokens.css';
+@import '@acclimate/brand/tokens.css';
 
 * { box-sizing: border-box; }
 /* Swiss: paper, ink, a hairline card and the vermilion level line on the bench mark. */

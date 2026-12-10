@@ -11,26 +11,40 @@ _require_supported_python()
 
 from .client import (
     AcclimateClient as AcclimateClient,
-    ApiError as ApiError,
     HttpRequest as HttpRequest,
     HttpResponse as HttpResponse,
     HttpTransport as HttpTransport,
-    TransportError as TransportError,
 )
 from .errors import (
     AcclimateError as AcclimateError,
+    ApiError as ApiError,
+    TransportError as TransportError,
+    TransportErrorCode as TransportErrorCode,
     UsageError as UsageError,
 )
 from .delivery import (
+    Delivery as Delivery,
     DeliveryError as DeliveryError,
+    DeliveryErrorCode as DeliveryErrorCode,
     PreparedFiles as PreparedFiles,
     PreparedDelivery as PreparedDelivery,
+    file_kind_for_path as file_kind_for_path,
     prepare_files as prepare_files,
     resolve_and_cache as resolve_and_cache,
     system_prompt as system_prompt,
     validate_payload as validate_payload,
+    verify_payload_bytes as verify_payload_bytes,
 )
-from ._jobs import Acclimate as Acclimate, Job as Job
+from .compatibility import (
+    CompatibilityIssue as CompatibilityIssue,
+    assert_compatible as assert_compatible,
+    compatibility_issues as compatibility_issues,
+)
+from ._jobs import (
+    Acclimate as Acclimate,
+    Job as Job,
+    payload_digest as payload_digest,
+)
 from .receipts import (
     DeliveryReporter as DeliveryReporter,
     BoundDeliveryReporter as BoundDeliveryReporter,
@@ -38,6 +52,7 @@ from .receipts import (
 from .async_client import (
     AsyncAcclimate as AsyncAcclimate,
     AsyncAcclimateClient as AsyncAcclimateClient,
+    AsyncDelivery as AsyncDelivery,
     AsyncJob as AsyncJob,
     AsyncPreparedDelivery as AsyncPreparedDelivery,
 )
@@ -64,6 +79,7 @@ __all__ = [
     "AsyncAcclimateClient",
     "AsyncAcclimate",
     "AsyncJob",
+    "AsyncDelivery",
     "AsyncPreparedDelivery",
     "AcclimateError",
     "UsageError",
@@ -72,7 +88,16 @@ __all__ = [
     "HttpResponse",
     "HttpTransport",
     "TransportError",
+    "TransportErrorCode",
+    "Delivery",
     "DeliveryError",
+    "DeliveryErrorCode",
+    "CompatibilityIssue",
+    "compatibility_issues",
+    "assert_compatible",
+    "file_kind_for_path",
+    "verify_payload_bytes",
+    "payload_digest",
     "PreparedFiles",
     "PreparedDelivery",
     "prepare_files",

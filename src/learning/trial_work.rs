@@ -38,7 +38,35 @@ pub(crate) async fn dispatch(tx: &mut Tx<'_>, executor: &Value) -> ApiResult<()>
         } else {
             ""
         };
-        sqlx::query(&format!("UPDATE {table} s SET admission='set-aside',admission_reason='check-failed' WHERE s.retired_revision IS NULL AND s.admission='pending' AND EXISTS(SELECT FROM learning_rollouts r WHERE r.trial_id=s.admission_trial AND r.status IN ('failed','cancelled'))")).execute(&mut **tx).await.map_err(db)?;
+        let failed_admission_trials: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT s.admission_trial FROM {table} s
+             WHERE s.retired_revision IS NULL AND s.admission='pending' AND s.admission_trial IS NOT NULL
+               AND EXISTS(SELECT FROM learning_rollouts r WHERE r.trial_id=s.admission_trial AND r.status IN ('failed','cancelled'))
+             ORDER BY s.admission_trial"
+        ))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        if !failed_admission_trials.is_empty() {
+            sqlx::query("SELECT id FROM learning_trials WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+                .bind(&failed_admission_trials)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            sqlx::query("UPDATE learning_rollouts SET status='cancelled',lease_token_hash=NULL WHERE trial_id=ANY($1) AND status IN ('queued','running','grading')")
+                .bind(&failed_admission_trials)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            sqlx::query(&format!(
+                "UPDATE {table} s SET admission='set-aside',admission_reason='check-failed'
+                 WHERE s.retired_revision IS NULL AND s.admission='pending' AND s.admission_trial=ANY($1)"
+            ))
+            .bind(&failed_admission_trials)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        }
         let query = format!(
             "SELECT s.project_id,s.bundle_id,c.version_id,{RUNTIME},
                     s.task_id,s.grader,s.added_revision
@@ -68,10 +96,32 @@ pub(crate) async fn dispatch(tx: &mut Tx<'_>, executor: &Value) -> ApiResult<()>
             sqlx::query(&format!("UPDATE {table} SET admission_trial=$5 WHERE (project_id,bundle_id,task_id,added_revision)=($1,$2,$3,$4)")).bind(project).bind(bundle).bind(id).bind(revision).bind(trial).execute(&mut **tx).await.map_err(db)?;
         }
     }
-    sqlx::query("UPDATE learning_task_imports i SET failure='Conversion failed' WHERE failure IS NULL AND EXISTS(SELECT FROM learning_rollouts r WHERE r.trial_id=i.conversion_trial AND r.status IN ('failed','cancelled'))")
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
+    let failed_conversion_trials: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT i.conversion_trial FROM learning_task_imports i
+         WHERE i.failure IS NULL AND i.conversion_trial IS NOT NULL
+           AND EXISTS(SELECT FROM learning_rollouts r WHERE r.trial_id=i.conversion_trial AND r.status IN ('failed','cancelled'))
+         ORDER BY i.conversion_trial"
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    if !failed_conversion_trials.is_empty() {
+        sqlx::query("SELECT id FROM learning_trials WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&failed_conversion_trials)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        sqlx::query("UPDATE learning_rollouts SET status='cancelled',lease_token_hash=NULL WHERE trial_id=ANY($1) AND status IN ('queued','running','grading')")
+            .bind(&failed_conversion_trials)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        sqlx::query("UPDATE learning_task_imports SET failure='Conversion failed' WHERE conversion_trial=ANY($1) AND failure IS NULL")
+            .bind(&failed_conversion_trials)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+    }
     let q = format!(
         "SELECT s.id,s.project_id,s.bundle_id,c.version_id,{RUNTIME} FROM learning_task_imports s {TARGET}
          WHERE {READY} AND s.outcome IS NULL AND s.converted_rows+s.set_aside_rows<s.row_count
@@ -131,13 +181,17 @@ pub(crate) async fn convert(
     cards: &[Value],
     aside: &[Value],
 ) -> ApiResult<()> {
-    if let Some(id) =
-        sqlx::query_scalar("SELECT id FROM learning_task_imports WHERE conversion_trial=$1")
-            .bind(trial)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?
+    if let Some((id, failure)) = sqlx::query_as::<_, (Uuid, Option<String>)>(
+        "SELECT id,failure FROM learning_task_imports WHERE conversion_trial=$1 FOR UPDATE",
+    )
+    .bind(trial)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
     {
+        if failure.is_some() {
+            return Err(conflict("Conversion already failed"));
+        }
         imports::write_conversion_output(tx, id, parse(&json!({"cards":cards,"setAside":aside}))?)
             .await?;
     }

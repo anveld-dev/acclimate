@@ -1,12 +1,12 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
 import {
   nativeSource,
+  type AcclimateTelemetryAttributes,
+  type BundleSkill,
+  type DeliveryReceiptRequest,
   type NativeInput,
   type PrepareInProcessOptions,
-  type StrictSkillToolJsonSchema,
-} from '../../sdk/src/plugin-prep.js';
-import type { BundleSkill } from '../../sdk/src/skills.js';
-import type { AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
+  type SkillToolJsonSchema,
+} from '@anveld/acclimate-sdk';
 
 export type PrepareLangChainOptions = PrepareInProcessOptions;
 
@@ -40,10 +40,12 @@ export interface LangChainRunnableConfig {
   [key: string]: unknown;
 }
 
+export type LangChainSkillToolSchema = SkillToolJsonSchema & { required: string[] };
+
 export interface LangChainSkillToolSpec<TArgs, TResult> {
   name: string;
   description: string;
-  schema: StrictSkillToolJsonSchema;
+  schema: LangChainSkillToolSchema;
   func(args: TArgs): Promise<TResult>;
 }
 

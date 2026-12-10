@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Added RRSI-inspired learning loop guardrails: empirical repeat-rollout noise band (`noiseBand`), lineage-scoped `bestScore`, `passingCaseIds`/`failingCaseIds` regression guards, mean task-token tracking (`meanTaskTokens`) with a relative + absolute floor cost budget, stall/exploration/pruning signals (`regularization`), and automatic incumbent retention (`no-admissible-candidates`) when no evaluated candidate clears the guardrails.
+- Added the three TypeScript framework adapter packages `@anveld/acclimate-ai-sdk-plugin`, `@anveld/acclimate-openai-agents-plugin`, and `@anveld/acclimate-langchain-plugin`, in-process prompt/skill/telemetry helpers (`extractBundleSkills`, `selectApprovedMemory`, `renderBundlePrompt`, `createSkillLookup`, `telemetryAttributes`, `telemetryMetadata`, `nativeSource`), and `client.prepare({ ..., materialize: false })` returning a `Delivery` handle without staging temporary files on disk.
+- Added Python `materialize=False` support on `AcclimateClient.prepare(...)` (returning `Delivery`), `Acclimate.job(..., version_id=...)`, `asyncio` wrappers (`AsyncAcclimateClient`, `AsyncAcclimate`, `AsyncJob`, `AsyncDelivery`, `AsyncPreparedDelivery`), skill/prompt/telemetry helpers (`extract_bundle_skills`, `select_approved_memory`, `render_bundle_prompt`, `SkillLookup`, `telemetry_attributes`), and zero-dependency framework integrations under `acclimate.integrations` (`claude`, `openai_agents`, `langchain`, `pydantic_ai`).
 
 ### Changed
 

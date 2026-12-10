@@ -7,10 +7,6 @@ from playwright.sync_api import expect
 from scripts.bdd.interactions import reveal
 
 
-TEXT_A = 'Snapshot A: reviewed submitted text.'
-TEXT_B = 'Snapshot B: later unsaved browser text.'
-
-
 def records(page):
     return page.evaluate("Object.entries(sessionStorage).filter(([key])=>key.startsWith('acclimate:operation:v1:'))")
 

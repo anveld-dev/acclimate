@@ -1,6 +1,7 @@
 use crate::{ApiResult, AppState, auth, db, err};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post, put},
@@ -77,6 +78,13 @@ impl Page {
         }
         Ok((raw, self.limit.unwrap_or(50).clamp(1, 100)))
     }
+    fn uuid_bounds(&self) -> ApiResult<(Option<Uuid>, i64)> {
+        let (cursor, limit) = self.bounds()?;
+        let cursor = (!cursor.is_empty())
+            .then(|| Uuid::parse_str(&cursor).map_err(|_| invalid()))
+            .transpose()?;
+        Ok((cursor, limit))
+    }
 }
 fn page(mut items: Vec<Value>, limit: i64, key: &str) -> Json<Value> {
     let next = if items.len() > limit as usize {
@@ -92,7 +100,7 @@ fn page(mut items: Vec<Value>, limit: i64, key: &str) -> Json<Value> {
 }
 fn machine(h: &auth::RequestAuth, s: &AppState) -> ApiResult<()> {
     let token = h.bearer();
-    if token == Some(s.access.console_token()) {
+    if token.is_some_and(|t| auth::secret_eq(t, s.access.console_token())) {
         h.browser_identity()?;
         return Ok(());
     }
@@ -103,7 +111,12 @@ fn machine(h: &auth::RequestAuth, s: &AppState) -> ApiResult<()> {
             "Dedicated console transport required",
         ));
     }
-    if !s.grants.iter().any(|g| Some(g.token.as_str()) == token) && h.machine().is_none() {
+    if !s
+        .grants
+        .iter()
+        .any(|g| token.is_some_and(|t| auth::secret_eq(&g.token, t)))
+        && h.machine().is_none()
+    {
         return Err(err(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
@@ -132,7 +145,7 @@ async fn projects(
         let ids: Vec<&str> = s
             .grants
             .iter()
-            .filter(|g| g.token == token && auth::rights_allow(&g.rights, "read"))
+            .filter(|g| auth::secret_eq(&g.token, token) && auth::rights_allow(&g.rights, "read"))
             .map(|g| g.project_id.as_str())
             .chain(machine)
             .collect();
@@ -148,8 +161,8 @@ async fn bundles(
 ) -> ApiResult<Json<Value>> {
     id(&project)?;
     let mut tx = auth::read_transaction(&s, &h, &project).await?;
-    let (cursor, limit) = p.bounds()?;
-    let rows=sqlx::query("SELECT id,name,created_at,origin,source_label,compatibility_target FROM bundles WHERE project_id=$1 AND id::text>$2 ORDER BY id::text LIMIT $3").bind(&project).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
+    let (cursor, limit) = p.uuid_bounds()?;
+    let rows=sqlx::query("SELECT id,name,created_at,origin,source_label,compatibility_target FROM bundles WHERE project_id=$1 AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT $3").bind(&project).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(page(rows.iter().map(|r|json!({"id":r.get::<Uuid,_>("id"),"name":r.get::<String,_>("name"),"workspaceId":project,"createdAt":r.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),"origin":r.get::<String,_>("origin"),"sourceLabel":r.get::<Option<String>,_>("source_label"),"compatibilityTarget":r.get::<String,_>("compatibility_target")})).collect(),limit,"id"))
 }
@@ -192,9 +205,13 @@ struct Login {
 async fn login(
     State(s): State<AppState>,
     h: auth::RequestAuth,
-    Json(v): Json<Login>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    if h.bearer() != Some(s.access.login_token()) {
+    let v: Login = crate::json_body(&h, &body)?;
+    if !h
+        .bearer()
+        .is_some_and(|t| auth::secret_eq(t, s.access.login_token()))
+    {
         return Err(err(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
@@ -269,7 +286,7 @@ async fn logout(State(s): State<AppState>, h: auth::RequestAuth) -> ApiResult<St
         &mut tx,
         "",
         browser.user_id,
-        &service(&h, &s),
+        "console",
         "/v1/auth/session/logout",
     )
     .await?;
@@ -284,11 +301,13 @@ struct NewProject {
 async fn create_project(
     State(s): State<AppState>,
     h: auth::RequestAuth,
-    Json(v): Json<NewProject>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
+    let v: NewProject = crate::json_body(&h, &body)?;
     machine(&h, &s)?;
     id(&v.id)?;
-    if v.name.trim().is_empty() || v.name.len() > 200 {
+    let name = v.name.trim();
+    if name.is_empty() || name.len() > 200 {
         return Err(invalid());
     }
     let browser = h.browser_identity()?;
@@ -297,7 +316,7 @@ async fn create_project(
     let inserted =
         sqlx::query("INSERT INTO projects(id,name) VALUES($1,$2) ON CONFLICT(id) DO NOTHING")
             .bind(&v.id)
-            .bind(&v.name)
+            .bind(name)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -314,16 +333,9 @@ async fn create_project(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    audit(
-        &mut tx,
-        &v.id,
-        browser.user_id,
-        &service(&h, &s),
-        "/v1/workspaces",
-    )
-    .await?;
+    audit(&mut tx, &v.id, browser.user_id, "console", "/v1/workspaces").await?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(json!({"id":v.id,"name":v.name,"role":"admin"})))
+    Ok(Json(json!({"id":v.id,"name":name,"role":"admin"})))
 }
 #[derive(Deserialize)]
 struct Membership {
@@ -333,8 +345,9 @@ async fn membership(
     State(s): State<AppState>,
     h: auth::RequestAuth,
     Path((project, user)): Path<(String, String)>,
-    Json(v): Json<Membership>,
+    body: Bytes,
 ) -> ApiResult<StatusCode> {
+    let v: Membership = crate::json_body(&h, &body)?;
     if !matches!(v.role.as_str(), "viewer" | "editor" | "admin") {
         return Err(invalid());
     }
@@ -407,14 +420,6 @@ async fn change_membership(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn service(h: &auth::RequestAuth, s: &AppState) -> String {
-    let token = h.bearer();
-    s.grants
-        .iter()
-        .find(|g| Some(g.token.as_str()) == token)
-        .map(|g| g.principal_id.clone())
-        .unwrap_or_else(|| "console".into())
-}
 // `path` is the audited operation key: the canonical route
 // (`/v1/workspaces/...`).
 pub(crate) async fn audit(
@@ -424,8 +429,16 @@ pub(crate) async fn audit(
     service: &str,
     path: &str,
 ) -> ApiResult<()> {
-    sqlx::query("INSERT INTO mutation_audit(project_id,actor_user_id,service_principal,principal_id,path,operation_key) VALUES($1,$2,$3,$4,$5,$6)").bind(project).bind(user).bind(service).bind(format!("user:{user}")).bind(path).bind(Uuid::new_v4().to_string()).execute(&mut **tx).await.map_err(db)?;
-    Ok(())
+    crate::commands::write_audit(
+        tx,
+        project,
+        Some(user),
+        service,
+        &format!("user:{user}"),
+        path,
+        &Uuid::new_v4().to_string(),
+    )
+    .await
 }
 
 async fn memberships(
@@ -440,12 +453,9 @@ async fn memberships(
         denied_message: "Browser admin required",
     };
     auth::authorize_request(&h, &s, &project, policy)?;
-    let (cursor, limit) = p.bounds()?;
-    if !cursor.is_empty() && Uuid::parse_str(&cursor).is_err() {
-        return Err(invalid());
-    }
+    let (cursor, limit) = p.uuid_bounds()?;
     let (mut tx, _) = auth::open_transaction(&s, &h, &project, policy).await?;
-    let rows = sqlx::query("SELECT u.id,u.issuer,u.subject,u.display_name,m.role FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND u.id::text>$2 ORDER BY u.id::text LIMIT $3 FOR SHARE OF m")
+    let rows = sqlx::query("SELECT u.id,u.issuer,u.subject,u.display_name,m.role FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND ($2::uuid IS NULL OR m.user_id>$2) ORDER BY m.user_id LIMIT $3 FOR SHARE OF m")
         .bind(&project).bind(cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
     let items = rows.iter().map(|r| with_display_name(json!({"id":r.get::<Uuid,_>("id"),"issuer":r.get::<String,_>("issuer"),"subject":r.get::<String,_>("subject"),"role":r.get::<String,_>("role")}),r.get("display_name"))).collect();
     tx.commit().await.map_err(db)?;
@@ -518,8 +528,9 @@ struct Adoption {
 async fn adopt_workspace(
     State(s): State<AppState>,
     h: auth::RequestAuth,
-    Json(v): Json<Adoption>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
+    let v: Adoption = crate::json_body(&h, &body)?;
     machine(&h, &s)?;
     let browser = h.browser_identity()?;
     let (user, session) = (browser.user_id, browser.session_id);

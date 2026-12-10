@@ -12,7 +12,7 @@ import uuid
 import weakref
 
 from .errors import UsageError
-from .types import VerifiedVersion
+from .types import DeliveryReceiptRequest, VerifiedVersion
 
 ReceiptStage = Literal["resolved", "downloaded", "verified", "prepared", "started"]
 ReceiptSource = Literal["network", "cache", "offline"]
@@ -30,13 +30,13 @@ _BINDINGS: dict[int, tuple[weakref.ref[Any], Any]] = {}
 
 class ReceiptClient(Protocol):
     def report_delivery_receipt(
-        self, workspace_id: str, connection_id: str, receipt: dict[str, Any]
+        self, workspace_id: str, connection_id: str, receipt: DeliveryReceiptRequest
     ) -> Any: ...
 
 
 class DeliveryBinding(Protocol):
     def report_prepared(self) -> None: ...
-    def report_started(self) -> dict[str, Any] | None: ...
+    def report_started(self) -> DeliveryReceiptRequest | None: ...
 
 
 def _drop_delivery_binding(key: int, ref: weakref.ref[Any]) -> None:
@@ -52,7 +52,11 @@ def register_delivery_binding(version: VerifiedVersion, binding: Any) -> Verifie
         version if isinstance(version, _WeakRefDict) else _WeakRefDict(version)  # type: ignore[assignment]
     )
     key = id(tracked)
-    ref = weakref.ref(tracked, lambda dead, k=key: _drop_delivery_binding(k, dead))
+
+    def _on_finalize(dead: weakref.ref[Any], k: int = key) -> None:
+        _drop_delivery_binding(k, dead)
+
+    ref = weakref.ref(tracked, _on_finalize)
     with _BINDINGS_LOCK:
         _BINDINGS[key] = (ref, binding)
     return tracked
@@ -84,11 +88,12 @@ class DeliveryReporter:
     connection_id: str
     max_queue: int
     clock: Callable[[], float]
-    _ready: deque[tuple[float, dict[str, Any]]]
-    _failed: deque[tuple[float, dict[str, Any]]]
+    _ready: deque[tuple[float, DeliveryReceiptRequest]]
+    _failed: deque[tuple[float, DeliveryReceiptRequest]]
     _condition: Condition
     _worker: Thread | None
     _active: bool
+    _active_id: str | None
     _closed: bool
 
     def __init__(
@@ -108,6 +113,7 @@ class DeliveryReporter:
         self._condition = Condition()
         self._worker = None
         self._active = False
+        self._active_id = None
         self._closed = False
 
     def bind(
@@ -141,11 +147,18 @@ class DeliveryReporter:
             self._worker.start()
         self._condition.notify_all()
 
-    def _enqueue(self, receipt: dict[str, Any]) -> bool:
+    def _enqueue(self, receipt: DeliveryReceiptRequest) -> bool:
         with self._condition:
             if self._closed:
                 return False
             self._expire()
+            event_id = receipt.get("eventId")
+            if event_id is not None and (
+                event_id == self._active_id
+                or any(r.get("eventId") == event_id for _, r in self._ready)
+                or any(r.get("eventId") == event_id for _, r in self._failed)
+            ):
+                return False
             if len(self._ready) + len(self._failed) + int(self._active) >= self.max_queue:
                 return False
             self._ready.append((self.clock(), receipt.copy()))
@@ -160,6 +173,7 @@ class DeliveryReporter:
                     return
                 created, receipt = self._ready.popleft()
                 self._active = True
+                self._active_id = receipt.get("eventId")
             failed = False
             try:
                 if self.clock() - created < 86400:
@@ -171,6 +185,7 @@ class DeliveryReporter:
                     # Only explicit flush retries failures. Fresh arrivals still drain.
                     self._failed.append((created, receipt))
                 self._active = False
+                self._active_id = None
                 self._condition.notify_all()
 
     def flush(self) -> bool:
@@ -233,8 +248,8 @@ class BoundDeliveryReporter:
     source: ReceiptSource
     _start_lock: Lock
     _started: bool
-    _started_receipt: dict[str, Any] | None
-    _refused_start: dict[str, Any] | None
+    _started_receipt: DeliveryReceiptRequest | None
+    _refused_start: DeliveryReceiptRequest | None
 
     def __init__(
         self,
@@ -243,10 +258,20 @@ class BoundDeliveryReporter:
         version: VerifiedVersion | dict[str, Any],
         source: ReceiptSource,
     ) -> None:
+        copied = dict(version)
+        if isinstance(copied.get("version"), dict):
+            copied["version"] = dict(copied["version"])
+        if isinstance(copied.get("resolution"), dict):
+            res = dict(copied["resolution"])
+            if isinstance(res.get("version"), dict):
+                res["version"] = dict(res["version"])
+            copied["resolution"] = res
+        if isinstance(copied.get("connection"), dict):
+            copied["connection"] = dict(copied["connection"])
         self.reporter, self.bundle_id, self.version, self.source = (
             reporter,
             bundle_id,
-            dict(version),
+            copied,
             source,
         )
         self._start_lock = Lock()
@@ -254,7 +279,7 @@ class BoundDeliveryReporter:
         self._started_receipt = None
         self._refused_start = None
 
-    def _make_receipt(self, stage: ReceiptStage) -> dict[str, Any]:
+    def _make_receipt(self, stage: ReceiptStage) -> DeliveryReceiptRequest:
         if stage not in ("resolved", "downloaded", "verified", "prepared", "started"):
             raise UsageError("invalid receipt stage")
         resolution = self.version.get("resolution")
@@ -263,7 +288,7 @@ class BoundDeliveryReporter:
         ):
             raise UsageError("impossible receipt stage/source")
         r = self.reporter
-        receipt: dict[str, Any] = {
+        receipt: DeliveryReceiptRequest = {
             "eventId": str(uuid.uuid4()),
             "connectionId": r.connection_id,
             "workspaceId": r.workspace_id,
@@ -275,15 +300,13 @@ class BoundDeliveryReporter:
             "source": self.source,
         }
         if isinstance(resolution, dict):
-            receipt.update(
-                channel=resolution["channel"],
-                revision=resolution["revision"],
-                resolvedAt=_timestamp(self.version["resolvedAt"] / 1000),
-                stale=self.version["stale"],
-            )
+            receipt["channel"] = resolution["channel"]
+            receipt["revision"] = resolution["revision"]
+            receipt["resolvedAt"] = _timestamp(self.version["resolvedAt"] / 1000)
+            receipt["stale"] = self.version["stale"]
         return receipt
 
-    def report(self, stage: ReceiptStage) -> dict[str, Any] | None:
+    def report(self, stage: ReceiptStage) -> DeliveryReceiptRequest | None:
         try:
             receipt = self._make_receipt(stage)
             return receipt if self.reporter._enqueue(receipt) else None
@@ -295,10 +318,10 @@ class BoundDeliveryReporter:
     def report_prepared(self) -> None:
         self.report("prepared")
 
-    def report_started(self) -> dict[str, Any] | None:
+    def report_started(self) -> DeliveryReceiptRequest | None:
         return self.report("started")
 
-    def report_started_once(self) -> dict[str, Any] | None:
+    def report_started_once(self) -> DeliveryReceiptRequest | None:
         """Queue this delivery's ``started`` receipt once, retrying with the original identity if refused."""
         with self._start_lock:
             if self._started:

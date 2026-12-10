@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Acclimate content service",
-    "version": "0.1.0",
+    "version": "0.3.0",
     "description": "The HTTP contract for Acclimate workspaces, access, immutable bundle versions, channel releases, delivery connections and learning loops."
   },
   "security": [
@@ -131,19 +131,88 @@
       },
       "get": {
         "operationId": "listBundles",
+        "description": "List bundles in a workspace, ordered by bundle ID.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
             }
           }
         ],
         "responses": {
-          "default": {
-            "description": "Service response"
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workspaceId, cursor, or limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Workspace right denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -180,6 +249,16 @@
               "maxLength": 128
             },
             "description": "Replay same key and exact request bytes within 24h. Different bytes conflict."
+          },
+          {
+            "name": "X-Acclimate-Durable-Operation",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["true"]
+            },
+            "description": "Retain the audited command outcome. Matching closed fences apply to marked and unmarked retries."
           }
         ],
         "responses": {
@@ -1230,7 +1309,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/ConnectionObservationList"
                 }
               }
             }
@@ -1990,177 +2069,799 @@
     },
     "/v1/workspaces": {
       "get": {
-        "summary": "GET /v1/workspaces",
+        "operationId": "listWorkspaces",
+        "description": "List workspaces accessible to the caller (browser session memberships or machine grant workspaces).",
+        "parameters": [
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required when authenticating with the console transport credential."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ],
         "responses": {
-          "default": {
-            "description": "Service response"
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor or limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated or invalid console transport.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       },
       "post": {
-        "summary": "POST /v1/workspaces",
+        "operationId": "createWorkspace",
+        "description": "Create a workspace and add the signing-in operator as its initial administrator.",
+        "parameters": [
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWorkspaceRequest"
+              }
+            }
+          }
+        },
         "responses": {
-          "default": {
-            "description": "Service response"
+          "200": {
+            "description": "Workspace created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workspace ID, name, or JSON body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator identity required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Workspace ID is already registered (`workspace_exists`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected Content-Type: application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
     },
-    "/v1/workspaces/{workspaceId}/bundles/{bundle}/channels": {
+    "/v1/workspaces/{workspaceId}/bundles/{bundleId}/channels": {
       "get": {
-        "summary": "GET /v1/workspaces/{workspaceId}/bundles/{bundle}/channels",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "listChannels",
+        "description": "List channels for a bundle, ordered by channel name.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "bundleId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
               "type": "string"
             }
           },
           {
-            "name": "bundle",
-            "in": "path",
-            "required": true,
+            "name": "limit",
+            "in": "query",
+            "required": false,
             "schema": {
-              "type": "string"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
             }
           }
-        ]
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workspaceId, bundleId, cursor, or limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Workspace right denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
-    "/v1/workspaces/{workspaceId}/memberships/{user}": {
+    "/v1/workspaces/{workspaceId}/memberships/{userId}": {
       "put": {
-        "summary": "PUT /v1/workspaces/{workspaceId}/memberships/{user}",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "setWorkspaceMembership",
+        "description": "Add or update a verified user's workspace membership role. Requires a browser administrator session.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           {
-            "name": "user",
+            "name": "userId",
             "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
             "required": true,
             "schema": {
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["role"],
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "enum": ["viewer", "editor", "admin"]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Membership updated."
+          },
+          "400": {
+            "description": "Invalid workspaceId, userId, role, or JSON body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser administrator required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot demote the final workspace administrator (`last_admin`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected Content-Type: application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       },
       "delete": {
-        "summary": "DELETE /v1/workspaces/{workspaceId}/memberships/{user}",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "removeWorkspaceMembership",
+        "description": "Remove a user's workspace membership. Requires a browser administrator session.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           {
-            "name": "user",
+            "name": "userId",
             "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
             "required": true,
             "schema": {
               "type": "string"
             }
           }
-        ]
+        ],
+        "responses": {
+          "204": {
+            "description": "Membership removed."
+          },
+          "400": {
+            "description": "Invalid workspaceId or userId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser administrator required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot remove the final workspace administrator (`last_admin`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/workspaces/{workspaceId}/bundle-setups": {
       "post": {
-        "summary": "POST /v1/workspaces/{workspaceId}/bundle-setups",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "createBundleSetup",
+        "description": "Create a bundle, its initial version, and its initial channel release in one durable operation.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "Replay same key and exact request bytes. Retained durably for operation recovery."
+          },
+          {
+            "name": "X-Acclimate-Durable-Operation",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["true"]
+            },
+            "description": "Optional; bundle setups always retain the audited command outcome even without this header."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BundleSetupRequest"
+              }
             }
           }
-        ]
+        },
+        "responses": {
+          "201": {
+            "description": "Bundle, version, and initial release created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleSetup"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid content, compatibility issue, or invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Workspace write and promote rights denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Mutation-key conflict or closed operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Payload or request exceeds size limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/workspaces/{workspaceId}/invitations": {
       "get": {
-        "summary": "GET /v1/workspaces/{workspaceId}/invitations",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "listWorkspaceInvitations",
+        "description": "List up to 200 pending workspace invitations, newest first, and report whether email delivery is configured.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
+            "required": true,
+            "schema": {
               "type": "string"
             }
           }
-        ]
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceInvitationList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workspaceId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser administrator required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       },
       "post": {
-        "summary": "POST /v1/workspaces/{workspaceId}/invitations",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "createWorkspaceInvitation",
+        "description": "Create or idempotently return a pending workspace invitation by email and role.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
+            "required": true,
+            "schema": {
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceInvitationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pending invitation created or matched.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceInvitation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid email, role, or request body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser administrator required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Recipient is already a member (`already_member`), invitation exists with another role (`invitation_exists`), or pending invitation limit reached (`invitation_limit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected Content-Type: application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Email invitations are not configured (`email_unavailable`) or database unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/workspaces/{workspaceId}/invitations/{invite}/resend": {
       "post": {
-        "summary": "POST /v1/workspaces/{workspaceId}/invitations/{invite}/resend",
-        "responses": {
-          "default": {
-            "description": "Service response"
-          }
-        },
+        "operationId": "resendWorkspaceInvitation",
+        "description": "Re-queue email delivery for a pending workspace invitation and extend its expiry.",
         "parameters": [
           {
             "name": "workspaceId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           {
@@ -2168,10 +2869,81 @@
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-Acclimate-Session",
+            "in": "header",
+            "required": true,
+            "schema": {
               "type": "string"
             }
           }
-        ]
+        ],
+        "responses": {
+          "200": {
+            "description": "Invitation re-queued for delivery.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceInvitation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid workspaceId or invitation UUID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or browser session invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser administrator required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Invitation cannot be resent yet or is no longer pending (`resend_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Email invitations are not configured (`email_unavailable`) or database unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/workspaces/{workspaceId}/machine-tokens": {
@@ -2213,7 +2985,7 @@
       },
       "post": {
         "operationId": "issueMachineToken",
-        "description": "Issue an expiring machine token. The secret is returned once and stored only as a SHA-256 digest. Its principal is `machine:{name}`. Requires a browser session for a workspace administrator; machine tokens cannot manage tokens.",
+        "description": "Issue an expiring machine token. The secret is returned once and stored only as a SHA-256 digest. Its principal is `machine:{name}`. Requires a browser session for a workspace administrator; machine tokens cannot manage tokens. Returns `409 machine_token_limit` when 100 active tokens already exist.",
         "parameters": [
           {
             "name": "workspaceId",
@@ -2245,6 +3017,16 @@
               }
             }
           },
+          "409": {
+            "description": "Workspace active machine token limit reached (`machine_token_limit`, max 100 active tokens).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Scoped authorization/validation/conflict failure",
             "content": {
@@ -2261,7 +3043,7 @@
     "/v1/workspaces/{workspaceId}/machine-tokens/{tokenId}/rotate": {
       "post": {
         "operationId": "rotateMachineToken",
-        "description": "Issue a successor with the same principal and rights. With `overlapSeconds` 0 the old token is revoked; otherwise its expiry is shortened to the overlap. Only an active token can be rotated (`machine_token_inactive`). Requires a browser session for a workspace administrator; machine tokens cannot manage tokens.",
+        "description": "Issue a successor with the same principal and rights. With `overlapSeconds` 0 the old token is revoked; otherwise its expiry is shortened to the overlap. Only an active token can be rotated (`machine_token_inactive`), and rotation fails with `machine_token_limit` when 100 active tokens already exist. Requires a browser session for a workspace administrator; machine tokens cannot manage tokens.",
         "parameters": [
           {
             "name": "workspaceId",
@@ -2297,6 +3079,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/IssuedMachineToken"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Token is revoked or expired (`machine_token_inactive`), or the workspace active token limit was reached (`machine_token_limit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -2540,8 +3332,15 @@
               }
             }
           },
-          "422": {
-            "description": "Invalid JSON fields"
+          "415": {
+            "description": "Expected Content-Type: application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           },
           "503": {
             "description": "Database unavailable",
@@ -2821,8 +3620,15 @@
               }
             }
           },
-          "422": {
-            "description": "Invalid JSON fields"
+          "415": {
+            "description": "Expected Content-Type: application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           },
           "503": {
             "description": "Database unavailable",
@@ -6551,27 +7357,27 @@
             "description": "Your ID for this event. Resend the same ID to retry."
           },
           "connectionId": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "uuid",
-            "description": "Optional. Taken from the path when omitted, and must match it when sent."
+            "description": "Optional. Taken from the path when omitted or null, and must match it when sent."
           },
           "workspaceId": {
-            "type": "string",
-            "description": "Optional. Taken from the path when omitted, and must match it when sent."
+            "type": ["string", "null"],
+            "description": "Optional. Taken from the path when omitted or null, and must match it when sent."
           },
           "bundleId": {
-            "type": "string",
+            "type": ["string", "null"],
             "format": "uuid",
-            "description": "Optional. The connection's bundle when omitted, and must be it when sent."
+            "description": "Optional. The connection's bundle when omitted or null, and must be it when sent."
           },
           "versionId": {
             "type": "string",
             "format": "uuid"
           },
           "digest": {
-            "type": "string",
+            "type": ["string", "null"],
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "Optional. The version's digest when omitted. The version and digest must have been released on the connection's channel."
+            "description": "Optional. The version's digest when omitted or null. The version and digest must have been released on the connection's channel."
           },
           "stage": {
             "enum": ["resolved", "downloaded", "verified", "prepared", "started"]
@@ -6764,6 +7570,9 @@
           "subject": {
             "type": "string"
           },
+          "displayName": {
+            "type": "string"
+          },
           "role": {
             "enum": ["viewer", "editor", "admin"]
           }
@@ -6781,6 +7590,9 @@
             "type": "string"
           },
           "subject": {
+            "type": "string"
+          },
+          "displayName": {
             "type": "string"
           },
           "role": {
@@ -6810,7 +7622,7 @@
         "additionalProperties": false,
         "properties": {
           "operationPath": {
-            "type": "string"
+            "type": ["string", "null"]
           }
         },
         "required": []
@@ -6950,7 +7762,7 @@
             "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
           },
           "rights": {
-            "type": "array",
+            "type": ["array", "null"],
             "items": {
               "$ref": "#/components/schemas/MachineTokenRight"
             },
@@ -6960,13 +7772,13 @@
             "maxItems": 3
           },
           "expiresInDays": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "minimum": 1,
             "maximum": 365,
             "default": 90
           },
           "reason": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 1024
           }
@@ -6977,19 +7789,19 @@
         "additionalProperties": false,
         "properties": {
           "overlapSeconds": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "minimum": 0,
             "maximum": 604800,
             "default": 0
           },
           "expiresInDays": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "minimum": 1,
             "maximum": 365,
             "default": 90
           },
           "reason": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 1024
           }
@@ -7088,6 +7900,263 @@
           }
         },
         "required": ["id", "email", "role", "status", "deliveryStatus", "expiresAt", "sentAt"]
+      },
+      "WorkspaceInvitationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "role"],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "role": {
+            "type": "string",
+            "enum": ["viewer", "editor", "admin"]
+          }
+        }
+      },
+      "WorkspaceInvitationList": {
+        "type": "object",
+        "required": ["available", "items"],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceInvitation"
+            }
+          }
+        }
+      },
+      "Workspace": {
+        "type": "object",
+        "required": ["id", "name", "role"],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateWorkspaceRequest": {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "WorkspaceList": {
+        "type": "object",
+        "required": ["items", "nextCursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Workspace"
+            }
+          },
+          "nextCursor": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "BundleList": {
+        "type": "object",
+        "required": ["items", "nextCursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bundle"
+            }
+          },
+          "nextCursor": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "Channel": {
+        "type": "object",
+        "required": ["name", "revision", "versionId"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "versionId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "ChannelList": {
+        "type": "object",
+        "required": ["items", "nextCursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          },
+          "nextCursor": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "BundleSetupRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "origin", "channel", "payload", "reason"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "compatibilityTarget": {
+            "$ref": "#/components/schemas/CompatibilityTarget"
+          },
+          "origin": {
+            "type": "string",
+            "enum": ["created", "example", "imported"]
+          },
+          "sourceLabel": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BundlePayload"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "BundleSetup": {
+        "type": "object",
+        "required": ["bundle", "version", "resolution", "promotion"],
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/Bundle"
+          },
+          "version": {
+            "$ref": "#/components/schemas/VersionMetadata"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/ChannelResolution"
+          },
+          "promotion": {
+            "$ref": "#/components/schemas/Promotion"
+          }
+        }
+      },
+      "ConnectionLatestObservation": {
+        "type": "object",
+        "required": ["eventId", "stage", "versionId", "digest", "occurredAt", "receivedAt"],
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "stage": {
+            "type": "string",
+            "enum": ["resolved", "downloaded", "verified", "prepared", "started"]
+          },
+          "versionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "receivedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ConnectionObservation": {
+        "type": "object",
+        "required": ["id", "displayName", "bundleId", "channel", "enabled", "latestObservation"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "bundleId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "latestObservation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionLatestObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ConnectionObservationList": {
+        "type": "object",
+        "required": ["items", "nextCursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionObservation"
+            }
+          },
+          "nextCursor": {
+            "type": ["string", "null"],
+            "format": "uuid"
+          }
+        }
       },
       "LearningSetting": {
         "type": "object",

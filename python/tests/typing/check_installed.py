@@ -44,7 +44,7 @@ for name, value in vars(types).items():
         assert name in acclimate.__all__, name
 for helper in ("Literal", "NotRequired", "TypedDict"):
     assert not hasattr(acclimate, helper), helper
-for name in ("FileKind", "CompatibilityTarget", "Operation"):
+for name in ("FileKind", "CompatibilityTarget", "Operation", "LearningLoopStatus", "LearningEvaluationStatus"):
     assert getattr(acclimate, name) is getattr(types, name), name
 hints = get_type_hints(AcclimateClient.create_release)
 assert hints["request"] is CreateReleaseRequest and hints["return"] is Release

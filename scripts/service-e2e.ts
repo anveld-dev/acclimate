@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, rm, realpath } from 'node:fs/promises';
 import os from 'node:os';
@@ -98,6 +98,46 @@ async function fetchError(url: string, tokenValue: string, method = 'GET', body?
   });
   return { status: r.status, body: await r.json().catch(() => null) };
 }
+function buildProductionEnv({
+  databaseUrl: dbUrl,
+  bind,
+  auth: authJson,
+  loginToken = randomUUID() + randomUUID(),
+  consoleToken = randomUUID() + randomUUID(),
+  issuer = 'https://identity.example.invalid',
+  baseEnv = process.env,
+}: {
+  databaseUrl: string;
+  bind: string;
+  auth: string;
+  loginToken?: string;
+  consoleToken?: string;
+  issuer?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (
+      value !== undefined &&
+      !key.startsWith('ACCLIMATE_') &&
+      !key.startsWith('CONSOLE_') &&
+      !key.endsWith('DATABASE_URL')
+    ) {
+      env[key] = value;
+    }
+  }
+  return {
+    ...env,
+    DATABASE_URL: dbUrl,
+    ACCLIMATE_BIND: bind,
+    ACCLIMATE_INTERNAL_BIND: '127.0.0.1:0',
+    ACCLIMATE_AUTH: authJson,
+    ACCLIMATE_LOGIN_TOKEN: loginToken,
+    ACCLIMATE_CONSOLE_TOKEN: consoleToken,
+    ACCLIMATE_OIDC_ISSUER: issuer,
+    ACCLIMATE_OPERATORS: JSON.stringify([{ issuer, subject: 'operator' }]),
+  };
+}
 try {
   const servicePort = await new Promise<number>((resolve, reject) => {
     const s = createServer();
@@ -108,33 +148,14 @@ try {
     s.on('error', reject);
   });
   // Share the private production fixture contract; machine grants keep their exact rights.
-  const productionEnv = JSON.parse(
-    execFileSync(
-      process.env.ACCLIMATE_TEST_PYTHON || 'python3',
-      ['-m', 'scripts.testing.production'],
-      {
-        cwd: root,
-        input: JSON.stringify({
-          database_url: databaseUrl,
-          bind: `127.0.0.1:${servicePort}`,
-          project,
-          tokens: { operator: token },
-          login_token: randomUUID() + randomUUID(),
-          console_token: randomUUID() + randomUUID(),
-          base_env: process.env,
-        }),
-        encoding: 'utf8',
-      },
-    ),
-  ) as NodeJS.ProcessEnv;
+  const productionEnv = buildProductionEnv({
+    databaseUrl,
+    bind: `127.0.0.1:${servicePort}`,
+    auth,
+  });
   service = spawn(binary, [], {
     cwd: root,
-    env: {
-      ...productionEnv,
-      ACCLIMATE_BIND: `127.0.0.1:${servicePort}`,
-      DATABASE_URL: databaseUrl,
-      ACCLIMATE_AUTH: auth,
-    },
+    env: productionEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   service.stdout?.on('data', (b) => {
@@ -334,12 +355,7 @@ try {
   );
   service = spawn(binary, [], {
     cwd: root,
-    env: {
-      ...productionEnv,
-      ACCLIMATE_BIND: `127.0.0.1:${servicePort}`,
-      DATABASE_URL: databaseUrl,
-      ACCLIMATE_AUTH: auth,
-    },
+    env: productionEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   service.stdout?.on('data', (b) => {

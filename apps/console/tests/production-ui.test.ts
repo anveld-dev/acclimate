@@ -20,6 +20,7 @@ import {
 } from '../src/lib/workspace-adoption';
 import type { AccessState } from '../src/server/access-core';
 import type { ConsoleState } from '../src/server/channel';
+import { parseHtml } from './html-query';
 
 const identity = {
   userId: 'user-one',
@@ -46,38 +47,41 @@ function markup(element: ReturnType<typeof createElement>) {
 }
 
 test('uninvited verified users get email invitation guidance without bootstrap controls', () => {
-  const html = markup(createElement(WorkspaceCreate, { access: access() }));
-  assert.match(html, /You don&#x27;t have a workspace yet/);
-  assert.match(html, /workspace administrator/);
-  assert.match(html, /invite your sign-in email/);
-  assert.doesNotMatch(html, />Copy ID</);
-  assert.doesNotMatch(html, /Create a workspace|Adopt an existing workspace|local|hosted/i);
+  const doc = parseHtml(markup(createElement(WorkspaceCreate, { access: access() })));
+  const text = doc.text();
+  assert.ok(text.includes("You don't have a workspace yet"));
+  assert.ok(text.includes('workspace administrator'));
+  assert.ok(text.includes('invite your sign-in email'));
+  assert.equal(doc.byTag('button').some((b) => b.text() === 'Copy ID'), false);
+  assert.doesNotMatch(text, /Create a workspace|Adopt an existing workspace|local|hosted/i);
 });
 
 test('anonymous account access offers sign-in and membership administrators do not gain operator controls', () => {
   const anonymous = { ok: false, identity: null, projects: [], message: 'Sign in' } as AccessState;
-  const anonymousHtml = markup(createElement(AccountMenu, { access: anonymous }));
-  assert.match(anonymousHtml, /href="\/auth\/login"/);
-  assert.match(anonymousHtml, /aria-label="Sign in"/);
-  assert.equal(anonymousHtml.replace(/<[^>]*>/g, ''), 'Sign in');
+  const anonymousDoc = parseHtml(markup(createElement(AccountMenu, { access: anonymous })));
+  const signInLink = anonymousDoc.byTag('a').find((a) => a.attr('href') === '/auth/login');
+  assert.ok(signInLink);
+  assert.equal(signInLink.attr('aria-label'), 'Sign in');
+  assert.equal(anonymousDoc.text(), 'Sign in');
   const member = {
     ...access(),
     projects: [{ id: 'owned', name: 'Owned', role: 'admin' }],
   } as AccessState;
   assert.equal(markup(createElement(WorkspaceCreate, { access: member })), '');
-  const html = markup(createElement(AccountMenu, { access: member }));
-  assert.match(html, /Account/);
-  assert.doesNotMatch(html, /Local operator|Sign in/);
+  const memberText = parseHtml(markup(createElement(AccountMenu, { access: member }))).text();
+  assert.ok(memberText.includes('Account'));
+  assert.doesNotMatch(memberText, /Local operator|Sign in/);
 });
 
 test('only separate operator capability reveals creation and explicit adoption', () => {
-  const html = markup(createElement(WorkspaceCreate, { access: access(true) }));
-  assert.match(html, /Create a workspace/);
-  assert.match(html, /Adopt an existing workspace/);
-  assert.match(html, /Workspace ID to adopt/);
-  assert.match(html, /Reason for adoption/);
-  assert.match(html, /Review adoption/);
-  assert.doesNotMatch(html, />Adopt workspace</);
+  const doc = parseHtml(markup(createElement(WorkspaceCreate, { access: access(true) })));
+  const text = doc.text();
+  assert.ok(text.includes('Create a workspace'));
+  assert.ok(text.includes('Adopt an existing workspace'));
+  assert.ok(text.includes('Workspace ID to adopt'));
+  assert.ok(text.includes('Reason for adoption'));
+  assert.ok(text.includes('Review adoption'));
+  assert.equal(doc.byTag('button').some((b) => b.text() === 'Adopt workspace'), false);
   assert.equal(markup(createElement(WorkspaceAdopt, { access: access() })), '');
   assert.equal(
     markup(
@@ -127,14 +131,23 @@ test('app setup publishes the configured public API URL and scopes administratio
     serviceUrl: 'http://private-api:3000',
   } as unknown as Extract<ConsoleState, { status: 'ready' }>;
   for (const role of ['viewer', 'editor', 'operator', undefined]) {
-    const html = markup(createElement(SdkSetup, { state, role }));
-    assert.match(html, /https:\/\/api.example.com/);
-    assert.match(html, /Copy API URL/);
-    assert.doesNotMatch(html, /private-api|Manage app credentials/);
+    const doc = parseHtml(markup(createElement(SdkSetup, { state, role })));
+    const text = doc.text();
+    assert.ok(text.includes('https://api.example.com'));
+    assert.ok(text.includes('Copy API URL'));
+    assert.equal(text.includes('private-api'), false);
+    assert.equal(text.includes('Manage app credentials'), false);
+    assert.equal(
+      doc.findAll((el) => Object.values(el.attrs).some((val) => val.includes('private-api')))
+        .length,
+      0,
+    );
   }
-  const admin = markup(createElement(SdkSetup, { state, role: 'admin' }));
-  assert.match(admin, /href="\/w\/workspace\/connections\?bundleId=bundle&amp;channel=stable"/);
-  assert.match(admin, /href="\/w\/workspace\/delivery"/);
-  assert.match(admin, /Connect your agent/);
-  assert.doesNotMatch(admin, /Compare a change|\/bundle\/changes/);
+  const adminDoc = parseHtml(markup(createElement(SdkSetup, { state, role: 'admin' })));
+  const links = adminDoc.byTag('a').map((a) => a.attr('href'));
+  assert.ok(links.includes('/w/workspace/connections?bundleId=bundle&channel=stable'));
+  assert.ok(links.includes('/w/workspace/delivery'));
+  assert.ok(adminDoc.text().includes('Connect your agent'));
+  assert.equal(adminDoc.text().includes('Compare a change'), false);
+  assert.equal(links.some((href) => href?.includes('/bundle/changes')), false);
 });

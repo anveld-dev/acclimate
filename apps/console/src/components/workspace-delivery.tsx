@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { useRouter } from '@tanstack/react-router';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronRight, Radio, RefreshCw } from 'lucide-react';
+import { ConsoleLink } from './console-link';
 import { Button } from './ui/button';
 import { PageTitle } from './shared';
 import { WorkspaceEmptyState } from './workspace-empty-state';
@@ -20,22 +20,35 @@ export function WorkspaceDelivery({
   canManage?: boolean;
   initial: DeliveryObservationsResult;
 }) {
-  const router = useRouter({ warn: false });
   const [result, setResult] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
+  const scopeVersionRef = useRef(0);
+  const requestSequenceRef = useRef(0);
   useEffect(() => {
+    scopeVersionRef.current += 1;
     setResult(initial);
     setError('');
+    setBusy(false);
   }, [initial, workspaceId]);
+  useEffect(
+    () => () => {
+      scopeVersionRef.current += 1;
+    },
+    [],
+  );
   async function load(cursor?: string) {
+    if (busy) return;
+    const scopeVersion = scopeVersionRef.current;
+    const sequence = ++requestSequenceRef.current;
     setBusy(true);
     setError('');
     try {
       const next = await readDeliveryObservations({
         data: { workspaceId, cursor, connectionId: cursor ? undefined : initialAppId },
       });
+      if (scopeVersion !== scopeVersionRef.current || sequence !== requestSequenceRef.current) return;
       setResult((previous) => {
         if (!cursor || !previous.ok || !next.ok || previous.workspaceId !== next.workspaceId)
           return next;
@@ -45,9 +58,13 @@ export function WorkspaceDelivery({
       });
       if (!cursor) setRefresh((value) => value + 1);
     } catch {
-      setError('Delivery observations could not be refreshed. Current delivery is unknown.');
+      if (scopeVersion === scopeVersionRef.current && sequence === requestSequenceRef.current) {
+        setError('Delivery observations could not be refreshed. Current delivery is unknown.');
+      }
     } finally {
-      setBusy(false);
+      if (scopeVersion === scopeVersionRef.current && sequence === requestSequenceRef.current) {
+        setBusy(false);
+      }
     }
   }
   const apps = result.ok ? result.page.items : [];
@@ -68,7 +85,7 @@ export function WorkspaceDelivery({
         description="Compare the version an app reported with its current channel release."
         actions={
           <Button type="button" variant="outline" onClick={() => void load()} disabled={busy}>
-            <RefreshCw />
+            <RefreshCw aria-hidden="true" />
             {busy ? 'Loading observations…' : 'Refresh observations'}
           </Button>
         }
@@ -92,10 +109,10 @@ export function WorkspaceDelivery({
           }
           actions={
             <Button asChild variant={canManage ? 'default' : 'outline'}>
-              <a href={workspaceHref(workspaceId, canManage ? 'connections' : 'bundles')}>
+              <ConsoleLink href={workspaceHref(workspaceId, canManage ? 'connections' : 'bundles')}>
                 {canManage ? 'Set up a connection' : 'Browse bundles'}
                 <ArrowRight aria-hidden="true" />
-              </a>
+              </ConsoleLink>
             </Button>
           }
         />
@@ -111,23 +128,10 @@ export function WorkspaceDelivery({
                   const href = home + '?connection=' + encodeURIComponent(app.id) + '#delivery-app';
                   return (
                     <li key={app.id}>
-                      <a
+                      <ConsoleLink
                         className="delivery-app-select"
                         href={href}
                         aria-current={selected?.id === app.id ? 'true' : undefined}
-                        onClick={(e) => {
-                          if (
-                            !router ||
-                            e.ctrlKey ||
-                            e.metaKey ||
-                            e.shiftKey ||
-                            e.altKey ||
-                            e.button !== 0
-                          )
-                            return;
-                          e.preventDefault();
-                          void router.navigate({ href });
-                        }}
                       >
                         <Radio size={15} aria-hidden="true" />
                         <span>
@@ -140,7 +144,7 @@ export function WorkspaceDelivery({
                           </small>
                         </span>
                         <ChevronRight size={14} aria-hidden="true" />
-                      </a>
+                      </ConsoleLink>
                     </li>
                   );
                 })}
@@ -167,9 +171,9 @@ export function WorkspaceDelivery({
             ) : (
               <div className="p-4">
                 <p role="alert">This app is unavailable in the workspace.</p>
-                <a href={home} className="underline">
+                <ConsoleLink href={home} className="underline">
                   View connected apps
-                </a>
+                </ConsoleLink>
               </div>
             )}
           </div>

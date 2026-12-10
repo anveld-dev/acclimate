@@ -7,16 +7,22 @@ import errno
 import hashlib
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import tempfile
+import threading
 from typing import Any
 
+from ..compatibility import assert_compatible
 from ..delivery import DeliveryError, validate_payload
-from ..skills import _BLOCK_SCALAR, _KEY_LINE, _unquote, select_approved_memory
-from ..types import DeliveryReceiptRequest, VerifiedVersion
-from . import DeliveryInput, run_cleanup_async, unwrap_source
+from ..skills import _select_approved_memory_validated
+from ..types import DeliveryReceiptRequest
+from . import (
+    DeliveryInput,
+    notify_delivery_prepared,
+    run_cleanup_async,
+    unwrap_source,
+)
 
 CLAUDE_PROJECT_OVERLAY: tuple[str, ...] = (
     ".claude/settings.json",
@@ -27,112 +33,9 @@ CLAUDE_PROJECT_OVERLAY: tuple[str, ...] = (
     ".mcp.json",
 )
 
-_SAFE_SKILL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _OVERLAY_MAX_FILES = 256
 _OVERLAY_MAX_BYTES = 1024 * 1024
 _OVERLAY_MAX_DEPTH = 16
-
-
-def _metadata_problem(text: str, name: str) -> str | None:
-    """Validate SKILL.md frontmatter, matching `packages/sdk/src/compatibility.ts`."""
-    missing = "SKILL.md must start with a --- frontmatter block closed by ---"
-    normalized = text.replace("\r\n", "\n")
-    if not normalized.startswith("---\n"):
-        return missing
-    rest = normalized[4:].split("\n")
-    try:
-        end = rest.index("---")
-    except ValueError:
-        return missing
-    entries: list[tuple[str, str, list[str]]] = []
-    for index, line in enumerate(rest[:end]):
-        if not line.strip() or line.startswith("#"):
-            continue
-        line_number = index + 2
-        if line.startswith((" ", "\t")):
-            if not entries:
-                return f"SKILL.md frontmatter line {line_number} is indented but follows no key"
-            entries[-1][2].append(line)
-            continue
-        match = _KEY_LINE.match(line)
-        if not match:
-            return (
-                f"SKILL.md frontmatter line {line_number} is not a key, "
-                "an indented continuation, a comment or blank"
-            )
-        entries.append((match.group(1), match.group(2), []))
-
-    names = [entry for entry in entries if entry[0] == "name"]
-    if len(names) != 1:
-        return f"SKILL.md frontmatter needs exactly one name: {name} (found {len(names)} name keys)"
-    declared_value = names[0][1].lstrip(" \t")
-    unquoted_name = _unquote(declared_value)
-    declared = unquoted_name if unquoted_name is not None else declared_value.rstrip(" \t")
-    if declared != name:
-        if _SAFE_SKILL_NAME.match(declared):
-            return f'SKILL.md frontmatter needs exactly one name: {name} (found "{declared}")'
-        return f"SKILL.md frontmatter needs exactly one name: {name}"
-
-    descriptions = [entry for entry in entries if entry[0] == "description"]
-    if len(descriptions) != 1:
-        return f"SKILL.md frontmatter needs exactly one non-empty description (found {len(descriptions)})"
-    inline = descriptions[0][1].lstrip(" \t")
-    if _BLOCK_SCALAR.match(inline):
-        if not any(line.strip() for line in descriptions[0][2]):
-            return (
-                "SKILL.md frontmatter needs exactly one non-empty description; "
-                "the block scalar has no indented text"
-            )
-        return None
-    unquoted_desc = _unquote(inline)
-    value = unquoted_desc if unquoted_desc is not None else inline
-    if not value or value[0].isspace() or len(value) < 2:
-        return "SKILL.md frontmatter needs exactly one non-empty description of at least 2 characters"
-    return None
-
-
-def _validate_claude_compatibility(verified: VerifiedVersion) -> None:
-    payload = verified["payload"]
-    validate_payload(payload)
-    instructions = [file for file in payload["files"] if file["kind"] == "instruction"]
-    if len(instructions) > 1:
-        paths = ", ".join(file["path"] for file in instructions)
-        raise DeliveryError(
-            "invalid_payload",
-            f"Native mapping supports at most one instruction file; found {len(instructions)}: {paths}",
-        )
-    seen_names: dict[str, str] = {}
-    skills = [file for file in payload["files"] if file["kind"] == "skill"]
-    for file in skills:
-        parts = file["path"].split("/")
-        if len(parts) < 3 or parts[0] != "skills" or not _SAFE_SKILL_NAME.match(parts[1]):
-            raise DeliveryError(
-                "invalid_payload",
-                f"{file['path']}: [skill_path] Skill files must be under skills/<name>/<file>",
-            )
-        name = parts[1]
-        folded = name.lower()
-        existing = seen_names.get(folded)
-        if existing and existing != name:
-            raise DeliveryError(
-                "invalid_payload",
-                f'{file["path"]}: [skill_case_collision] Skill names differ only by case: "{name}" and "{existing}"',
-            )
-        seen_names[folded] = name
-    for folded, name in seen_names.items():
-        manifest_path = f"skills/{name}/SKILL.md"
-        manifest = next(
-            (file for file in skills if file["path"].lower() == f"skills/{folded}/skill.md"),
-            None,
-        )
-        if manifest is None or manifest["path"] != manifest_path:
-            raise DeliveryError(
-                "invalid_payload",
-                f"{manifest_path}: [skill_manifest] Skill package requires an exact SKILL.md manifest at {manifest_path}",
-            )
-        problem = _metadata_problem(manifest["text"], name)
-        if problem:
-            raise DeliveryError("invalid_payload", f"{manifest['path']}: [skill_metadata] {problem}")
 
 
 def _open_dir_nofollow(absolute_dir: str) -> int:
@@ -145,7 +48,7 @@ def _open_dir_nofollow(absolute_dir: str) -> int:
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise DeliveryError(
-                        "unsafe_path",
+                        "invalid_overlay",
                         f"base_dir contains a symlink or non-directory: {absolute_dir}",
                     ) from exc
                 raise
@@ -160,13 +63,15 @@ def _open_dir_nofollow(absolute_dir: str) -> int:
 def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[str, Any]]:
     """Copy allowlisted project files without following symlinks at any path component."""
     if not os.path.isabs(base_dir):
-        raise DeliveryError("unsafe_destination", f"base_dir must be absolute: {base_dir}")
+        raise DeliveryError("invalid_overlay", f"base_dir must be absolute: {base_dir}")
     copied: list[dict[str, Any]] = []
     base_fd = _open_dir_nofollow(base_dir)
 
     def copy_from_fd(dir_fd: int, name: str, relative: str, depth: int = 0) -> None:
         if depth > _OVERLAY_MAX_DEPTH:
-            raise DeliveryError("invalid_payload", f"Overlay exceeds maximum nesting depth at {relative}")
+            raise DeliveryError(
+                "invalid_overlay", f"Overlay exceeds maximum nesting depth at {relative}"
+            )
         try:
             info = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -175,7 +80,7 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
             stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
         ):
             raise DeliveryError(
-                "unsafe_path", f"Overlay path is a symlink or special file: {relative}"
+                "invalid_overlay", f"Overlay path is a symlink or special file: {relative}"
             )
         if stat.S_ISDIR(info.st_mode):
             try:
@@ -185,7 +90,8 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise DeliveryError(
-                        "unsafe_path", f"Overlay path is a symlink or special file: {relative}"
+                        "invalid_overlay",
+                        f"Overlay path is a symlink or special file: {relative}",
                     ) from exc
                 raise
             try:
@@ -201,25 +107,25 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise DeliveryError(
-                    "unsafe_path", f"Overlay path is a symlink or special file: {relative}"
+                    "invalid_overlay", f"Overlay path is a symlink or special file: {relative}"
                 ) from exc
             raise
         try:
             finfo = os.fstat(file_fd)
             if not stat.S_ISREG(finfo.st_mode):
                 raise DeliveryError(
-                    "unsafe_path", f"Overlay path is a symlink or special file: {relative}"
+                    "invalid_overlay", f"Overlay path is a symlink or special file: {relative}"
                 )
             if finfo.st_size > _OVERLAY_MAX_BYTES or len(copied) >= _OVERLAY_MAX_FILES:
                 raise DeliveryError(
-                    "invalid_payload", f"Overlay exceeds its file or size limit at {relative}"
+                    "invalid_overlay", f"Overlay exceeds its file or size limit at {relative}"
                 )
             with os.fdopen(file_fd, "rb") as handle:
                 file_fd = -1
                 data = handle.read(_OVERLAY_MAX_BYTES + 1)
             if len(data) > _OVERLAY_MAX_BYTES:
                 raise DeliveryError(
-                    "invalid_payload", f"Overlay exceeds its file or size limit at {relative}"
+                    "invalid_overlay", f"Overlay exceeds its file or size limit at {relative}"
                 )
         finally:
             if file_fd >= 0:
@@ -229,8 +135,15 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
         os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
         mode = 0o600 | (finfo.st_mode & 0o100)
         out_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        with os.fdopen(out_fd, "wb") as out:
-            out.write(data)
+        out_owned = True
+        try:
+            with os.fdopen(out_fd, "wb") as out:
+                out_owned = False
+                out.write(data)
+        except BaseException:
+            if out_owned:
+                os.close(out_fd)
+            raise
         copied.append(
             {
                 "path": relative,
@@ -247,7 +160,7 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
                 or os.path.isabs(relative)
                 or any(not part or part in (".", "..") for part in parts)
             ):
-                raise DeliveryError("unsafe_path", f"Overlay paths must be relative: {relative}")
+                raise DeliveryError("invalid_overlay", f"Overlay paths must be relative: {relative}")
             current_fd = os.dup(base_fd)
             try:
                 traversed: list[str] = []
@@ -266,7 +179,7 @@ def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[s
                     except OSError as exc:
                         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                             raise DeliveryError(
-                                "unsafe_path",
+                                "invalid_overlay",
                                 f"Overlay ancestor is a symlink or non-directory: {'/'.join(traversed)}",
                             ) from exc
                         raise
@@ -308,6 +221,7 @@ class PreparedClaudeVersion:
         self.overlay_files = overlay_files
         self._report_started = report_started
         self._release = release
+        self._lock = threading.Lock()
         self._dir_removed = False
         self._released = False
 
@@ -315,15 +229,18 @@ class PreparedClaudeVersion:
         return self._report_started()
 
     def cleanup(self) -> None:
-        if not self._dir_removed:
+        with self._lock:
             try:
-                shutil.rmtree(self._root)
-            except FileNotFoundError:
-                pass
-            self._dir_removed = True
-        if not self._released:
-            self._release()
-            self._released = True
+                if not self._dir_removed:
+                    try:
+                        shutil.rmtree(self._root)
+                    except FileNotFoundError:
+                        pass
+                    self._dir_removed = True
+            finally:
+                if not self._released:
+                    self._release()
+                    self._released = True
 
     async def acleanup(self) -> None:
         await run_cleanup_async(self.cleanup)
@@ -352,27 +269,30 @@ def prepare(
     When ``approved_memory_paths`` is provided, only those memory files are staged
     and returned (raising ``DeliveryError`` for unknown paths).
     """
-    if os.name != "posix":
-        raise DeliveryError("unsupported_platform", "Private filesystem helpers require POSIX")
     verified, report_started, release = unwrap_source(source)
-    _validate_claude_compatibility(verified)
-    approved_memory = (
-        {item["path"] for item in select_approved_memory(verified["payload"], approved_memory_paths)}
-        if approved_memory_paths is not None
-        else None
-    )
-
-    root = tempfile.mkdtemp(prefix="acclimate-claude-", dir=os.path.realpath(tempfile.gettempdir()))
-    os.chmod(root, 0o700)
+    root: str | None = None
     overlay_files: list[dict[str, Any]] = []
     instruction_path: str | None = None
     skill_paths: list[str] = []
     memory_files: list[dict[str, str]] = []
 
     try:
+        if os.name != "posix":
+            raise DeliveryError("unsupported_platform", "Private filesystem helpers require POSIX")
+        payload = verified["payload"]
+        validate_payload(payload)
+        assert_compatible(payload, "claude")
+        approved_memory = (
+            {item["path"] for item in _select_approved_memory_validated(payload, approved_memory_paths)}
+            if approved_memory_paths is not None
+            else None
+        )
+
+        root = tempfile.mkdtemp(prefix="acclimate-claude-", dir=os.path.realpath(tempfile.gettempdir()))
+        os.chmod(root, 0o700)
         if base_dir is not None:
-            overlay_files = _copy_overlay(root, str(base_dir), CLAUDE_PROJECT_OVERLAY)
-        for file in verified["payload"]["files"]:
+            overlay_files = _copy_overlay(root, os.fspath(base_dir), CLAUDE_PROJECT_OVERLAY)
+        for file in payload["files"]:
             if file["kind"] == "memory" and approved_memory is not None and file["path"] not in approved_memory:
                 continue
             if file["kind"] == "instruction":
@@ -390,8 +310,15 @@ def prepare(
                     "invalid_payload",
                     f"Bundle file {file['path']} collides with overlay file {mapped}",
                 ) from exc
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
-                out.write(file["text"])
+            fd_owned = True
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+                    fd_owned = False
+                    out.write(file["text"])
+            except BaseException:
+                if fd_owned:
+                    os.close(fd)
+                raise
             if file["kind"] == "instruction":
                 instruction_path = absolute
             elif file["kind"] == "skill" and mapped.endswith("/SKILL.md"):
@@ -400,8 +327,14 @@ def prepare(
                 memory_files.append(
                     {"path": file["path"], "text": file["text"], "absolutePath": absolute}
                 )
+        notify_delivery_prepared(source)
     except BaseException:
-        shutil.rmtree(root, ignore_errors=True)
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
+        try:
+            release()
+        except Exception:
+            pass
         raise
 
     return PreparedClaudeVersion(

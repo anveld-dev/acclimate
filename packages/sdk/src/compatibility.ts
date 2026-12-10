@@ -1,4 +1,9 @@
 import { DeliveryError } from './errors.js';
+import {
+  isBlockScalarHeader,
+  scanFrontmatter,
+  unquoteFrontmatterValue,
+} from './frontmatter.js';
 import type { BundlePayload, CompatibilityTarget } from './types.js';
 
 export interface CompatibilityIssue {
@@ -9,60 +14,39 @@ export interface CompatibilityIssue {
 }
 
 const SAFE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
-const KEY_LINE = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$/s;
-const BLOCK_SCALAR = /^[>|](?:[-+][1-9]?|[1-9][-+]?)?(?:[ \t]+#.*)?[ \t]*$/s;
-const QUOTED = /^(["']).*\1$/s;
-
-/** Returns the text inside one pair of matching quotes, ignoring trailing spaces or tabs. */
-function unquote(value: string): string | undefined {
-  const trimmed = value.replace(/[ \t]+$/, '');
-  return QUOTED.test(trimmed) ? trimmed.slice(1, -1) : undefined;
-}
 
 /** Explains why a SKILL.md frontmatter block is unusable, without quoting file text. */
 function metadataProblem(text: string, name: string): string | undefined {
-  const missing = 'SKILL.md must start with a --- frontmatter block closed by ---';
-  const normalized = text.replaceAll('\r\n', '\n');
-  if (!normalized.startsWith('---\n')) return missing;
-  const rest = normalized.slice(4).split('\n');
-  const end = rest.indexOf('---');
-  if (end < 0) return missing;
-  const entries: Array<{ key: string; value: string; continuation: string[] }> = [];
-  for (const [index, line] of rest.slice(0, end).entries()) {
-    if (/^\s*$/.test(line) || line.startsWith('#')) continue;
-    const lineNumber = index + 2;
-    if (line.startsWith(' ') || line.startsWith('\t')) {
-      const previous = entries.at(-1);
-      if (!previous)
-        return `SKILL.md frontmatter line ${lineNumber} is indented but follows no key`;
-      previous.continuation.push(line);
-      continue;
+  const scanned = scanFrontmatter(text);
+  if (scanned.problem) {
+    if (scanned.problem.reason === 'missing') {
+      return 'SKILL.md must start with a --- frontmatter block closed by ---';
     }
-    const key = line.match(KEY_LINE);
-    if (!key)
-      return `SKILL.md frontmatter line ${lineNumber} is not a key, an indented continuation, a comment or blank`;
-    entries.push({ key: key[1]!, value: key[2]!, continuation: [] });
+    if (scanned.problem.reason === 'indented') {
+      return `SKILL.md frontmatter line ${scanned.problem.lineNumber} is indented but follows no key`;
+    }
+    return `SKILL.md frontmatter line ${scanned.problem.lineNumber} is not a key, an indented continuation, a comment or blank`;
   }
-  const names = entries.filter((entry) => entry.key === 'name');
+  const names = scanned.entries.filter((entry) => entry.key === 'name');
   if (names.length !== 1)
     return `SKILL.md frontmatter needs exactly one name: ${name} (found ${names.length} name keys)`;
   const declaredValue = names[0]!.value.replace(/^[ \t]+/, '');
-  const declared = unquote(declaredValue) ?? declaredValue.replace(/[ \t]+$/, '');
+  const declared = unquoteFrontmatterValue(declaredValue) ?? declaredValue.trim();
   if (declared !== name)
     return SAFE_NAME.test(declared)
       ? `SKILL.md frontmatter needs exactly one name: ${name} (found "${declared}")`
       : `SKILL.md frontmatter needs exactly one name: ${name}`;
-  const descriptions = entries.filter((entry) => entry.key === 'description');
+  const descriptions = scanned.entries.filter((entry) => entry.key === 'description');
   if (descriptions.length !== 1)
     return `SKILL.md frontmatter needs exactly one non-empty description (found ${descriptions.length})`;
   const description = descriptions[0]!;
   const inline = description.value.replace(/^[ \t]+/, '');
-  if (BLOCK_SCALAR.test(inline)) {
+  if (isBlockScalarHeader(inline)) {
     if (!description.continuation.some((line) => /\S/.test(line)))
       return 'SKILL.md frontmatter needs exactly one non-empty description; the block scalar has no indented text';
     return undefined;
   }
-  const value = unquote(inline) ?? inline;
+  const value = unquoteFrontmatterValue(inline) ?? inline.trim();
   if (!/^\S/.test(value) || value.length < 2)
     return 'SKILL.md frontmatter needs exactly one non-empty description of at least 2 characters';
   return undefined;

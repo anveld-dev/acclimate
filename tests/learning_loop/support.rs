@@ -1,6 +1,139 @@
 //! Fixture dependencies shared by the learning-loop test modules.
 use super::*;
-use acclimate_service::{ModelFuture, ModelOutcome, OptimizerModel, OptimizerPrompt};
+use acclimate_service::{ModelFuture, ModelOutcome, OpenAiModel, OptimizerModel, OptimizerPrompt};
+use axum::{
+    Json, Router,
+    extract::State,
+    response::{IntoResponse, Response},
+};
+use std::sync::Mutex;
+
+pub(super) type Requests = Arc<Mutex<Vec<Value>>>;
+
+pub(super) struct ModelServer {
+    task: JoinHandle<()>,
+    pub(super) requests: Requests,
+    pub(super) prompt_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for ModelServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub(super) async fn model(
+    f: &mut Fixture,
+    script: impl Fn(usize, &Value) -> (StatusCode, Value) + Send + Sync + 'static,
+) -> ModelServer {
+    let requests: Requests = Default::default();
+    let script = Arc::new(script);
+    let prompt_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let measured = prompt_bytes.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        axum::routing::post(
+        async move |State(capture): State<Requests>, Json(body): Json<Value>| -> Response {
+            assert_eq!(body["model"], "fixture");
+            assert_eq!(body["max_completion_tokens"], 32768);
+            assert!(body.get("temperature").is_none());
+            assert!(body["messages"][0]["content"].as_str().unwrap().contains("Follow these rules."));
+            measured.store(body["messages"].as_array().unwrap().iter().map(|m|m["content"].as_str().unwrap().len()).sum(),std::sync::atomic::Ordering::Relaxed);
+            let raw = body["messages"][1]["content"].as_str().unwrap();
+            let inner = raw.strip_prefix("<untrusted-data>\n").unwrap().strip_suffix("\n</untrusted-data>").unwrap();
+            assert!(!inner.contains(['<', '>']));
+            let data: Value = serde_json::from_str(inner).unwrap();
+            assert!(!inner.contains(HELD_OUT));
+            for marker in ["held-out-sentinel", "private-trial-log", "private-trial-result","private-gateway-log","private-judge-reason"] {
+                assert!(!inner.contains(marker));
+            }
+            let n = {
+                let mut requests = capture.lock().unwrap();
+                let n = requests.len();
+                requests.push(data.clone());
+                n
+            };
+            let (status, output) = script(n, &data);
+            if status.is_success() {
+                Json(json!({"usage":{"total_tokens":17},"choices":[{"finish_reason":"stop","message":{"content":output.to_string()}}]})).into_response()
+            } else {
+                (status, Json(output)).into_response()
+            }
+        }
+    )).layer(axum::extract::DefaultBodyLimit::max(8<<20)).with_state(requests.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    f.state.optimizer = Some(Arc::new(
+        OpenAiModel::new(
+            &format!("http://{addr}/chat/completions"),
+            "fixture".into(),
+            "fixture",
+            30,
+            32768,
+        )
+        .unwrap(),
+    ));
+    ModelServer {
+        task,
+        requests,
+        prompt_bytes,
+    }
+}
+
+pub(super) fn screen(data: &Value, skip: bool) -> Value {
+    json!({"samples":data["candidates"].as_array().unwrap().iter().map(|candidate| json!({
+        "sample":candidate["sample"],"verdict": if skip {"skip"} else {"evaluate"},"reason":"Screen decision."
+    })).collect::<Vec<_>>()})
+}
+
+pub(super) async fn incumbent(f: &Fixture, number: i32) -> Value {
+    let item = f.item("evolve", number).await;
+    assert_eq!(item["role"], "incumbent");
+    evaluate(f, &item, &[result("a", 0.0), result("b", 0.0)]).await;
+    item
+}
+
+pub(super) async fn retained(f: &Fixture, n: i32) -> Value {
+    let item = f.item("heldOut", n).await;
+    assert_eq!(item["role"], "retained");
+    evaluate(f, &item, &[result("held-out-sentinel", 0.0)]).await;
+    let id = Uuid::parse_str(item["roundId"].as_str().unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60),async {
+        loop {
+            let state=f.ok("GET",&round_route(&item),"reader",None,Value::Null).await;
+            if state["state"]=="completed" {break state;}
+            sqlx::query("UPDATE learning_rollouts l SET status='scored',score=0,passed=false FROM learning_evaluations e WHERE e.round_id=$1 AND e.id=l.evaluation_id AND e.measurement='baseline-parent' AND l.status='queued'").bind(id).execute(&f.state.db).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.unwrap()
+}
+
+pub(super) async fn prepare(f: &mut Fixture) {
+    f.enroll().await;
+    f.seed().await;
+    f.spawn_worker();
+}
+
+pub(super) async fn await_sql(f: &Fixture, query: &str, round: Uuid) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let ready: bool = sqlx::query_scalar(query)
+                .bind(round)
+                .fetch_one(&f.state.db)
+                .await
+                .unwrap();
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("database state did not become ready for round {round}: {query}"));
+}
 
 pub(super) async fn post(app: &axum::Router, path: &str, token: &str, body: Value) -> (u16, Value) {
     let response = app

@@ -5,26 +5,28 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from ..skills import (
-    BundleSkill,
-    SkillLookup,
-    extract_bundle_skills,
-    render_bundle_prompt,
-    select_approved_memory,
-)
-from ..telemetry import telemetry_attributes
 from ..types import DeliveryReceiptRequest
-from . import DeliveryInput, make_skill_tool_callables, run_cleanup_async, unwrap_source
+from . import (
+    DeliveryInput,
+    PreparedInProcessVersion,
+    _PreparedInProcessData,
+    _prepare_in_process,
+)
 
 
 def _make_callback_handler(report_started: Callable[[], DeliveryReceiptRequest | None]) -> Any:
     """Return a LangChain `BaseCallbackHandler` subclass if installed, else a duck-typed handler."""
+    base_cls: type[Any]
     try:
-        from langchain_core.callbacks import BaseCallbackHandler  # type: ignore[import-not-found]
-    except ImportError:
-        BaseCallbackHandler = object  # type: ignore[assignment,misc]
+        from langchain_core.callbacks import (  # type: ignore[import-not-found]
+            BaseCallbackHandler as imported_base_cls,
+        )
 
-    class _AcclimateCallbackHandler(BaseCallbackHandler):  # type: ignore[misc,valid-type]
+        base_cls = imported_base_cls
+    except ImportError:
+        base_cls = object
+
+    class _AcclimateCallbackHandler(base_cls):  # type: ignore[misc]
         name = "acclimate_delivery_callback"
 
         def on_chain_start(self, serialized: Any = None, inputs: Any = None, **kwargs: Any) -> None:
@@ -44,42 +46,15 @@ def _make_callback_handler(report_started: Callable[[], DeliveryReceiptRequest |
     return _AcclimateCallbackHandler()
 
 
-class PreparedLangChainVersion:
+class PreparedLangChainVersion(PreparedInProcessVersion):
     """Prepared Acclimate bundle for LangChain and LangGraph runs."""
 
-    def __init__(
-        self,
-        *,
-        version_id: str,
-        digest: str,
-        system_prompt: str,
-        skills: tuple[BundleSkill, ...],
-        memory_files: list[dict[str, str]],
-        metadata: dict[str, str | bool],
-        tags: list[str],
-        payload: Any,
-        report_started: Callable[[], DeliveryReceiptRequest | None],
-        release: Callable[[], None],
-    ):
-        self.version_id = version_id
-        self.digest = digest
-        self.system_prompt = system_prompt
-        self.system_message: tuple[str, str] = ("system", system_prompt)
-        self.system_message_dict: dict[str, str] = {"role": "system", "content": system_prompt}
-        self.skills = skills
-        self.memory_files = memory_files
-        self.metadata = metadata
+    def __init__(self, data: _PreparedInProcessData, *, tags: list[str]):
+        super().__init__(data)
+        self.system_message: tuple[str, str] = ("system", data.system_prompt)
+        self.system_message_dict: dict[str, str] = {"role": "system", "content": data.system_prompt}
+        self.metadata = data.telemetry
         self.tags = tags
-        self._payload = payload
-        self._lookup: SkillLookup | None = None
-        self._report_started = report_started
-        self._release = release
-        self._cleaned = False
-
-    def _get_lookup(self) -> SkillLookup:
-        if self._lookup is None:
-            self._lookup = SkillLookup(self._payload)
-        return self._lookup
 
     def callback_handler(self) -> Any:
         """Return a LangChain callback handler that fires `report_started()` on chain/LLM start."""
@@ -106,7 +81,8 @@ class PreparedLangChainVersion:
         handler = self.callback_handler()
         existing_callbacks = config.get("callbacks")
         if (
-            not isinstance(existing_callbacks, (list, tuple, Sequence))
+            existing_callbacks is not None
+            and not isinstance(existing_callbacks, (list, tuple, Sequence))
             and hasattr(existing_callbacks, "copy")
             and callable(existing_callbacks.copy)
             and hasattr(existing_callbacks, "add_handler")
@@ -123,35 +99,6 @@ class PreparedLangChainVersion:
             config["callbacks"] = [handler]
         return config
 
-    def skill_tools(self) -> tuple[Callable[[], list[dict[str, Any]]], Callable[[str, str | None], str]]:
-        """Return `(list_acclimate_skills, read_acclimate_skill)` callables ready for `@tool`."""
-        lookup = self._get_lookup()
-        return make_skill_tool_callables(lookup.list_skills, lookup.read_skill)
-
-    def report_started(self) -> DeliveryReceiptRequest | None:
-        return self._report_started()
-
-    def cleanup(self) -> None:
-        if self._cleaned:
-            return
-        self._release()
-        self._cleaned = True
-
-    async def acleanup(self) -> None:
-        await run_cleanup_async(self.cleanup)
-
-    def __enter__(self) -> PreparedLangChainVersion:
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        self.cleanup()
-
-    async def __aenter__(self) -> PreparedLangChainVersion:
-        return self
-
-    async def __aexit__(self, *args: Any) -> None:
-        await self.acleanup()
-
 
 def prepare(
     source: DeliveryInput,
@@ -160,16 +107,12 @@ def prepare(
     approved_memory_paths: Sequence[str] | None = None,
 ) -> PreparedLangChainVersion:
     """Prepare a verified Acclimate bundle for LangChain and LangGraph."""
-    verified, report_started, release = unwrap_source(source)
-    payload = verified["payload"]
-    prompt = render_bundle_prompt(
-        payload,
-        include_skills=include_skills_in_prompt,
+    data = _prepare_in_process(
+        source,
+        include_skills_in_prompt=include_skills_in_prompt,
         approved_memory_paths=approved_memory_paths,
     )
-    memory_files = select_approved_memory(payload, approved_memory_paths)
-    skills = tuple(extract_bundle_skills(payload))
-    metadata = telemetry_attributes(verified)
+    verified = data.verified
     tags = [
         "acclimate",
         f"acclimate:bundle:{verified['version']['bundleId']}",
@@ -178,18 +121,7 @@ def prepare(
     resolution = verified.get("resolution")
     if isinstance(resolution, dict) and isinstance(resolution.get("channel"), str):
         tags.append(f"acclimate:channel:{resolution['channel']}")
-    return PreparedLangChainVersion(
-        version_id=verified["version"]["id"],
-        digest=verified["version"]["digest"],
-        system_prompt=prompt,
-        skills=skills,
-        memory_files=memory_files,
-        metadata=metadata,
-        tags=tags,
-        payload=payload,
-        report_started=report_started,
-        release=release,
-    )
+    return PreparedLangChainVersion(data, tags=tags)
 
 
 __all__ = ["PreparedLangChainVersion", "prepare"]

@@ -111,7 +111,7 @@ class VerifiedVersion(TypedDict):
 
 class ConnectionLatestObservation(TypedDict):
     eventId: str
-    stage: str
+    stage: Literal["resolved", "downloaded", "verified", "prepared", "started"]
     versionId: str
     digest: str
     occurredAt: str
@@ -234,7 +234,7 @@ class OperationCommitted(TypedDict):
     operationId: str
     path: str
     requestFingerprint: NotRequired[str]
-    result: BundleSetup | Release | VersionMetadata | dict
+    result: BundleSetup | Release | VersionMetadata | dict[str, Any]
 
 
 class OperationNotObserved(TypedDict):
@@ -274,12 +274,17 @@ class LearningLoopRequest(TypedDict):
     maxRoundsPerDay: NotRequired[int]
 
 
+class _LearningProgress(TypedDict):
+    scored: int
+    total: int
+
+
 class LearningRoundSummary(TypedDict):
     diff: "_LearningChanges | None"
     diagnosis: "LearningDiagnosis | None"
     evolveScore: float | None
     taskRevision: int
-    trigger: str
+    trigger: Literal["start", "resume", "adoption", "task-change", "retry"]
     incumbentReused: bool
     taskModel: str | None
     judgeModel: str | None
@@ -289,7 +294,8 @@ class LearningRoundSummary(TypedDict):
                    "scoring_held_out", "completed", "failed", "stopped"]
     decision: Literal["adopted", "kept"] | None
     reason: Literal["selector-kept", "no-candidates", "no-survivors", "no-evaluated-candidates",
-                    "no-admissible-candidates", "no-matching-executor", "channel-moved", "incumbent-evaluation-failed", "optimizer-unavailable",
+                    "no-admissible-candidates", "no-matching-executor", "channel-moved", "incumbent-evaluation-failed",
+                    "candidate-evaluation-failed", "optimizer-unavailable",
                     "optimizer-context-too-large", "selector-unavailable", "provider-unavailable",
                     "stopped"] | None
     failureCause: NotRequired["LearningFailureCause | None"]
@@ -301,6 +307,10 @@ class LearningRoundSummary(TypedDict):
     heldOutError: str | None
     createdAt: str
     endedAt: str | None
+    progress: NotRequired[_LearningProgress]
+    reverted: NotRequired[bool]
+    confirmedParentScore: NotRequired[float | None]
+    confirmedAdoptionScore: NotRequired[float | None]
 
 
 class LearningFailureCause(TypedDict):
@@ -331,7 +341,7 @@ class LearningLoop(TypedDict):
     judgeModel: str | None
     maxRoundsPerDay: int
     taskRevision: int
-    waiting: str | None
+    waiting: Literal["daily-cap", "no-new-evidence", "no-executor", "models-not-allowed", "provider-unavailable"] | None
     nextRoundAt: NotRequired[str | None]
     evolveTasksNeeded: NotRequired[int | None]
     alert: _LearningAlert | _IncompleteCheck | None
@@ -421,7 +431,7 @@ class LearningCandidate(TypedDict):
     sample: int
     status: Literal["generating", "generated", "dropped", "screened_out", "evaluating",
                     "evaluated", "evaluation_failed"]
-    dropReason: Literal["provider-failed", "format-rejected", "scanner-rejected", "no-change"] | None
+    dropReason: Literal["provider-failed", "format-rejected", "scanner-rejected", "no-change", "blocked-version"] | None
     rationale: str | None
     changes: _LearningChanges | None
     diagnosis: LearningDiagnosis | None
@@ -484,16 +494,7 @@ class LearningEvaluation(_LearningEvaluationIdentity):
     report: NotRequired[LearningEvaluationReport]
 
 
-class _LearningProgress(TypedDict):
-    scored: int
-    total: int
-
-
 class LearningRound(LearningRoundSummary):
-    progress: NotRequired[_LearningProgress]
-    reverted: NotRequired[bool]
-    confirmedParentScore: NotRequired[float | None]
-    confirmedAdoptionScore: NotRequired[float | None]
     channel: str
     channelRevision: str
     evolveRevision: int
@@ -589,16 +590,16 @@ class LearningTask(TypedDict):
     group: str
     input: LearningJson
     grader: LearningJson
-    source: str
-    author: str | None
-    sourceFile: str | None
-    sourceRow: int | None
-    confirmedBy: str | None
-    split: str
-    admission: str
-    admissionReason: str | None
+    source: Literal["console", "import"]
+    author: NotRequired[str | None]
+    sourceFile: NotRequired[str | None]
+    sourceRow: NotRequired[int | None]
+    confirmedBy: NotRequired[str | None]
+    split: Literal["evolve", "held-out"]
+    admission: Literal["pending", "admitted", "set-aside"]
+    admissionReason: NotRequired[str | None]
     # Present only on a flagged task.
-    flagReason: NotRequired[str]
+    flagReason: NotRequired[Literal["rollout-error", "judge-disagreement", "persistent-failure"] | None]
     addedRevision: int
 
 
@@ -624,13 +625,25 @@ class LearningTrialReceipt(TypedDict):
     trialId: str
 
 
+class _LearningTrialError(TypedDict):
+    code: str | None
+
+
+class _LearningTrialVerdict(TypedDict):
+    passed: bool
+    score: NotRequired[float]
+    votes: NotRequired[list[bool] | None]
+    reasons: NotRequired[list[str] | None]
+
+
 class LearningTrial(TypedDict):
     trialId: str
     kind: str
-    status: str
+    status: Literal["pending", "scored", "failed"]
     output: NotRequired[LearningJson]
     gatewayLog: NotRequired[LearningJson]
-    verdict: NotRequired[LearningJson]
+    verdict: NotRequired[_LearningTrialVerdict]
+    error: NotRequired[_LearningTrialError]
 
 
 class _SetAsideRow(TypedDict):
@@ -745,6 +758,8 @@ __all__ = [
     "LearningTaskEdit",
     "LearningTaskRequest",
     "LearningJson",
+    "LearningLoopStatus",
+    "LearningEvaluationStatus",
     "LearningSetting",
     "LearningLoopRequest",
     "LearningRoundSummary",

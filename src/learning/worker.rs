@@ -11,49 +11,120 @@ use std::{
 use tokio::task::{Id, JoinSet};
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+pub struct WorkerTimings {
+    pub tick: Duration,
+    pub sweep: Duration,
+    pub retention: Duration,
+    pub drain: Duration,
+    pub error_backoff: Duration,
+}
+
+impl WorkerTimings {
+    pub const DEFAULT: Self = Self {
+        tick: Duration::from_millis(500),
+        sweep: Duration::from_secs(5),
+        retention: Duration::from_secs(300),
+        drain: Duration::from_secs(20),
+        error_backoff: Duration::from_secs(10),
+    };
+}
+
+const MAX_CONCURRENT_OPTIMIZER_CALLS: usize = 4;
+const RETENTION_BATCH_SIZE: u64 = 1000;
+const RETENTION_MAX_BATCHES_PER_TABLE: usize = 100;
+const RETENTION_QUERIES: [&str; 3] = [
+    "DELETE FROM idempotency WHERE ctid IN (SELECT ctid FROM idempotency WHERE expires_at <= now() LIMIT 1000)",
+    "DELETE FROM browser_sessions WHERE ctid IN (SELECT ctid FROM browser_sessions WHERE expires_at <= now() - interval '1 day' LIMIT 1000)",
+    "DELETE FROM integration_receipts WHERE ctid IN (SELECT ctid FROM integration_receipts WHERE received_at < now() - interval '30 days' LIMIT 1000)",
+];
+
+fn record_task_result(
+    result: Result<(Id, Result<(), sqlx::Error>), tokio::task::JoinError>,
+    held: &mut HashMap<Id, Uuid>,
+) {
+    match result {
+        Ok((id, result)) => {
+            held.remove(&id);
+            if let Err(error) = result {
+                eprintln!("learning optimizer task failed: {error}");
+            }
+        }
+        Err(error) => {
+            held.remove(&error.id());
+            eprintln!("learning optimizer task ended: {error}");
+        }
+    }
+}
+
+async fn drain_tasks(
+    tasks: &mut JoinSet<Result<(), sqlx::Error>>,
+    held: &mut HashMap<Id, Uuid>,
+    timeout: Duration,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    let drained = tokio::time::timeout(timeout, async {
+        while let Some(result) = tasks.join_next_with_id().await {
+            record_task_result(result, held);
+        }
+    })
+    .await
+    .is_ok();
+    if !drained {
+        tasks.abort_all();
+        while let Some(result) = tasks.join_next_with_id().await {
+            record_task_result(result, held);
+        }
+    }
+}
+
 pub async fn learning_worker(s: AppState) {
+    learning_worker_with_timings(s, WorkerTimings::DEFAULT).await;
+}
+
+pub async fn learning_worker_with_timings(s: AppState, timings: WorkerTimings) {
     let _lifetime = s.runtime.worker_started();
     let mut retry_after = HashMap::new();
     let mut next_sweep = Instant::now();
+    let mut next_retention = Instant::now();
     let mut tasks = JoinSet::new();
     let mut held = HashMap::new();
     while !s.runtime.is_draining() {
         while let Some(result) = tasks.try_join_next_with_id() {
-            match result {
-                Ok((id, result)) => {
-                    held.remove(&id);
-                    if let Err(error) = result {
-                        eprintln!("learning optimizer task failed: {error}");
-                    }
-                }
-                Err(error) => {
-                    held.remove(&error.id());
-                    eprintln!("learning optimizer task ended: {error}");
-                }
-            }
+            record_task_result(result, &mut held);
         }
         if Instant::now() >= next_sweep {
-            next_sweep = Instant::now() + Duration::from_secs(5);
+            next_sweep = Instant::now() + timings.sweep;
             if let Err(error) = sweep(&s, held.values().copied().collect()).await {
                 eprintln!("learning sweep failed: {error}");
             }
         }
-        if let Err(error) = tick(&s, &mut retry_after).await {
+        if Instant::now() >= next_retention {
+            next_retention = Instant::now() + timings.retention;
+            if let Err(error) = retention_sweep(&s.db, &s.runtime).await {
+                eprintln!("learning retention sweep failed: {error}");
+            }
+        }
+        if let Err(error) = tick(&s, &mut retry_after, timings.error_backoff).await {
             eprintln!("learning tick failed: {error}");
         }
         if let Err(error) = spawn_calls(&s, &mut tasks, &mut held).await {
             eprintln!("learning optimizer dispatch failed: {error}");
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {},
-            _ = s.runtime.wait_for_drain() => return,
+            _ = tokio::time::sleep(timings.tick) => {},
+            _ = s.runtime.wait_for_drain() => break,
         }
     }
+    drain_tasks(&mut tasks, &mut held, timings.drain).await;
 }
 
 async fn tick(
     s: &AppState,
     retry_after: &mut HashMap<(String, Uuid), Instant>,
+    error_backoff: Duration,
 ) -> Result<(), sqlx::Error> {
     let now = Instant::now();
     retry_after.retain(|_, deadline| *deadline > now);
@@ -71,7 +142,7 @@ async fn tick(
         }
         if let Err(error) = advance_round(s, &project, bundle).await {
             eprintln!("learning round step failed for {project}/{bundle}: {error}");
-            retry_after.insert((project, bundle), Instant::now() + Duration::from_secs(10));
+            retry_after.insert((project, bundle), Instant::now() + error_backoff);
         }
     }
     Ok(())
@@ -96,20 +167,44 @@ async fn sweep(s: &AppState, held: Vec<Uuid>) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+async fn retention_sweep(
+    pool: &sqlx::PgPool,
+    runtime: &crate::RuntimeStatus,
+) -> Result<(), sqlx::Error> {
+    for query in RETENTION_QUERIES {
+        for _ in 0..RETENTION_MAX_BATCHES_PER_TABLE {
+            let Some(_permit) = runtime.claim_permit().await else {
+                return Ok(());
+            };
+            let deleted = sqlx::query(query).execute(pool).await?.rows_affected();
+            if deleted < RETENTION_BATCH_SIZE {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn spawn_calls(
     s: &AppState,
     tasks: &mut JoinSet<Result<(), sqlx::Error>>,
     held: &mut HashMap<Id, Uuid>,
 ) -> Result<(), sqlx::Error> {
+    if tasks.len() >= MAX_CONCURRENT_OPTIMIZER_CALLS {
+        return Ok(());
+    }
     let Some(_permit) = s.runtime.claim_permit().await else {
         return Ok(());
     };
     let queued: Vec<(Uuid, String, i16)> = sqlx::query_as(
-        "SELECT round_id,kind,sample FROM learning_optimizer_calls WHERE status='queued'",
+        "SELECT round_id,kind,sample FROM learning_optimizer_calls WHERE status='queued' ORDER BY round_id,kind,sample",
     )
     .fetch_all(&s.db)
     .await?;
     for (round, kind, sample) in queued {
+        if tasks.len() >= MAX_CONCURRENT_OPTIMIZER_CALLS {
+            break;
+        }
         if held.values().any(|id| *id == round) {
             continue;
         }
@@ -141,4 +236,129 @@ async fn advance_round(s: &AppState, project: &str, bundle: Uuid) -> Result<(), 
         round::advance_locked(&mut tx, &row, s.optimizer.as_deref()).await?;
     }
     tx.commit().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeStatus;
+    use serde_json::json;
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn retention_sweep_deletes_expired_rows_in_bounded_batches(pool: sqlx::PgPool) {
+        let runtime = RuntimeStatus::new();
+        runtime.ownership_acquired();
+
+        // Seed 1,250 expired idempotency rows and 1 fresh row.
+        sqlx::query(
+            "INSERT INTO idempotency(principal_id,project_id,method,path,key,fingerprint,response_status,response_body,expires_at)
+             SELECT 'p','ws','POST','/x','expired-'||g,'\\x00',200,'{}',now()-interval '1 minute' FROM generate_series(1,1250) g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO idempotency(principal_id,project_id,method,path,key,fingerprint,response_status,response_body,expires_at)
+             VALUES('p','ws','POST','/x','fresh','\\x00',200,'{}',now()+interval '1 hour')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let u = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users(id,issuer,subject) VALUES($1,'https://fixture.example','sub')",
+        )
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Browser session: > 1 day expired should be deleted; < 1 day expired & active must stay.
+        sqlx::query(
+            "INSERT INTO browser_sessions(id,secret_hash,user_id,expires_at) VALUES
+             ($1,'h1',$4,now()-interval '2 days'),
+             ($2,'h2',$4,now()-interval '12 hours'),
+             ($3,'h3',$4,now()+interval '1 hour')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(u)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let b = Uuid::new_v4();
+        let v = Uuid::new_v4();
+        let integ = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,name) VALUES('ws','ws')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO bundles(id,project_id,name) VALUES($1,'ws','b')")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO versions(id,project_id,bundle_id,digest,payload,created_by) VALUES($1,'ws',$2,'d','{}','t')",
+        )
+        .bind(v)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO channels(project_id,bundle_id,name,revision,version_id) VALUES('ws',$1,'stable',1,$2)",
+        )
+        .bind(b)
+        .bind(v)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO integrations(id,project_id,bundle_id,channel,display_name) VALUES($1,'ws',$2,'stable','w')",
+        )
+        .bind(integ)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO integration_receipts(integration_id,event_id,project_id,bundle_id,version_id,body,fingerprint,received_at) VALUES
+             ($1,$2,'ws',$4,$5,$6,'f1',now()-interval '31 days'),
+             ($1,$3,'ws',$4,$5,$6,'f2',now()-interval '29 days')",
+        )
+        .bind(integ)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(b)
+        .bind(v)
+        .bind(json!({}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        retention_sweep(&pool, &runtime).await.unwrap();
+
+        let idem_keys: Vec<String> = sqlx::query_scalar("SELECT key FROM idempotency")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(idem_keys, ["fresh"]);
+
+        let hashes: Vec<String> =
+            sqlx::query_scalar("SELECT secret_hash FROM browser_sessions ORDER BY secret_hash")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(hashes, ["h2", "h3"]);
+
+        let fps: Vec<String> = sqlx::query_scalar("SELECT fingerprint FROM integration_receipts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fps, ["f2"]);
+    }
 }

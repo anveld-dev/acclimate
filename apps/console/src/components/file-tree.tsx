@@ -1,6 +1,6 @@
 import {
+  useCallback,
   useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +12,7 @@ import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import { ConsoleLink } from './console-link';
 import { FileGlyph } from './shared';
+import { useIsomorphicLayoutEffect } from './use-isomorphic-layout-effect';
 import {
   buildFileTree,
   fileTreeAncestors,
@@ -41,6 +42,32 @@ export function FileTree(props: FileTreeProps) {
   return <ScopedFileTree key={props.scopeKey} {...props} />;
 }
 
+/** Reveal within the tree's own scroller, never scroll the document or a dialog. */
+function revealRow(rootElement: HTMLElement | null, element: HTMLElement | undefined) {
+  if (!element || !element.getClientRects().length) return;
+  let scroller: HTMLElement | null = rootElement;
+  while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+    const overflow = getComputedStyle(scroller).overflowY;
+    if ((overflow === 'auto' || overflow === 'scroll') && scroller.scrollHeight > scroller.clientHeight) {
+      const itemRect = element.getBoundingClientRect();
+      const scrollRect = scroller.getBoundingClientRect();
+      const top = scrollRect.top + scroller.clientTop;
+      const bottom = top + scroller.clientHeight;
+      if (itemRect.top < top) scroller.scrollTop += itemRect.top - top;
+      else if (itemRect.bottom > bottom) scroller.scrollTop += itemRect.bottom - bottom;
+      return;
+    }
+    scroller = scroller.parentElement;
+    if (
+      scroller &&
+      !scroller.classList.contains('file-navigator') &&
+      !scroller.classList.contains('file-navigator-body') &&
+      scroller !== rootElement
+    )
+      return;
+  }
+}
+
 function ScopedFileTree({
   items,
   selectedId,
@@ -56,21 +83,40 @@ function ScopedFileTree({
   const focusWithin = useRef(false);
   const pendingFocus = useRef<string | undefined>(undefined);
   const pendingReveal = useRef<string | undefined>(undefined);
-  const nodes = useMemo(() => buildFileTree(items), [items]);
-  const selectedPath = items.find((item) => item.id === selectedId)?.path;
-  const ancestors = useMemo(() => selectedId === undefined ? [] : fileTreeAncestors(nodes, selectedId), [nodes, selectedId]);
   const itemSignature = JSON.stringify(items.map((item) => [item.id, item.path, item.kind]));
+  const cachedItems = useRef<{ signature: string; items: FileTreeItem[] }>(undefined);
+  if (!cachedItems.current || cachedItems.current.signature !== itemSignature) {
+    cachedItems.current = { signature: itemSignature, items };
+  }
+  const stableItems = cachedItems.current.items;
+  const nodes = useMemo(() => buildFileTree(stableItems), [stableItems]);
+  const nodeById = useMemo(
+    () => new Map(flattenFileTree(nodes).map((node) => [node.id, node])),
+    [nodes],
+  );
+  const selectedPath = stableItems.find((item) => item.id === selectedId)?.path;
+  const ancestors = useMemo(
+    () => (selectedId === undefined ? [] : fileTreeAncestors(nodes, selectedId)),
+    [nodes, selectedId],
+  );
   const filterSignature = JSON.stringify([filterKey, itemSignature]);
+  const filterSignatureRef = useRef(filterSignature);
+  filterSignatureRef.current = filterSignature;
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [filterFolds, setFilterFolds] = useState<{ key: string; ids: Set<string> }>(() => ({
     key: filterSignature,
     ids: new Set(),
   }));
-  const effectiveFolds = filtered
-    ? filterFolds.key === filterSignature ? filterFolds.ids : new Set<string>()
-    : collapsed;
-  const visible = flattenFileTree(nodes, effectiveFolds);
-  const visibleSignature = JSON.stringify(visible.map((node) => node.id));
+  const effectiveFolds = useMemo(
+    () =>
+      filtered
+        ? filterFolds.key === filterSignature
+          ? filterFolds.ids
+          : new Set<string>()
+        : collapsed,
+    [filtered, filterFolds, filterSignature, collapsed],
+  );
+  const visible = useMemo(() => flattenFileTree(nodes, effectiveFolds), [nodes, effectiveFolds]);
   const [preferredId, setPreferredId] = useState<string | undefined>(() =>
     resolveFileTreeFocus(nodes, new Set(), undefined, selectedId),
   );
@@ -85,43 +131,29 @@ function ScopedFileTree({
   selectedNode.current = selectedNodeId;
   const typeahead = useRef({ text: '', at: 0 });
 
-  /** Reveal within the tree's own scroller, never scroll the document or a dialog. */
-  function revealRow(element: HTMLElement | undefined) {
-    if (!element || !element.getClientRects().length) return;
-    let scroller: HTMLElement | null = root.current;
-    while (scroller && scroller !== document.body && scroller !== document.documentElement) {
-      const overflow = getComputedStyle(scroller).overflowY;
-      if ((overflow === 'auto' || overflow === 'scroll') && scroller.scrollHeight > scroller.clientHeight) {
-        const itemRect = element.getBoundingClientRect();
-        const scrollRect = scroller.getBoundingClientRect();
-        const top = scrollRect.top + scroller.clientTop;
-        const bottom = top + scroller.clientHeight;
-        if (itemRect.top < top) scroller.scrollTop += itemRect.top - top;
-        else if (itemRect.bottom > bottom) scroller.scrollTop += itemRect.bottom - bottom;
-        return;
-      }
-      scroller = scroller.parentElement;
-      if (scroller && !scroller.classList.contains('file-navigator') &&
-          !scroller.classList.contains('file-navigator-body') && scroller !== root.current) return;
-    }
-  }
+  const focusNode = useCallback(
+    (id: string | undefined) => {
+      if (!id || disabled) return;
+      setPreferredId(id);
+      const element = rows.current.get(id);
+      element?.focus({ preventScroll: true });
+      revealRow(root.current, element);
+    },
+    [disabled],
+  );
 
-  function focusNode(id: string | undefined) {
-    if (!id || disabled) return;
-    setPreferredId(id);
-    const element = rows.current.get(id);
-    element?.focus({ preventScroll: true });
-    revealRow(element);
-  }
-
-  function updateFolds(update: (current: Set<string>) => Set<string>) {
-    if (filtered) {
-      setFilterFolds((previous) => ({
-        key: filterSignature,
-        ids: update(previous.key === filterSignature ? previous.ids : new Set()),
-      }));
-    } else setCollapsed(update);
-  }
+  const updateFolds = useCallback(
+    (update: (current: Set<string>) => Set<string>) => {
+      if (filtered) {
+        const key = filterSignatureRef.current;
+        setFilterFolds((previous) => ({
+          key,
+          ids: update(previous.key === key ? previous.ids : new Set()),
+        }));
+      } else setCollapsed(update);
+    },
+    [filtered],
+  );
 
   function toggleFolder(id: string) {
     if (disabled) return;
@@ -133,7 +165,7 @@ function ScopedFileTree({
     });
   }
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const clearedFilters = previousFiltered.current && !filtered;
     const enteredFilters = !previousFiltered.current && filtered;
     const restoredSelection = clearedFilters && previousUnfilteredSelection.current === selectionSignature;
@@ -155,19 +187,24 @@ function ScopedFileTree({
     }
     // Filtering must not make every returning entry look like a newly added file.
     if (!filtered) {
-      for (const item of items) {
-        if (previousUnfiltered.current.get(item.id) !== item.path)
-          fileTreeAncestors(nodes, item.id).forEach((id) => revealIds.add(id));
+      for (const item of stableItems) {
+        if (previousUnfiltered.current.get(item.id) !== item.path) {
+          let parentId = nodeById.get(fileTreeLeafId(item.id))?.parentId;
+          while (parentId) {
+            revealIds.add(parentId);
+            parentId = nodeById.get(parentId)?.parentId;
+          }
+        }
       }
-      previousUnfiltered.current = new Map(items.map((item) => [item.id, item.path]));
+      previousUnfiltered.current = new Map(stableItems.map((item) => [item.id, item.path]));
     }
     if (revealIds.size) updateFolds((previous) => {
       if (![...revealIds].some((id) => previous.has(id))) return previous;
       return new Set([...previous].filter((id) => !revealIds.has(id)));
     });
-  }, [selectionSignature, itemSignature, filtered]);
+  }, [selectionSignature, filtered, filterSignature, selectedId, ancestors, stableItems, nodeById, updateFolds]);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const active = document.activeElement;
     if (focusWithin.current && active !== document.body && !root.current?.contains(active))
       focusWithin.current = false;
@@ -178,12 +215,12 @@ function ScopedFileTree({
     } else if (focusWithin.current && active === document.body) focusNode(focusId);
     const reveal = pendingReveal.current;
     if (reveal && visible.some((node) => node.id === reveal)) {
-      revealRow(rows.current.get(reveal));
+      revealRow(root.current, rows.current.get(reveal));
       pendingReveal.current = undefined;
     }
-  }, [visibleSignature, focusId, selectedNodeId, selectionSignature]);
+  }, [visible, focusId, focusNode, selectionSignature]);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
     let frame = 0;
@@ -198,9 +235,12 @@ function ScopedFileTree({
       if (changed) element.style.setProperty('--file-tree-max-height', height);
       if (visibleNow && (changed || resized || !wasVisible)) {
         const focused = document.activeElement;
-        revealRow(focusWithin.current && focused instanceof HTMLElement && element.contains(focused)
-          ? focused
-          : rows.current.get(selectedNode.current ?? ''));
+        revealRow(
+          element,
+          focusWithin.current && focused instanceof HTMLElement && element.contains(focused)
+            ? focused
+            : rows.current.get(selectedNode.current ?? ''),
+        );
       }
       resized = false;
       wasVisible = visibleNow;
@@ -281,8 +321,6 @@ function ScopedFileTree({
     return siblings.map((node, index) => {
       const expanded = node.type === 'folder' && !effectiveFolds.has(node.id);
       const selected = node.type === 'file' && node.item.id === selectedId;
-      const change = node.type === 'file' ? node.item.changeDescription : undefined;
-      const changeLabel = change ? `${change} in working copy` : undefined;
       const containsSelection = node.type === 'folder' && !expanded && ancestors.includes(node.id);
       const groupId = `${treeId}-group-${encodeURIComponent(node.id)}`;
       const common = {
@@ -300,12 +338,7 @@ function ScopedFileTree({
         onFocus: () => { setPreferredId(node.id); },
         onKeyDown: (event: KeyboardEvent<HTMLElement>) => onKeyDown(event, node),
       };
-      const label = (
-        <>
-          <span className="file-tree-label">{node.name}</span>
-          {change && <span className="file-tree-change" aria-hidden="true">{change === 'Added' ? 'A' : 'M'}</span>}
-        </>
-      );
+      const label = <span className="file-tree-label">{node.name}</span>;
       return (
         <li key={node.id} role="none" className="file-tree-branch">
           <Tooltip>
@@ -340,7 +373,6 @@ function ScopedFileTree({
                     href={hrefForItem(node.item)}
                     aria-label={`Open ${node.path || 'unnamed entry'}`}
                     aria-selected={selected}
-                    aria-description={changeLabel}
                     aria-current={selected ? 'true' : undefined}
                     aria-disabled={disabled || undefined}
                     data-file-path={node.path}
@@ -361,7 +393,6 @@ function ScopedFileTree({
                   className={`file-tree-row content-file-button${selected ? ' is-selected' : ''}`}
                   aria-label={`Open ${node.path || 'unnamed entry'}`}
                   aria-selected={selected}
-                  aria-description={changeLabel}
                   data-file-path={node.path}
                   disabled={disabled}
                   onClick={() => onSelectItem?.(node.item)}
@@ -373,7 +404,6 @@ function ScopedFileTree({
             </TooltipTrigger>
             <TooltipContent side="right" className="file-tree-tooltip max-w-[min(28rem,calc(100vw-2rem))] flex-col items-start break-all text-sm">
               <span>{node.path || 'Unnamed entry'}</span>
-              {changeLabel && <span>{changeLabel}</span>}
               {node.type === 'folder' && !expanded && (
                 <span>
                   {node.fileCount} {node.fileCount === 1 ? 'file' : 'files'}

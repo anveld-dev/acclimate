@@ -9,7 +9,6 @@ Fixture success does not qualify any external identity provider or deployment.
 import argparse
 from datetime import datetime, timezone
 import json
-import os
 import ssl
 import sys
 from pathlib import Path
@@ -18,10 +17,17 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 ROOT = Path(__file__).resolve().parents[2]
-if sys.version_info < (3,11) and (ROOT/'.venv-bdd/bin/python').exists():
-    executable=ROOT/'.venv-bdd/bin/python'
-    os.execv(str(executable),[str(executable),__file__,*sys.argv[1:]])
-if str(ROOT) not in sys.path: sys.path.insert(0,str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.testing.runtime import ensure_venv_python
+
+if __name__ == '__main__':
+    ensure_venv_python(
+        (3, 11),
+        ROOT / '.venv-bdd',
+        'Console protocol check requires Python 3.11+; use a Python 3.11+ .venv-bdd.',
+        script=__file__,
+    )
 from scripts.bdd.world import World
 from scripts.bdd.browser import BrowserFixture
 

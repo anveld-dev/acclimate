@@ -359,3 +359,113 @@ async fn a_converted_import_row_keeps_its_own_input_and_expected_answer() {
         .collect();
     assert_eq!(kept, expected);
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn unsupported_format_and_oversized_direct_exact_and_multibatch_sibling_cancellation() {
+    let f = Fixture::new().await;
+    f.enroll().await;
+    let person = format!("console/{}", session(&f, "editor").await);
+
+    // Unsupported format is rejected before reading/processing the body.
+    let (status, err_body) =
+        import(&f, &person, "notes.pdf", "application/pdf", "not-parsed").await;
+    assert_eq!(status, 400);
+    assert!(err_body.to_string().contains("Unsupported import format"));
+
+    // An oversized direct-exact row is set aside as too-large instead of failing validation.
+    let oversized_row = json!({"input": "x".repeat(70_000), "expected": "short"});
+    let (status, receipt) = import(
+        &f,
+        &person,
+        "oversized.jsonl",
+        "application/jsonl",
+        &oversized_row.to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(
+        (
+            receipt["converted"].as_i64(),
+            receipt["setAsideCount"].as_i64(),
+            receipt["pending"].as_i64()
+        ),
+        (Some(0), Some(1), Some(0))
+    );
+
+    // Multi-batch conversion (> 16 rows) creates 2 conversion rollouts; failing batch 1 cancels batch 2.
+    let rows: Vec<Value> = (1..=18)
+        .map(|i| json!({"transcript": format!("User question {i}")}))
+        .collect();
+    let (status, multi) = import(
+        &f,
+        &person,
+        "multi.jsonl",
+        "application/jsonl",
+        &jsonl(&rows),
+    )
+    .await;
+    assert_eq!(status, 200, "{multi}");
+    assert_eq!(multi["pending"], 18);
+
+    let batch1 = conversion_lease(&f).await;
+    let batch2 = conversion_lease(&f).await;
+    assert_ne!(batch1["leaseId"], batch2["leaseId"]);
+
+    // Invalid conversion on batch 1 transitions batch 1 to failed and cancels batch 2 immediately.
+    let bad_report = json!({"cards":[{"row":999,"group":"g","input":"q","grader":{"type":"exact","expected":"a"},"criteriaDrafted":false}],"setAside":[],"judgeLog":[],"tokens":{"judge":{"input":1,"output":1}}});
+    assert_eq!(
+        act(&f.internal(), &batch1, "result", bad_report).await.0,
+        400
+    );
+
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM learning_rollouts l JOIN learning_task_imports i ON i.conversion_trial=l.trial_id WHERE i.id=$1 ORDER BY status",
+    )
+    .bind(Uuid::parse_str(multi["importId"].as_str().unwrap()).unwrap())
+    .fetch_all(&f.state.db)
+    .await
+    .unwrap();
+    assert_eq!(statuses, ["cancelled", "failed"]);
+
+    let import_doc = f
+        .ok(
+            "GET",
+            &format!("/tasks/imports/{}", multi["importId"].as_str().unwrap()),
+            &person,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(import_doc["status"], "failed");
+    assert_eq!(
+        import_doc["message"],
+        "Executor returned invalid conversion material"
+    );
+
+    // Submitting batch 2 after it was cancelled returns 409 without overwriting failure.
+    let valid_batch2_cards: Vec<_> = batch2["material"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!({"row":r["row"],"group":r["source"],"input":"q","criteriaDrafted":false,"grader":{"type":"exact","expected":"a"}}))
+        .collect();
+    let batch2_report = json!({"cards":valid_batch2_cards,"setAside":[],"judgeLog":[],"tokens":{"judge":{"input":1,"output":1}}});
+    assert_eq!(
+        act(&f.internal(), &batch2, "result", batch2_report).await.0,
+        409
+    );
+    let import_doc_after = f
+        .ok(
+            "GET",
+            &format!("/tasks/imports/{}", multi["importId"].as_str().unwrap()),
+            &person,
+            None,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        import_doc_after["message"],
+        "Executor returned invalid conversion material"
+    );
+}

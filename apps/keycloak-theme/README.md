@@ -1,6 +1,6 @@
 # Acclimate sign-in
 
-This Keycloakify app produces the `acclimate` login and email themes. It uses the console's [shared color tokens](../console/src/theme/tokens.css) and Inter font. Keycloakify's maintained pages handle credentials, MFA, recovery and passkeys; we supply the layout and styling.
+This Keycloakify app produces the `acclimate` login and email themes. It uses `@acclimate/brand/tokens.css` ([`apps/brand/tokens.css`](../brand/tokens.css)) and Inter font. Keycloakify's maintained pages handle credentials, MFA, recovery and passkeys; we supply the layout and styling.
 
 Run `npm run build:theme` from the repository root with Java 17+ and Apache Maven installed. The result is `apps/keycloak-theme/dist_keycloak/acclimate-keycloak-theme.jar`, targeting our Keycloak 26 deployment.
 

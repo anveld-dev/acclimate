@@ -6,8 +6,9 @@ x-logging: &logging
     max-file: "5"
 services:
   keycloak-db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
     logging: *logging
+    security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_DB: keycloak
@@ -24,6 +25,7 @@ services:
       retries: 20
   keycloak:
     logging: *logging
+    security_opt: [no-new-privileges:true]
     # No image is published. Every up rebuilds it from this checkout, from cache when unchanged,
     # so an upgrade applies the Keycloak version the checkout pins.
     pull_policy: build

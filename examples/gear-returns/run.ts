@@ -55,7 +55,8 @@ function parseCsv(text: string): { input: string; expected: string }[] {
     } else if (!quoted && c === ',') {
       row.push(field);
       field = '';
-    } else if (!quoted && c === '\n') {
+    } else if (!quoted && (c === '\r' || c === '\n')) {
+      if (c === '\r' && text[i + 1] === '\n') i++;
       row.push(field);
       rows.push(row);
       row = [];
@@ -63,6 +64,10 @@ function parseCsv(text: string): { input: string; expected: string }[] {
     } else {
       field += c;
     }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
   }
   return rows.slice(1).map(([input, expected]) => ({ input, expected }));
 }

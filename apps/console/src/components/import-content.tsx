@@ -110,16 +110,17 @@ export function ImportContent({
   const [reading, setReading] = useState(false);
   const readSequence = useRef(0);
   useEffect(() => {
-    readSequence.current++;
+    const sequence = readSequence;
+    sequence.current++;
     setError('');
     setCollision(null);
     setReading(false);
     onReadingChange?.(false);
     return () => {
-      readSequence.current++;
+      sequence.current++;
+      onReadingChange?.(false);
     };
   }, [payload, onReadingChange]);
-  useEffect(() => () => onReadingChange?.(false), [onReadingChange]);
   async function read(entries: ImportEntry[]) {
     const sequence = ++readSequence.current;
     setCollision(null);

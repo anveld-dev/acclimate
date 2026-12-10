@@ -23,7 +23,7 @@ pub use learning::optimizer::{
     ModelError, ModelFuture, ModelOutcome, OpenAiModel, OptimizerKind, OptimizerModel,
     OptimizerPrompt, optimizer_prompt,
 };
-pub use learning::worker::learning_worker;
+pub use learning::worker::{WorkerTimings, learning_worker, learning_worker_with_timings};
 mod machine_tokens;
 pub mod mail;
 pub mod proposal_edits;
@@ -47,6 +47,8 @@ pub struct AppState {
     pub access: Arc<AccessConfig>,
     pub runtime: Arc<RuntimeStatus>,
     pub optimizer: Option<Arc<dyn OptimizerModel>>,
+    pub provider_key: Option<Arc<crate::executor::ProviderKey>>,
+    pub provider_http_hosts: Arc<str>,
 }
 #[derive(Debug)]
 pub(crate) struct ApiErr(StatusCode, &'static str, String, Option<Value>);
@@ -58,11 +60,20 @@ impl ApiErr {
 }
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
+        let request_id = Uuid::new_v4().to_string();
+        if self.0.is_server_error() {
+            eprintln!(
+                "request_id={request_id} status={} code={} message={}",
+                self.0.as_u16(),
+                self.1,
+                self.2
+            );
+        }
         let b = Json(ApiError {
             error: ErrorDetail {
                 code: self.1.into(),
                 message: self.2,
-                request_id: Uuid::new_v4().to_string(),
+                request_id,
                 details: self.3,
             },
         });
@@ -95,6 +106,12 @@ pub(crate) fn json_body<T: serde::de::DeserializeOwned>(
             "Expected Content-Type: application/json",
         ));
     }
+    json_bytes(body)
+}
+
+/// Parse a JSON request body with the standard field-level 400 error envelope without
+/// requiring `Content-Type: application/json`.
+pub(crate) fn json_bytes<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     match Json::<T>::from_bytes(body) {
         Ok(Json(value)) => Ok(value),
         Err(axum::extract::rejection::JsonRejection::JsonDataError(e)) => {
@@ -139,7 +156,10 @@ pub(crate) fn digest(b: &[u8]) -> String {
 }
 
 pub(crate) fn path(s: &str) -> ApiResult<Uuid> {
-    Uuid::parse_str(s).map_err(|_| err(StatusCode::BAD_REQUEST, "invalid_content", "Invalid UUID"))
+    (s.len() == 36)
+        .then(|| Uuid::parse_str(s).ok())
+        .flatten()
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_content", "Invalid UUID"))
 }
 async fn request_limits<const INTERNAL: bool>(
     request: axum::extract::Request,
@@ -148,39 +168,62 @@ async fn request_limits<const INTERNAL: bool>(
     static REQUESTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     static EXECUTOR_REQUESTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
-    let semaphore = (if INTERNAL {
-        &EXECUTOR_REQUESTS
+    static EXECUTOR_POLLS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let matched = request.extensions().get::<axum::extract::MatchedPath>();
+    let semaphore = if INTERNAL {
+        if matched.is_some_and(|p| p.as_str() == "/internal/executor/leases") {
+            EXECUTOR_POLLS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(256)))
+        } else {
+            EXECUTOR_REQUESTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+        }
     } else {
-        &REQUESTS
-    })
-    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)));
+        REQUESTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+    };
     let Ok(_permit) = semaphore.try_acquire() else {
-        return err(
+        let mut response = err(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "Service is busy",
         )
         .into_response();
+        if !INTERNAL {
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+        }
+        return response;
     };
     let import = request.method() == axum::http::Method::POST
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == learning::IMPORT_ROUTE);
+        && matched.is_some_and(|path| path.as_str() == learning::IMPORT_ROUTE);
     let deadline = std::time::Duration::from_secs(if import { 600 } else { 30 });
-    match tokio::time::timeout(deadline, next.run(request)).await {
-        Ok(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            if INTERNAL {
-                "Request exceeds 32 MiB"
-            } else if import {
-                "Import exceeds 64 MiB"
-            } else {
-                "Request exceeds 2MiB"
-            },
-        )
-        .into_response(),
+    let mut response = match tokio::time::timeout(deadline, next.run(request)).await {
+        Ok(response)
+            if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+                && !response
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.trim()
+                            .to_ascii_lowercase()
+                            .starts_with("application/json")
+                    }) =>
+        {
+            err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                if INTERNAL {
+                    "Request exceeds 32 MiB"
+                } else if import {
+                    "Import exceeds 64 MiB"
+                } else {
+                    "Request exceeds 2MiB"
+                },
+            )
+            .into_response()
+        }
         Ok(response) => response,
         Err(_) => err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -188,18 +231,23 @@ async fn request_limits<const INTERNAL: bool>(
             "Request timed out",
         )
         .into_response(),
+    };
+    if !INTERNAL {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
     }
+    response
 }
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let v1 = Router::new()
         .merge(commands::routes())
         .merge(integrations::routes())
         .merge(workspaces::routes())
         .merge(invitations::routes())
         .merge(learning::routes())
         .merge(machine_tokens::routes())
-        .route("/health", get(|| async { "ok" }))
-        .route("/ready", get(runtime::readiness))
         .route(
             "/v1/workspaces/{project}/bundle-setups",
             post(bundles::create_setup),
@@ -228,17 +276,22 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{project}/bundles/{bundle}/channels/{channel}/releases",
             get(channels::list_promotions).post(channels::promote),
         )
-        .fallback(|| async { err(StatusCode::NOT_FOUND, "not_found", "Route not found") })
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .layer(axum::middleware::from_fn_with_state(
+        .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::session_context,
-        ))
+        ));
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/ready", get(runtime::readiness))
+        .merge(v1)
+        .fallback(|| async { err(StatusCode::NOT_FOUND, "not_found", "Route not found") })
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::from_fn(request_limits::<false>))
         .with_state(state)
 }
 
-pub(crate) fn db(_e: impl std::fmt::Display) -> ApiErr {
+pub(crate) fn db(e: impl std::fmt::Display) -> ApiErr {
+    eprintln!("database error: {e}");
     ApiErr(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
@@ -282,5 +335,119 @@ mod validation_tests {
             ],
         };
         assert!(bundles::validate_payload(&p).is_err());
+    }
+    #[test]
+    fn error_detail_omits_null_details_and_preserves_present_details() {
+        let plain = serde_json::to_value(ApiError {
+            error: ErrorDetail {
+                code: "invalid_content".into(),
+                message: "Bad".into(),
+                request_id: "req-1".into(),
+                details: None,
+            },
+        })
+        .unwrap();
+        assert!(plain["error"].as_object().unwrap().get("details").is_none());
+        let with_details = serde_json::to_value(ApiError {
+            error: ErrorDetail {
+                code: "conflict".into(),
+                message: "Conflict".into(),
+                request_id: "req-2".into(),
+                details: Some(serde_json::json!({"field": "name"})),
+            },
+        })
+        .unwrap();
+        assert_eq!(with_details["error"]["details"]["field"], "name");
+    }
+    #[test]
+    fn path_requires_canonical_36_char_hyphenated_uuid() {
+        assert!(path("abcdefab-1111-4111-8111-111111111111").is_ok());
+        assert!(path("ABCDEFAB-1111-4111-8111-111111111111").is_ok());
+        assert!(path("abcdefab111141118111111111111111").is_err());
+        assert!(path("{abcdefab-1111-4111-8111-111111111111}").is_err());
+    }
+    #[tokio::test]
+    async fn health_and_404_skip_session_context_and_set_no_store() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let state = AppState {
+            db: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://127.0.0.1:1/unused")
+                .unwrap(),
+            grants: Arc::new(vec![]),
+            access: Arc::new(
+                AccessConfig::new(
+                    "https://fixture.example".into(),
+                    "fixture-login".into(),
+                    "fixture-console".into(),
+                    vec![OperatorIdentity {
+                        issuer: "https://fixture.example".into(),
+                        subject: "operator".into(),
+                    }],
+                    &[],
+                )
+                .unwrap(),
+            ),
+            runtime: Arc::new(RuntimeStatus::new()),
+            optimizer: None,
+            provider_key: None,
+            provider_http_hosts: Arc::from(""),
+        };
+        let app = router(state);
+        for (uri, expected_status) in [
+            ("/health", StatusCode::OK),
+            ("/nonexistent", StatusCode::NOT_FOUND),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer acm_machine_token_would_hit_db")
+                        .header("x-acclimate-session", "session-secret-would-hit-db")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status, "{uri}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+            let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+        }
+        // JSON 413 from handler (encode_payload) is preserved; plain-text DefaultBodyLimit 413 is rewritten.
+        let large_text = "x".repeat(1_050_000);
+        let p = BundlePayload {
+            schema_version: 1,
+            files: vec![BundleFile {
+                path: "a.md".into(),
+                kind: "instruction".into(),
+                text: large_text,
+            }],
+        };
+        assert_eq!(
+            encode_payload(&p).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let oversized = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/workspaces/p/bundles")
+                    .body(Body::from(vec![b'a'; 2 * 1024 * 1024 + 1]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(oversized.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "payload_too_large");
+        assert_eq!(body["error"]["message"], "Request exceeds 2MiB");
     }
 }

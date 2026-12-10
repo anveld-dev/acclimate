@@ -41,23 +41,24 @@ pub(super) async fn set_provider(
     if a.user_id.is_none() {
         return Err(denied());
     }
-    let input: Provider = parse(&body(raw)?)?;
-    let key = std::env::var("ACCLIMATE_PROVIDER_ENCRYPTION_KEY")
-        .ok()
-        .and_then(|k| crate::executor::ProviderKey::from_hex(&k).ok())
-        .ok_or_else(|| {
-            err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "provider-unavailable",
-                "Provider encryption unavailable",
-            )
-        })?;
+    let mut input: Provider = parse(&body(raw)?)?;
+    for model in &mut input.allowed_models {
+        *model = model.trim().to_owned();
+    }
+    let key = s.provider_key.as_deref().ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider-unavailable",
+            "Provider encryption unavailable",
+        )
+    })?;
     key.store_in(
         &mut tx,
         &p,
         &input.base_url,
         &input.allowed_models,
         input.api_key.as_deref(),
+        &s.provider_http_hosts,
     )
     .await
     .map_err(|e| {

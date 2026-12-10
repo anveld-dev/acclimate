@@ -75,10 +75,16 @@ impl Task {
 }
 pub(super) fn validate(t: &Task) -> ApiResult<()> {
     if !crate::executor::trials::valid_grader(&t.grader)
-        || t.input.to_string().len() > 65536
+        || t.input.to_string().len() > 65_536
         || t.grader
             .get("expected")
-            .is_some_and(|x| x.to_string().len() > 65536)
+            .is_some_and(|x| x.to_string().len() > 65_536)
+        || t.grader
+            .get("reference")
+            .is_some_and(|x| x.to_string().len() > 65_536)
+        || t.grader
+            .get("criteria")
+            .is_some_and(|x| x.to_string().len() > 65_536)
     {
         return Err(invalid("Invalid task input or grader"));
     }
@@ -593,5 +599,33 @@ mod tests {
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         walk(&root, &root);
+    }
+
+    #[test]
+    fn validate_bounds_reference_and_criteria_sizes() {
+        let ok = Task::pending(
+            json!("q"),
+            json!({"type": "criteria", "criteria": ["c"], "reference": "r"}),
+            "g".into(),
+            "console",
+            "op",
+        );
+        assert!(validate(&ok).is_ok());
+        let big_ref = Task::pending(
+            json!("q"),
+            json!({"type": "criteria", "criteria": ["c"], "reference": "x".repeat(65_537)}),
+            "g".into(),
+            "console",
+            "op",
+        );
+        assert!(validate(&big_ref).is_err());
+        let big_criteria = Task::pending(
+            json!("q"),
+            json!({"type": "criteria", "criteria": ["x".repeat(65_537)]}),
+            "g".into(),
+            "console",
+            "op",
+        );
+        assert!(validate(&big_criteria).is_err());
     }
 }

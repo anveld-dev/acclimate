@@ -103,5 +103,6 @@ pub struct ErrorDetail {
     pub code: String,
     pub message: String,
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }

@@ -11,10 +11,10 @@ import {
   FailureCause,
   ImprovementMemory,
   LearningRoundDetail,
-  RoundOutcome,
   VersionId,
-  scoreText,
 } from './learning-details';
+import { ScoreCurves } from './learning-score-curves';
+import { RoundList, rollbackDescription } from './learning-round-list';
 import { ReceiptTime } from './receipt-time';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -31,7 +31,8 @@ import { Field, FieldGrid } from './ui/field';
 import { StatusBadge, type StatusTone } from './status-badge';
 import { ConsoleLink } from './console-link';
 import { percent } from '../lib/format';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table';
+
+export { ScoreCurves, RoundList };
 
 export const learningTabs = ['overview', 'tasks', 'settings', 'memory'] as const;
 export type LearningTab = (typeof learningTabs)[number];
@@ -54,225 +55,6 @@ export function learningTab(search: Record<string, unknown>): LearningTab {
 }
 
 type ReadyState = Extract<LearningState, { ok: true }>;
-
-const chart = { width: 840, height: 196, left: 72, right: 812, top: 14, bottom: 160 } as const;
-
-/** Whole points between two scores, signed, for the readout under each figure. */
-function pointsText(from: number, to: number) {
-  const points = Math.round((to - from) * 100);
-  return points === 0 ? 'level' : `${points > 0 ? '+' : '−'}${Math.abs(points)} pts`;
-}
-
-/** Round numbers to label on the x axis: every round when there are few, otherwise about six. */
-function roundTicks(first: number, last: number) {
-  if (last - first <= 12) return Array.from({ length: last - first + 1 }, (_, i) => first + i);
-  const step = Math.ceil((last - first) / 6);
-  const ticks: number[] = [];
-  for (let n = first; n < last; n += step) ticks.push(n);
-  if (last - ticks[ticks.length - 1] < step / 2) ticks.pop();
-  return [...ticks, last];
-}
-
-function ScoreCurves({ rounds }: { rounds: LearningRoundSummary[] }) {
-  const completed = rounds
-    .filter(({ state }) => state === 'completed')
-    .sort((a, b) => a.number - b.number);
-  if (!completed.some((round) => round.evolveScore !== null || round.heldOutScore !== null))
-    return <p className="score-empty">Scores appear as rounds complete.</p>;
-  const first = completed[0].number;
-  const last = completed[completed.length - 1].number;
-  const span = chart.right - chart.left;
-  const x = (number: number) =>
-    first === last
-      ? chart.left + span / 2
-      : chart.left + ((number - first) / (last - first)) * span;
-  const y = (value: number) => chart.bottom - value * (chart.bottom - chart.top);
-  const series = [
-    { field: 'evolveScore', key: 'evolve', name: 'Evolve score', color: 'var(--chart-1)' },
-    {
-      field: 'heldOutScore',
-      key: 'held-out',
-      name: 'Held-out score (monitoring only)',
-      color: 'var(--chart-2)',
-    },
-  ] as const;
-  const changes = completed.filter(
-    (round, index) => index > 0 && completed[index - 1].taskRevision !== round.taskRevision,
-  );
-  return (
-    <div className="score-instrument">
-      <ul aria-label="Score series" className="score-readout">
-        {series.map(({ field, key, name }) => {
-          const measured = completed.filter((round) => round[field] !== null);
-          const latest = measured.at(-1);
-          const start = measured[0];
-          const value = latest?.[field] ?? null;
-          return (
-            <li key={key} className="score-figure" data-series={key}>
-              <span className="score-name">
-                <span aria-hidden="true" className="score-swatch" />
-                {name}
-              </span>
-              <span className="score-num">
-                {value === null ? (
-                  '—'
-                ) : (
-                  <>
-                    {Math.round(value * 100)}
-                    <small>%</small>
-                  </>
-                )}
-              </span>
-              <span className="score-caption">
-                {latest ? (
-                  <>
-                    Round {latest.number}
-                    {start && start !== latest && start[field] !== null && value !== null && (
-                      <>
-                        {' · '}
-                        <b>{pointsText(start[field], value)}</b> vs round {start.number}
-                      </>
-                    )}
-                  </>
-                ) : (
-                  'Not measured yet'
-                )}
-              </span>
-            </li>
-          );
-        })}
-        {changes.length > 0 && (
-          <li className="score-marker">
-            <span aria-hidden="true" className="score-swatch" />
-            Task set changed
-          </li>
-        )}
-      </ul>
-      {/* Below ~38rem the chart scrolls instead of shrinking its labels past legibility. */}
-      <div className="score-plot" role="region" aria-label="Score chart" tabIndex={0}>
-        <svg
-          viewBox={`0 0 ${chart.width} ${chart.height}`}
-          role="img"
-          aria-label="Measured scores by completed round"
-          className="score-chart"
-        >
-          {[0, 0.25, 0.5, 0.75, 1].map((value) => (
-            <g key={value} className="score-grid" data-base={value === 0 || undefined}>
-              <line x1={chart.left - 24} x2={chart.right + 16} y1={y(value)} y2={y(value)} />
-              <text x={chart.left - 32} y={y(value) + 4} textAnchor="end">
-                {percent(value)}
-              </text>
-            </g>
-          ))}
-          <g className="score-axis">
-            <text x={chart.left - 32} y={chart.height - 10} textAnchor="end">
-              Round
-            </text>
-            {roundTicks(first, last).map((number) => (
-              <g key={number}>
-                <line x1={x(number)} x2={x(number)} y1={chart.bottom} y2={chart.bottom + 5} />
-                <text x={x(number)} y={chart.height - 10} textAnchor="middle">
-                  {number}
-                </text>
-              </g>
-            ))}
-          </g>
-          {changes.map((round) => (
-            <g key={round.id} className="score-change">
-              <line x1={x(round.number)} x2={x(round.number)} y1={chart.top - 8} y2={chart.bottom}>
-                <title>Task set changed</title>
-              </line>
-              {changes.length <= 2 && (
-                <text x={x(round.number) + 6} y={chart.top - 2}>
-                  Task set changed
-                </text>
-              )}
-            </g>
-          ))}
-          {series.map(({ field, key, name, color }) => {
-            const measured = completed.filter((round) => round[field] !== null);
-            const latest = measured.at(-1);
-            return (
-              <g key={field} className="score-series" data-series={key} fill={color} stroke={color}>
-                {completed.map((round, index) => {
-                  const value = round[field];
-                  if (value === null) return null;
-                  const previous = completed[index - 1];
-                  const previousValue = previous?.[field];
-                  const changed = previous && previous.taskRevision !== round.taskRevision;
-                  return (
-                    !changed &&
-                    previousValue != null &&
-                    previous.number + 1 === round.number && (
-                      <line
-                        key={round.id}
-                        x1={x(previous.number)}
-                        x2={x(round.number)}
-                        y1={y(previousValue)}
-                        y2={y(value)}
-                      />
-                    )
-                  );
-                })}
-                {completed.map((round) => {
-                  const value = round[field];
-                  if (value === null) return null;
-                  const end = round === latest;
-                  return (
-                    <g key={round.id}>
-                      {end && (
-                        <circle className="score-halo" cx={x(round.number)} cy={y(value)} r="11" />
-                      )}
-                      <circle
-                        className="score-node"
-                        data-end={end || undefined}
-                        cx={x(round.number)}
-                        cy={y(value)}
-                        r={end ? 5.5 : 4.5}
-                      >
-                        <title>{`Round ${round.number} · ${name} · ${percent(value)}`}</title>
-                      </circle>
-                    </g>
-                  );
-                })}
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-      <div className="score-foot">
-        <p>
-          Small held-out sets make scores noisy: with 20 tasks, one task that changes from pass to
-          fail moves the score by five points, so compare rounds that use the same task set.
-        </p>
-        <details className="score-data">
-          <summary>Score data</summary>
-          <div className="score-data-table">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Round</TableHead>
-                  {series.map(({ name }) => (
-                    <TableHead key={name}>{name}</TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {completed.map((round) => (
-                  <TableRow key={round.id}>
-                    <TableHead scope="row">{round.number}</TableHead>
-                    <TableCell className="data-value">{scoreText(round.evolveScore)}</TableCell>
-                    <TableCell className="data-value">{scoreText(round.heldOutScore)}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </details>
-      </div>
-    </div>
-  );
-}
 
 /** The loop's state as a badge: running, waiting, paused, stopped or not set up. */
 function loopBadge(loop: LearningLoop | null): { label: string; tone: StatusTone } {
@@ -333,9 +115,9 @@ function LoopMessages({
               Round {latest.number} failed. {latest.reason && describeLearning(latest.reason)}
             </>
           )}{' '}
-          <a className="learning-inline-link" href={href(latest.id)}>
+          <ConsoleLink className="learning-inline-link" href={href(latest.id)}>
             Inspect round {latest.number}
-          </a>
+          </ConsoleLink>
         </p>
       )}
     </div>
@@ -373,10 +155,10 @@ function ActiveRound({
     <section aria-label="Active round" className="learning-round">
       <div className="learning-round-head">
         <span className="learning-round-dot" data-live={live || undefined} aria-hidden="true" />
-        <a className="learning-round-link" href={href(active.id)}>
+        <ConsoleLink className="learning-round-link" href={href(active.id)}>
           Round {active.number}
           <ArrowRight aria-hidden="true" />
-        </a>
+        </ConsoleLink>
         {progress && (
           <p className="learning-round-count">
             {progress.scored} of {progress.total} rollouts scored
@@ -428,146 +210,6 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
     </div>
   );
 }
-
-function RoundList({
-  rounds,
-  href,
-  rollback,
-  manage,
-  history,
-  head,
-}: {
-  rounds: LearningRoundSummary[];
-  href: (id: string) => string;
-  history: ReadyState['history'];
-  head: string | null;
-  manage: boolean;
-  rollback?: (id: string) => void;
-}) {
-  const [before, setBefore] = useState<number>();
-  const page = rounds.filter(({ number }) => before === undefined || number < before).slice(0, 20);
-  const last = page.at(-1)?.number;
-  if (!rounds.length) return <p className="learning-empty">No rounds yet.</p>;
-  const older = last !== undefined && rounds.some(({ number }) => number < last);
-  return (
-    <>
-      <Table className="learning-ledger">
-        <TableHeader>
-          <TableRow>
-            {['Round', 'Trigger', 'Outcome', 'Evolve score', 'Held-out', 'Version', 'Ended'].map(
-              (label) => (
-                <TableHead key={label}>{label}</TableHead>
-              ),
-            )}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {page.map((round) => {
-            const restores = history?.filter((entry) => entry.roundId === round.id) ?? [];
-            return (
-              <TableRow key={round.id} data-round-state={round.state}>
-                <TableHead scope="row">
-                  <a className="learning-round-number" href={href(round.id)}>
-                    {round.number}
-                  </a>
-                </TableHead>
-                <TableCell className="learning-col-trigger">
-                  {round.trigger ? describeLearning(round.trigger) : '—'}
-                </TableCell>
-                <TableCell className="learning-col-outcome">
-                  <RoundOutcome round={round} />
-                  {round.reason && (
-                    <p className="learning-cell-note">{describeLearning(round.reason)}</p>
-                  )}
-                  {round.state === 'failed' && round.failureCause && (
-                    <p className="learning-cell-note">
-                      <FailureCause cause={round.failureCause} />
-                    </p>
-                  )}
-                </TableCell>
-                <TableCell className="data-value learning-col-score">
-                  {round.decision === 'adopted' && round.evolveScore !== null ? (
-                    <>
-                      <span className="learning-score-from">{scoreText(round.incumbentScore)}</span>{' '}
-                      <span aria-hidden="true" className="learning-score-arrow">
-                        →
-                      </span>
-                      <span className="sr-only">to</span>{' '}
-                      <span className="learning-score-to">{percent(round.evolveScore)}</span>
-                    </>
-                  ) : (
-                    scoreText(round.incumbentScore)
-                  )}
-                </TableCell>
-                <TableCell className="data-value learning-col-heldout">
-                  {round.heldOutError
-                    ? round.adoptedVersionId
-                      ? 'This version was released, but the regression check could not run.'
-                      : describeLearning(round.heldOutError)
-                    : scoreText(round.heldOutScore)}
-                </TableCell>
-                <TableCell className="learning-col-version">
-                  {round.adoptedVersionId ? (
-                    <div className="learning-version">
-                      <div className="learning-version-row">
-                        {round.adoptedSample !== null && (
-                          <span className="learning-sample">Sample {round.adoptedSample}</span>
-                        )}
-                        <VersionId id={round.adoptedVersionId} />
-                        {round.adoptedVersionId === head && rollback && (
-                          <span className="learning-rollback">
-                            <LearningConfirm
-                              label="Roll back"
-                              description={rollbackDescription}
-                              onConfirm={() => rollback(round.id)}
-                            />
-                          </span>
-                        )}
-                      </div>
-                      {restores.map((entry) => (
-                        <p key={entry.time} className="learning-cell-note">
-                          Previous version restored by {entry.actor} on{' '}
-                          <ReceiptTime value={entry.time} />.
-                        </p>
-                      ))}
-                      {round.adoptedVersionId !== head && manage && !restores.length && (
-                        <p className="learning-cell-note">
-                          Only the latest release can be rolled back.
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    '—'
-                  )}
-                </TableCell>
-                <TableCell className="learning-col-ended">
-                  {round.endedAt ? <ReceiptTime value={round.endedAt} relative /> : '—'}
-                </TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
-      {(before !== undefined || older) && (
-        <div className="flex justify-end gap-2 border-t px-4 py-3">
-          {before !== undefined && (
-            <Button variant="outline" onClick={() => setBefore(undefined)}>
-              Latest rounds
-            </Button>
-          )}
-          {older && (
-            <Button variant="outline" onClick={() => setBefore(last)}>
-              Older rounds
-            </Button>
-          )}
-        </div>
-      )}
-    </>
-  );
-}
-
-const rollbackDescription =
-  'Release this round’s previous version and block the removed version from future adoption.';
 
 export function BundleLearning({
   scope,
@@ -729,9 +371,9 @@ export function BundleLearning({
                 : provider?.hasKey
                   ? 'Provider verification is pending.'
                   : 'Start requires a verified model provider.')}{' '}
-            <a className="learning-inline-link" href={providerHref}>
+            <ConsoleLink className="learning-inline-link" href={providerHref}>
               Check provider settings
-            </a>
+            </ConsoleLink>
           </p>
         )}
         {(splitDeficit(evolve) > 0 || splitDeficit(held) > 0) && (
@@ -826,10 +468,10 @@ export function BundleLearning({
               </div>
               <div className="learning-alert-actions">
                 <Button asChild variant="outline">
-                  <a href={roundHref(alert.roundId)}>
+                  <ConsoleLink href={roundHref(alert.roundId)}>
                     Inspect round
                     <ArrowRight aria-hidden="true" />
-                  </a>
+                  </ConsoleLink>
                 </Button>
                 {state.canManage &&
                   !(alert.kind === undefined && alert.reverted) &&
@@ -934,9 +576,9 @@ export function BundleLearning({
                               <>
                                 {' '}
                                 from{' '}
-                                <a className="underline" href={roundHref(v.roundId)}>
+                                <ConsoleLink className="underline" href={roundHref(v.roundId)}>
                                   round {v.roundNumber}
-                                </a>
+                                </ConsoleLink>
                               </>
                             )}
                             {v.note && ` · ${v.note}`}
@@ -970,9 +612,9 @@ export function BundleLearning({
           {providerError ? 'Model provider unavailable.' : 'Loading provider…'}
         </span>
       ) : provider.allowedModels.length < 2 ? (
-        <a key="provider" className="underline" href={providerHref}>
+        <ConsoleLink key="provider" className="underline" href={providerHref}>
           Configure two allowed models in workspace settings
-        </a>
+        </ConsoleLink>
       ) : (
         task === judge && <span key="provider">Choose different task and judge models.</span>
       ),

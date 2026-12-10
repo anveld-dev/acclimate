@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  compatibilityIssues,
   createSkillLookup,
   DeliveryError,
   extractBundleSkills,
@@ -18,7 +19,7 @@ import {
   type VerifiedVersion,
 } from '../../src/index.js';
 import { composeCleanup } from '../../src/delivery-source.js';
-import { prepareNativeFiles } from '../../src/native-files.js';
+import { prepareNativeFiles, TranscriptError, transcriptTail } from '../../src/native-files.js';
 
 const payload: BundlePayload = {
   schemaVersion: 1,
@@ -82,6 +83,39 @@ test('extractBundleSkills parses frontmatter and supporting files', () => {
     ],
   });
   assert.equal(literalSkills[0]?.description, 'Line one.\n\nLine two.');
+
+  const quotedSkills = extractBundleSkills({
+    schemaVersion: 1,
+    files: [
+      {
+        path: 'skills/quoted/SKILL.md',
+        kind: 'skill',
+        text: '---\nname: quoted\ndescription: "  keep spaces  "\n---\nBody.',
+      },
+    ],
+  });
+  assert.equal(quotedSkills[0]?.description, '  keep spaces  ');
+
+  const trailingSpacesIssues = compatibilityIssues(
+    {
+      schemaVersion: 1,
+      files: [
+        {
+          path: 'skills/short/SKILL.md',
+          kind: 'skill',
+          text: '---\nname: short\ndescription: X   \n---\nBody.',
+        },
+      ],
+    },
+    'codex',
+  );
+  assert.equal(trailingSpacesIssues[0]?.code, 'skill_metadata');
+
+  const trace = transcriptTail();
+  trace.add({ event: 'step' });
+  const err = trace.failure('run failed');
+  assert.ok(err instanceof TranscriptError);
+  assert.equal(err.name, 'TranscriptError');
 });
 
 test('renderBundlePrompt matches systemPrompt by default and supports filtering', () => {

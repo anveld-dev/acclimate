@@ -86,3 +86,72 @@ test('fresh receipt at the completed-pass boundary is sent by its awaited flush'
     assert.equal(reporter.pendingCount, 0);
   } finally { reporter.close(); }
 });
+
+test('flush drops permanent 4xx errors while retaining 401/403/408/429, and enqueue prunes expired items before maxPending', async () => {
+  const statuses: number[] = [];
+  let nextStatus = 400;
+  const client = new AcclimateClient({
+    baseUrl: 'https://example.test',
+    token: 'receipt-only',
+    scope: 'p',
+    retries: 0,
+    fetch: async () => {
+      statuses.push(nextStatus);
+      return Response.json(
+        { error: { code: 'denied', message: 'error', requestId: 'rid' } },
+        { status: nextStatus },
+      );
+    },
+  });
+  let clock = 1000;
+  const reporter = createReceiptReporter({
+    client,
+    workspaceId: 'p',
+    connectionId: 'i',
+    maxPending: 1,
+    now: () => clock,
+  });
+  const makeEvent = (eventId: string): DeliveryReceiptRequest => ({
+    eventId,
+    connectionId: 'i',
+    workspaceId: 'p',
+    bundleId: 'b',
+    versionId: 'v',
+    digest: 'sha256:test',
+    stage: 'started',
+    occurredAt: new Date(clock).toISOString(),
+    source: 'network',
+  });
+  try {
+    // Permanent validation/conflict 4xx (400, 404, 409) are dropped immediately after flush.
+    for (const status of [400, 404, 409]) {
+      nextStatus = status;
+      assert.equal(reporter.enqueue(makeEvent(`perm-${status}`)), true);
+      await reporter.flush();
+      assert.equal(reporter.pendingCount, 0);
+    }
+
+    // Transient/auth failures (401, 403, 408, 429) stay queued for future flush retries.
+    for (const status of [401, 403, 408, 429]) {
+      nextStatus = status;
+      assert.equal(reporter.enqueue(makeEvent(`retry-${status}`)), true);
+      await reporter.flush();
+      assert.equal(reporter.pendingCount, 1);
+      // Advance >= 24h and verify enqueue() prunes the expired item before checking maxPending.
+      clock += 24 * 60 * 60 * 1000;
+      assert.equal(reporter.enqueue(makeEvent(`fresh-after-${status}`)), true);
+      assert.equal(reporter.pendingCount, 1);
+      nextStatus = 400;
+      await reporter.flush();
+      assert.equal(reporter.pendingCount, 0);
+    }
+    assert.ok(
+      statuses.includes(401) &&
+        statuses.includes(403) &&
+        statuses.includes(408) &&
+        statuses.includes(429),
+    );
+  } finally {
+    reporter.close();
+  }
+});

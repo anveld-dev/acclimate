@@ -1,6 +1,7 @@
 import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import { ApiError, validatePayload } from '@anveld/acclimate-sdk';
+import { isChannelName } from '../lib/identifiers';
 import { closeOperation, exactOperation, lookupOperation } from './exact-operation';
 import { setupOperationPath, setupRequest } from '../lib/content-operation';
 import { isOperationKey, MAX_OPERATION_BYTES } from '../lib/pending-operation';
@@ -119,7 +120,7 @@ function validateSetupBody(value: unknown) {
   const record = value as Record<string, unknown>;
   if (Object.keys(record).some((key) => !SETUP_BODY_KEYS.has(key)))
     throw new Error('Invalid setup request.');
-  if (typeof record.channel !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(record.channel))
+  if (!isChannelName(record.channel))
     throw new Error('Use a channel name with letters, numbers, hyphens or underscores.');
   if (
     typeof record.name !== 'string' ||

@@ -51,7 +51,8 @@ export async function runClaude(
   const prepared = await prepare(input);
   const abortController = new AbortController();
   const onAbort = () => abortController.abort(signal?.reason);
-  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) abortController.abort(signal.reason);
+  else signal?.addEventListener('abort', onAbort, { once: true });
   let finished = false;
   try {
     let sessionId: string | null = null;
@@ -116,6 +117,7 @@ async function main() {
           }),
         })
       : undefined;
+  const model = requiredModel();
   // cacheDir defaults to defaultCacheDir(): ~/.cache/acclimate/typescript.
   const delivery = await client.prepare({
     workspaceId: ACCLIMATE_WORKSPACE,
@@ -126,7 +128,7 @@ async function main() {
     reporter,
   });
   try {
-    const run = await runClaude(delivery, { prompt, model: requiredModel() });
+    const run = await runClaude(delivery, { prompt, model });
     // Retain the result outside the prepared workspace; never overwrite an earlier run.
     const retained = await open(join(jobDirectory, 'acclimate-agent-result.json'), 'wx', 0o600);
     try {

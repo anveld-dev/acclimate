@@ -5,6 +5,7 @@ import type { SetupReportResult } from '../server/delivery-detail-core';
 import { workspaceHref } from '../navigation';
 import { ConsoleLink } from './console-link';
 import { ReceiptTime } from './receipt-time';
+import { shortId } from '../lib/format';
 
 export function SetupReceipt({
   workspaceId,
@@ -33,14 +34,14 @@ export function SetupReceipt({
   return (
     <section className="setup-receipt rounded-md border p-4" aria-label="Latest delivery receipt">
       <h3 className="flex items-center gap-2 text-sm font-semibold">
-        <Radio size={16} /> Latest delivery receipt
+        <Radio size={16} aria-hidden="true" /> Latest delivery receipt
       </h3>
       {result?.state === 'received' ? (
         <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
           <strong>{result.app}</strong>
           <span>
             {result.report.stage} ·{' '}
-            <code title={result.report.versionId}>{result.report.versionId.slice(0, 8)}</code>
+            <code title={result.report.versionId}>{shortId(result.report.versionId)}</code>
           </span>
           <span>
             Received <ReceiptTime value={result.report.receivedAt} />
@@ -53,7 +54,7 @@ export function SetupReceipt({
               encodeURIComponent(result.appId)
             }
           >
-            View delivery <ArrowUpRight size={14} />
+            View delivery <ArrowUpRight size={14} aria-hidden="true" />
           </ConsoleLink>
         </div>
       ) : (

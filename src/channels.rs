@@ -144,6 +144,14 @@ pub(crate) async fn promote(
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &p, "promote")?;
+    let bid = path(&b)?;
+    if !valid_channel(&c) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_content",
+            "Invalid channel",
+        ));
+    }
     let req: PromoteRequest = serde_json::from_slice(&body).map_err(|_| {
         err(
             StatusCode::BAD_REQUEST,
@@ -157,7 +165,7 @@ pub(crate) async fn promote(
         crate::commands::MutationStart::Execute(command) => command,
         crate::commands::MutationStart::Replay(response) => return Ok(response),
     };
-    let promotion = promote_in_tx(&mut command.tx, &p, path(&b)?, &c, &a.principal, req).await?;
+    let promotion = promote_in_tx(&mut command.tx, &p, bid, &c, &a.principal, req).await?;
     crate::commands::finish_mutation(command, StatusCode::CREATED, promotion).await
 }
 /// Serializes every promotion of one channel until the transaction ends.

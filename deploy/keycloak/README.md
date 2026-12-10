@@ -42,7 +42,7 @@ Keycloak expands those placeholders on first import. Startup skips a realm that 
 
 Set both application issuer fields to the exact realm issuer above. There is no trailing slash in this template. Client ID is `acclimate-console`. The three public hostnames must be distinct. Do not use a container's HTTP address as the issuer.
 
-Management port 9000 and both PostgreSQL listeners have no host ports. Caddy publishes 80/443, and Compose publishes Keycloak's HTTP port on `127.0.0.1:${KEYCLOAK_ADMIN_PORT:-8180}` for the admin console, with `KC_HOSTNAME_ADMIN` set to that address. The console signs in through the public `/realms/acclimate` routes and calls the admin API on the loopback port, so public `/admin`, the master realm and the management endpoints stay blocked by the supplied Caddy configuration. The master realm's admin console cannot sign in through Caddy for the same reason.
+Management port 9000 and both PostgreSQL listeners have no host ports. Caddy publishes 80/443, and Compose publishes Keycloak's HTTP port on `127.0.0.1:${KEYCLOAK_ADMIN_PORT:-8180}` for Keycloak's admin console, with `KC_HOSTNAME_ADMIN` set to that address. The Acclimate console signs in through the public `/realms/acclimate` routes and never calls Keycloak's admin API, while public `/admin`, the master realm and the management endpoints stay blocked by the supplied Caddy configuration. The master realm's admin console cannot sign in through Caddy for the same reason.
 
 ## The first person
 
@@ -83,10 +83,10 @@ Back up and restore Keycloak's PostgreSQL volume separately from Acclimate. Its 
 
 The real Keycloak 26.8.2 distribution passed against disposable PostgreSQL 18 and the built console using Java 21. Its binary version and official release SHA256 were verified. Actual identity rows were checked in PostgreSQL. The tests passed first-time environment substitution, PKCE/callback rejection, operator/viewer membership, restart without overwriting an existing realm/client, and app-session logout. Both built and Vite generic OIDC regression gates also passed.
 
-Six Keycloak deployment/probe contracts, six existing deployment contracts and four shared fixture tests passed. CI includes the native provider check. Retained evidence is `artifacts/keycloak/acceptance.json`, `acceptance-protocol.json` and `contracts.log`; the official archive digest is in `artifacts/keycloak-tools/verified-release.json`.
+Six Keycloak deployment/probe contracts, six existing deployment contracts and four shared fixture tests passed. CI includes the native provider check.
 
 Docker image execution and public DNS/TLS deployment remain unrun. No models were called or existing application database/private settings used. These local checks do not substitute for your deployment’s live qualification.
 
 ### Expanded regression coverage
 
-The follow-up adds 12 real-provider check groups on **each** console runtime, built and Vite. Both pass with fresh PostgreSQL-backed Keycloak instances. The deployment/fixture gate now has 19 passing tests, including missing identity configuration, spoofed forwarding headers and an old-Python fetch guard. Reports are in `artifacts/keycloak/testing-refresh/provider.json`, `oidc.json` and `contracts-final.log`. Earlier reports above keep their original scope. See the [testing guide](../../features/README.md#keycloak-and-sign-in-coverage) for the full product regression gates.
+The follow-up adds 12 real-provider check groups on **each** console runtime, built and Vite. Both pass with fresh PostgreSQL-backed Keycloak instances. The deployment/fixture gate now has 19 passing tests, including missing identity configuration, spoofed forwarding headers and an old-Python fetch guard. See the [testing guide](../../features/README.md#keycloak-and-sign-in-coverage) for the full product regression gates.

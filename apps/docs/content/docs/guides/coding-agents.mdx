@@ -9,12 +9,12 @@ A plugin writes a verified bundle version into a new private directory in the la
 
 | Plugin | Agent SDK | Layout it writes | Memory files it writes | Versions |
 | --- | --- | --- | --- | --- |
-| `@anveld/acclimate-codex-plugin` | [Codex](#codex) | `AGENTS.md` and `.agents/skills/` | All | `@openai/codex-sdk`, checked at 0.169.0 |
-| `@anveld/acclimate-claude-plugin` | [Claude Agent SDK](#claude-agent-sdk) | `CLAUDE.md` and `.claude/skills/` | All | `@anthropic-ai/claude-agent-sdk`, checked at 0.3.325 |
-| `@anveld/acclimate-pi-plugin` | [Pi](#pi) | `AGENTS.md`, `.agents/skills/` and a Pi resource loader | All, and the loader adds only those you [choose](#choose-memory) | `@earendil-works/pi-coding-agent` `^1.5.2` |
-| `@anveld/acclimate-cursor-plugin` | [Cursor](#cursor) | `AGENTS.md` and `.cursor/skills/` | Only those in `approvedMemoryPaths` | `@cursor/sdk` `^1.3.1`, local agents only |
+| `@anveld/acclimate-codex-plugin` | [Codex](#codex) | `AGENTS.md` and `.agents/skills/` | All by default (filtered when `approvedMemoryPaths` is passed) | `@openai/codex-sdk`, checked at 0.169.0 |
+| `@anveld/acclimate-claude-plugin` | [Claude Agent SDK](#claude-agent-sdk) | `CLAUDE.md` and `.claude/skills/` | All by default (filtered when `approvedMemoryPaths` is passed) | `@anthropic-ai/claude-agent-sdk`, checked at 0.3.325 |
+| `@anveld/acclimate-pi-plugin` | [Pi](#pi) | `AGENTS.md`, `.agents/skills/` and a Pi resource loader | All by default (filtered when `approvedMemoryPaths` is passed); loader adds only those you [choose](#choose-memory) | `@earendil-works/pi-coding-agent` `^1.5.2` |
+| `@anveld/acclimate-cursor-plugin` | [Cursor](#cursor) | `AGENTS.md` and `.cursor/skills/` | Only those in `approvedMemoryPaths` (defaults to `[]`) | `@cursor/sdk` `^1.3.1`, local agents only |
 
-A memory file lands at `.acclimate/memory/<bundle path>`, so `memory/notes.md` becomes `.acclimate/memory/memory/notes.md`. The Codex, Claude and Pi plugins ignore `approvedMemoryPaths`. Every plugin needs Node.js 22.22 or later on Linux or macOS ([prerequisites](/docs/get-started/install#prerequisites)). The Codex and Claude plugins do not depend on their agent SDK. The Pi and Cursor SDKs are optional peers that only the `/native` entry point loads.
+A memory file lands at `.acclimate/memory/<bundle path>`, so `memory/notes.md` becomes `.acclimate/memory/memory/notes.md`. The Codex, Claude and Pi plugins stage all memory files by default and filter to `approvedMemoryPaths` when passed, whereas the Cursor plugin stages only `approvedMemoryPaths` (defaulting to `[]`). Every plugin needs Node.js 22.22 or later on Linux or macOS ([prerequisites](/docs/get-started/install#prerequisites)). The Codex and Claude plugins do not depend on their agent SDK. The Pi and Cursor SDKs are optional peers that only the `/native` entry point loads.
 
 ## Install
 

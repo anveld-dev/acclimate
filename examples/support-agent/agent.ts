@@ -24,8 +24,12 @@ async function complete(system: string, request: string): Promise<string> {
     }),
   });
   if (!response.ok) throw new Error(`The model provider answered ${response.status}.`);
-  const body = (await response.json()) as { choices: { message: { content: string } }[] };
-  return body.choices[0].message.content;
+  const body = (await response.json()) as { choices?: { message?: { content?: unknown } }[] };
+  const content = body.choices?.[0]?.message?.content;
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new Error('The model provider returned an empty or non-string reply.');
+  }
+  return content;
 }
 
 const [request, extra] = process.argv.slice(2);

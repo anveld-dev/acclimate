@@ -3,7 +3,7 @@
 Set ACCLIMATE_TEST_PULL_BIN to a command, such as the TypeScript ``acclimate`` executable or
 ``python -I -m acclimate``, to run the same checks against it.
 """
-from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from acclimate.pull import main
@@ -76,23 +77,21 @@ class PullTests(unittest.TestCase):
         self.empty = self.root / "no-application"
         self.empty.mkdir()
 
-    def invoke(self, args, env=None):
-        environ = {**os.environ, **(env or {})}
+    def invoke(self, args, env=None, *, cache_dir=None):
         if command := os.environ.get("ACCLIMATE_TEST_PULL_BIN"):
-            environ["HOME"] = str(self.root)
+            environ = {**os.environ, **(env or {}), "HOME": str(self.root)}
             run = subprocess.run([*shlex.split(command), *args], cwd=self.empty, text=True,
                                  capture_output=True, env=environ)
             return run.returncode, run.stdout, run.stderr
         output, errors = io.StringIO(), io.StringIO()
-        saved = dict(os.environ)
-        os.environ.clear()
-        os.environ.update(environ, HOME=str(self.root))
-        try:
-            with redirect_stdout(output), redirect_stderr(errors):
-                status = main(args)
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
+        environ = {**(env or {}), "HOME": str(self.root)}
+        status = main(
+            args,
+            env=environ,
+            stdout=output,
+            stderr=errors,
+            cache_dir=cache_dir,
+        )
         return status, output.getvalue(), errors.getvalue()
 
     def test_pull_writes_a_new_private_payload_without_application_code(self):
@@ -122,6 +121,123 @@ class PullTests(unittest.TestCase):
         status, output, _ = self.invoke(["pull", "--bundle", "Support agent", "--out", str(self.root / "unset.json")],
                                         {**env, "ACCLIMATE_TOKEN": ""})
         self.assertEqual((status, json.loads(output)["error"]["code"]), (1, "config.missing"))
+
+    def test_pull_rejects_unsafe_config_permissions_schema_and_urls(self):
+        # Symlink parent directory -> config.permissions
+        real_dir = self.root / "real-conf"
+        real_dir.mkdir(mode=0o700)
+        cfg_real = real_dir / "pull.json"
+        cfg_real.write_text(self.config.read_text(), encoding="utf-8")
+        cfg_real.chmod(0o600)
+        link_dir = self.root / "link-conf"
+        os.symlink(real_dir, link_dir)
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(link_dir / "pull.json"), "--bundle", BUNDLE, "--out", str(self.root / "o1.json")]
+        )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (1, "config.permissions"))
+
+        # Boolean schemaVersion: true -> config.schema
+        bad_schema = real_dir / "bool-schema.json"
+        cfg_data = json.loads(self.config.read_text())
+        cfg_data["schemaVersion"] = True
+        bad_schema.write_text(json.dumps(cfg_data), encoding="utf-8")
+        bad_schema.chmod(0o600)
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(bad_schema), "--bundle", BUNDLE, "--out", str(self.root / "o2.json")]
+        )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (1, "config.schema"))
+
+        # Oversized config file -> config.permissions
+        oversized = real_dir / "oversized.json"
+        oversized.write_text(" " * 70000, encoding="utf-8")
+        oversized.chmod(0o600)
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(oversized), "--bundle", BUNDLE, "--out", str(self.root / "o3.json")]
+        )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (1, "config.permissions"))
+
+        # Non-localhost HTTP URL -> config.url
+        bad_url = real_dir / "bad-url.json"
+        cfg_url = json.loads(self.config.read_text())
+        cfg_url["serviceUrl"] = "http://example.com"
+        bad_url.write_text(json.dumps(cfg_url), encoding="utf-8")
+        bad_url.chmod(0o600)
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(bad_url), "--bundle", BUNDLE, "--out", str(self.root / "o4.json")]
+        )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (1, "config.url"))
+
+    @unittest.skipIf(os.environ.get("ACCLIMATE_TEST_PULL_BIN"), "Python-module security and link fallback test")
+    def test_pull_python_url_validation_utf8_and_link_fallback(self):
+        from acclimate.pull import PullError, read_pull_config
+
+        conf_dir = self.root / "py-conf"
+        conf_dir.mkdir(mode=0o700)
+        base_cfg = json.loads(self.config.read_text())
+
+        # Invalid UTF-8 config -> config.schema
+        bad_utf8 = conf_dir / "bad-utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        bad_utf8.chmod(0o600)
+        with self.assertRaises(PullError) as err:
+            read_pull_config(str(bad_utf8))
+        self.assertEqual(err.exception.detail["code"], "config.schema")
+
+        # Empty-host / malformed URLs -> config.url
+        for url in ("https:///", "https://[::1", "https://example.com:notaport"):
+            bad_url_file = conf_dir / "bad-url.json"
+            bad_url_file.write_text(json.dumps({**base_cfg, "serviceUrl": url}), encoding="utf-8")
+            bad_url_file.chmod(0o600)
+            with self.assertRaises(PullError) as url_err:
+                read_pull_config(str(bad_url_file))
+            self.assertEqual(url_err.exception.detail["code"], "config.url")
+
+        # Atomic link fallback on EPERM still writes 0o600 file and refuses clobbering.
+        fallback_out = self.root / "fallback.json"
+        with patch("acclimate.pull.os.link", side_effect=OSError(errno.EPERM, "hardlinks forbidden")):
+            status, output, _ = self.invoke(
+                ["pull", "--config", str(self.config), "--bundle", BUNDLE, "--out", str(fallback_out)]
+            )
+        self.assertEqual(status, 0, output)
+        self.assertEqual(json.loads(fallback_out.read_text()), PAYLOAD)
+        self.assertEqual(fallback_out.stat().st_mode & 0o777, 0o600)
+        with patch("acclimate.pull.os.link", side_effect=OSError(errno.EXDEV, "cross device")):
+            status, output, _ = self.invoke(
+                ["pull", "--config", str(self.config), "--bundle", BUNDLE, "--out", str(fallback_out)]
+            )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (2, "usage.invalid_flag"))
+
+        # Explicit cache_dir and injected env token work without mutating os.environ.
+        env_token_cfg = conf_dir / "env-token.json"
+        env_token_data = {k: v for k, v in base_cfg.items() if k != "tokenFile"}
+        env_token_cfg.write_text(json.dumps(env_token_data), encoding="utf-8")
+        env_token_cfg.chmod(0o600)
+        parsed = read_pull_config(str(env_token_cfg), env={"ACCLIMATE_TOKEN": "INJECTED_TOK"})
+        self.assertEqual(parsed["token"], "INJECTED_TOK")
+
+        explicit_cache = self.root / "explicit-cache"
+        explicit_out = self.root / "explicit-cache.json"
+        env = {
+            "ACCLIMATE_URL": f"http://127.0.0.1:{self.server.server_address[1]}",
+            "ACCLIMATE_WORKSPACE": "project",
+            "ACCLIMATE_TOKEN": "PRIVATE_CANARY",
+        }
+        status, output, _ = self.invoke(
+            ["pull", "--bundle", BUNDLE, "--out", str(explicit_out)],
+            env=env,
+            cache_dir=explicit_cache,
+        )
+        self.assertEqual(status, 0, output)
+        self.assertTrue(list(explicit_cache.iterdir()))
+
+        # Dangling symlink at --out is never overwritten.
+        dangling_out = self.root / "dangling.json"
+        os.symlink(self.root / "nonexistent-target.json", dangling_out)
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(self.config), "--bundle", BUNDLE, "--out", str(dangling_out)]
+        )
+        self.assertEqual((status, json.loads(output)["error"]["code"]), (2, "usage.invalid_flag"))
+        self.assertFalse((self.root / "nonexistent-target.json").exists())
 
     def test_pull_explains_usage_and_service_refusals(self):
         status, output, _ = self.invoke(["pull", "--config", str(self.config), "--bundle", BUNDLE])

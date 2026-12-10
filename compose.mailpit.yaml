@@ -1,7 +1,7 @@
 # Development inbox only. Run standalone or merge with the application stack.
 services:
   mailpit:
-    image: axllent/mailpit:v1.33.1
+    image: axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
     environment:
       MP_DATABASE: /data/messages.db
       MP_MAX_MESSAGES: "1000"

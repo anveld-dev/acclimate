@@ -1,27 +1,15 @@
 import { ReceiptTime } from './receipt-time';
 import { StatusBadge } from './status-badge';
-import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
 import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleCheck, GitCommitHorizontal } from 'lucide-react';
 import { ChangeRecordDetails } from './change-record-details';
-import { SyntaxCode } from './syntax-code';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
 import { VersionInspector } from './version-inspector';
-import { consoleDestination } from './console-link';
-import { CopyButton } from './copy-button';
+import { ConsoleLink, consoleDestination } from './console-link';
 import { bundleHref, releaseRevision } from '../navigation';
 import { useOperationRecovery } from './use-operation-recovery';
 import { matchesRelease } from '../lib/release-search';
@@ -32,6 +20,12 @@ import {
   reconcileReleaseOperation,
 } from '../server/read-console';
 import type { ConsoleState } from '../server/channel';
+import { useHydrated } from './use-hydrated';
+import { shortId } from '../lib/format';
+import { OperationRecoveryPanel } from './operation-recovery-panel';
+import { RestoreReleaseDialog, type RestoreTarget } from './restore-release-dialog';
+
+export { RestoreReleaseDialog };
 
 export function BundleReleases({ state }: { state: Extract<ConsoleState, { status: 'ready' }> }) {
   const router = useRouter();
@@ -44,8 +38,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
     }),
     [state.workspaceId, state.bundleId, state.channel],
   );
-  const [hydrated, setHydrated] = useState(false);
-  useEffect(() => setHydrated(true), []);
+  const hydrated = useHydrated();
   const [page, setPage] = useState(state.history);
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -119,14 +112,15 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
-  const [target, setTarget] = useState<{
-    sourceRevision: string;
-    versionId: string;
-    reviewedRevision: string;
-  } | null>(null);
+  const [target, setTarget] = useState<RestoreTarget | null>(null);
   const [staleReview, setStaleReview] = useState('');
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  function closeRestoreDialog() {
+    setTarget(null);
+    setError('');
+    setStaleReview('');
+  }
   const {
     operation,
     submit: submitOperation,
@@ -193,6 +187,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
       if (outcome.status === 'committed' || outcome.status === 'closed') {
         setTarget(null);
         setReason('');
+        setStaleReview('');
         const text =
           outcome.status === 'committed'
             ? 'Restore confirmed.'
@@ -251,6 +246,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
         setStatus(`Restored as revision ${outcome.value.revision}.`);
         setTarget(null);
         setReason('');
+        setStaleReview('');
         await router.invalidate().catch(() => {
           setError('Restore confirmed, but release history could not refresh. Reload this page.');
         });
@@ -260,6 +256,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
         setStatus(text);
         setTarget(null);
         setReason('');
+        setStaleReview('');
         await router.invalidate().catch(() => {
           setError(
             'The operation is confirmed, but release history could not refresh. Reload this page.',
@@ -295,88 +292,42 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
   }
 
   const recovery = operation && (
-    <section
-      aria-label="Unresolved restore"
-      className="rounded-md border border-amber-500/50 bg-amber-500/5 p-4 space-y-3"
-    >
-      <h2 className="text-sm font-semibold" role="status">
-        {submitting ? 'Waiting for restore confirmation…' : 'Restore needs confirmation'}
-      </h2>
-      <p className="text-sm text-muted-foreground">
-        Check the result before restoring again. An unconfirmed result does not mean the restore
-        failed.
-      </p>
-      <Button disabled={submitting} onClick={() => void reconcile()}>
-        Check result
-      </Button>
-      <Disclosure className="text-sm">
-        <DisclosureTrigger className="cursor-pointer font-medium">
-          Recovery details
-        </DisclosureTrigger>
-        <DisclosureContent>
-          <div className="mt-3 space-y-3">
-            <p className="break-all">Operation {operation.key}</p>
-            <CopyButton value={operation.key} label="Copy operation ID" />
-            {operation.body ? (
-              <>
-                <p>
-                  Retry sends exactly the stored request with the same operation ID. It does not
-                  include edits to the reason.
-                </p>
-                <Button
-                  disabled={submitting || !state.canEdit}
-                  variant="outline"
-                  onClick={() => void restore()}
-                >
-                  Retry exact restore
-                </Button>
-                <SyntaxCode
-                  code={operation.body}
-                  language="json"
-                  tabIndex={0}
-                  aria-label="Frozen restore request"
-                  className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3"
-                />
-                <CopyButton value={operation.body} label="Copy frozen request" />
-              </>
-            ) : (
-              <p>
-                Submitted text is unavailable. Exact retry is unavailable; check the result or close
-                this operation.
-              </p>
-            )}
-            <p>
-              Closing records a closed operation after checking its result. Review a new restore
-              request only after closure is confirmed.
-            </p>
-            <Button disabled={submitting} variant="outline" onClick={() => void reconcile(true)}>
-              Close unresolved restore
-            </Button>
-            {operation.body && (
-              <>
-                <p>
-                  Forgetting text removes the stored payload and exact retry. It does not cancel the
-                  restore or clear uncertainty.
-                </p>
-                <Button
-                  disabled={submitting}
-                  variant="outline"
-                  onClick={() => {
-                    if (!forgetOperation()) {
-                      setError(
-                        'Submitted text could not be forgotten. The restore remains unresolved.',
-                      );
-                    }
-                  }}
-                >
-                  Forget submitted text
-                </Button>
-              </>
-            )}
-          </div>
-        </DisclosureContent>
-      </Disclosure>
-    </section>
+    <OperationRecoveryPanel
+      operation={operation}
+      busy={submitting}
+      canRetry={state.canEdit}
+      sectionAriaLabel="Unresolved restore"
+      heading={submitting ? 'Waiting for restore confirmation…' : 'Restore needs confirmation'}
+      headingRole="status"
+      headingClassName="text-sm font-semibold"
+      lead="Check the result before restoring again. An unconfirmed result does not mean the restore failed."
+      leadClassName="text-sm text-muted-foreground"
+      disclosureTitle="Recovery details"
+      disclosureClassName="text-sm"
+      disclosureTriggerClassName="cursor-pointer font-medium"
+      operationNote={`Operation ${operation.key}`}
+      operationNoteClassName="break-all"
+      copyOperationIdLabel="Copy operation ID"
+      retryLabel="Retry exact restore"
+      retryNote="Retry sends exactly the stored request with the same operation ID. It does not include edits to the reason."
+      retryBeforeCode
+      codeAriaLabel="Frozen restore request"
+      codeClassName="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3"
+      codeTabIndex={0}
+      copyCodeLabel="Copy frozen request"
+      closeLabel="Close unresolved restore"
+      closeNote="Closing records a closed operation after checking its result. Review a new restore request only after closure is confirmed."
+      forgetNote="Forgetting text removes the stored payload and exact retry. It does not cancel the restore or clear uncertainty."
+      noteClassName=""
+      onCheckResult={() => void reconcile()}
+      onRetry={() => void restore()}
+      onClose={() => void reconcile(true)}
+      onForget={() => {
+        if (!forgetOperation()) {
+          setError('Submitted text could not be forgotten. The restore remains unresolved.');
+        }
+      }}
+    />
   );
 
   return (
@@ -460,7 +411,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
                         <StatusBadge tone="info">Linked revision</StatusBadge>
                       )}
                       <ReceiptTime value={item.createdAt} />
-                      <code>{item.version.id.slice(0, 8)}</code>
+                      <code>{shortId(item.version.id)}</code>
                     </button>
                   </article>
                 ))}
@@ -472,9 +423,12 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
                 <p className="text-sm">
                   {selected.unevaluatedReason || 'No release reason recorded.'}{' '}
                   {learningRound && (
-                    <a className="underline" href={bundleHref(scope, 'learning', { round: learningRound }) + '#round-detail'}>
+                    <ConsoleLink
+                      className="underline"
+                      href={bundleHref(scope, 'learning', { round: learningRound }) + '#round-detail'}
+                    >
                       View learning round {learningRound}
-                    </a>
+                    </ConsoleLink>
                   )}
                 </p>
                 <div className="release-actions">
@@ -510,6 +464,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
                       onClick={(event) => {
                         restoreReturnRef.current = event.currentTarget;
                         setError('');
+                        setStaleReview('');
                         setStatus('');
                         setReason('');
                         setTarget({
@@ -566,94 +521,25 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
           {error}
         </p>
       )}
-      <Dialog
-        open={!!target}
-        onOpenChange={(open) => {
-          if (!open && !submitting) {
-            setTarget(null);
-            setError('');
-          }
-        }}
-      >
-        <DialogContent
-          size="decision"
-          returnFocusRef={restoreReturnRef}
-          className="max-h-[90dvh] overflow-y-auto"
-        >
-          <DialogHeader>
-            <DialogTitle>Restore revision {target?.sourceRevision}?</DialogTitle>
-            <DialogDescription>
-              Replace the current {state.channel} release (revision {target?.reviewedRevision}) with
-              this content version. This creates a new manual revision and retains the existing
-              history.
-            </DialogDescription>
-          </DialogHeader>
-          <dl className="release-restore-summary">
-            <div>
-              <dt>Bundle</dt>
-              <dd>{state.bundleName || state.bundleId}</dd>
-            </div>
-            <div>
-              <dt>Channel</dt>
-              <dd>{state.channel}</dd>
-            </div>
-            <div>
-              <dt>Current revision</dt>
-              <dd>{target?.reviewedRevision}</dd>
-            </div>
-            <div>
-              <dt>Restore content from</dt>
-              <dd>Revision {target?.sourceRevision}</dd>
-            </div>
-          </dl>
-          <Disclosure className="text-sm text-muted-foreground">
-            <DisclosureTrigger className="cursor-pointer">
-              Selected version details
-            </DisclosureTrigger>
-            <DisclosureContent>
-              <p className="break-all">Version: {target?.versionId}</p>
-              <p>Compatibility target: {state.compatibilityTarget}</p>
-            </DisclosureContent>
-          </Disclosure>
-          {recovery}
-          <div className="space-y-2">
-            <Label htmlFor="restore-reason" className="text-sm">
-              Reason for restoring
-            </Label>
-            <Textarea
-              disabled={submitting || Boolean(staleReview) || Boolean(operation)}
-              id="restore-reason"
-              value={reason}
-              maxLength={1000}
-              onChange={(event) => setReason(event.target.value)}
-              placeholder="Explain why this version is being restored"
-              className="text-sm"
-            />
-          </div>
-          {(error || staleReview) && (
-            <p role="alert" className="text-sm text-destructive">
-              {error || staleReview}
-            </p>
-          )}
-          <DialogFooter>
-            <Button variant="outline" disabled={submitting} onClick={() => setTarget(null)}>
-              {operation ? 'Close dialog' : 'Cancel'}
-            </Button>
-            {staleReview ? (
-              <Button disabled={submitting} onClick={() => void reviewCurrentRelease()}>
-                {submitting ? 'Loading current release…' : 'Review current release'}
-              </Button>
-            ) : (
-              <Button
-                disabled={!state.canEdit || !reason.trim() || submitting || Boolean(operation)}
-                onClick={() => void restore()}
-              >
-                {submitting ? 'Restoring…' : 'Restore version'}
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RestoreReleaseDialog
+        target={target}
+        submitting={submitting}
+        operation={operation}
+        staleReview={staleReview}
+        reason={reason}
+        error={error}
+        canEdit={state.canEdit}
+        channel={state.channel}
+        bundleName={state.bundleName}
+        bundleId={state.bundleId}
+        compatibilityTarget={state.compatibilityTarget}
+        returnFocusRef={restoreReturnRef}
+        recovery={recovery}
+        onClose={closeRestoreDialog}
+        onReasonChange={setReason}
+        onRestore={() => void restore()}
+        onReviewCurrentRelease={() => void reviewCurrentRelease()}
+      />
     </div>
   );
 }

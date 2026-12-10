@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { createHighlighterCore, type GrammarState, type HighlighterCore } from 'shiki/core';
+import { createHighlighterCore, type HighlighterCore } from 'shiki/core';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 
 // Add the languages you need. Each one loads the first time it is used.
@@ -59,10 +59,6 @@ function getHighlighter() {
 export function normalizeSyntaxLanguage(language: string) {
   const name = language.toLowerCase();
 
-  if (name === 'ansi') {
-    return name;
-  }
-
   if (Object.hasOwn(languages, name)) {
     return name as keyof typeof languages;
   }
@@ -81,41 +77,29 @@ async function loadHighlighter(language: string) {
 
   const shiki = await getHighlighter();
 
-  if (lang !== 'ansi' && !shiki.getLoadedLanguages().includes(lang)) {
+  if (!shiki.getLoadedLanguages().includes(lang)) {
     await shiki.loadLanguage(languages[lang]);
   }
 
   return {
-    // Returns one React node per line, and the grammar state after the last
-    // line. Pass that state back to continue where the code left off.
-    highlight(code: string, state?: GrammarState) {
-      const tokenize = (text: string) =>
-        shiki.codeToTokens(text, {
-          lang,
-          themes: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' },
-          defaultColor: false,
-          grammarState: state,
-        }).tokens;
+    highlight(code: string) {
+      const tokens = shiki.codeToTokens(code, {
+        lang,
+        themes: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' },
+        defaultColor: false,
+      }).tokens;
 
-      // ANSI has no grammar state, so each line is tokenized on its own and
-      // gets the same colors whether it arrives in one piece or streams.
-      const tokens =
-        lang === 'ansi' ? code.split('\n').flatMap((line) => tokenize(line)) : tokenize(code);
-
-      return {
-        lines: tokens.map((line) =>
-          line.map((token, index) => (
-            <span
-              key={index}
-              style={token.htmlStyle as React.CSSProperties}
-              className="syntax-token"
-            >
-              {token.content}
-            </span>
-          )),
-        ),
-        state: shiki.getLastGrammarState(tokens),
-      };
+      return tokens.map((line) =>
+        line.map((token, index) => (
+          <span
+            key={index}
+            style={token.htmlStyle as React.CSSProperties}
+            className="syntax-token"
+          >
+            {token.content}
+          </span>
+        )),
+      );
     },
   };
 }
@@ -124,7 +108,7 @@ async function loadHighlighter(language: string) {
 export async function highlightCode(code: string, language: string) {
   const highlighter = await loadHighlighter(language);
 
-  return highlighter ? highlighter.highlight(code).lines : null;
+  return highlighter ? highlighter.highlight(code) : null;
 }
 
 /** Explicit language wins; otherwise infer a bounded set from the filename. */

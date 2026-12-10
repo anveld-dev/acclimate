@@ -1,3 +1,6 @@
+use acclimate_executor_protocol::{
+    ErrorCode, GatewayEntry, ProbeModelResult, is_context_overflow, parse_retry_after,
+};
 use axum::{
     Json, Router,
     extract::State,
@@ -11,7 +14,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[derive(Default)]
 pub struct Record {
-    pub log: Vec<Value>,
+    pub log: Vec<GatewayEntry>,
     pub input: u64,
     pub output: u64,
     pub budget_start: u64,
@@ -35,6 +38,10 @@ impl Record {
     pub fn reset_budget(&mut self) {
         self.budget_start = self.input.saturating_add(self.output);
         self.capped = false;
+        self.failure = None;
+        self.rejected = false;
+        self.truncated = false;
+        self.invalid = None;
     }
 }
 pub struct Gateway {
@@ -45,6 +52,7 @@ pub struct Gateway {
     allowlist: String,
     pub record: Arc<Mutex<Record>>,
     serial: AsyncMutex<()>,
+    client: Mutex<Option<(Vec<std::net::SocketAddr>, reqwest::Client)>>,
     closed: watch::Receiver<()>,
 }
 fn prepare(body: &mut Value, models: &[&str]) -> bool {
@@ -121,10 +129,19 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
     let entry = {
         let mut record = g.record.lock().unwrap();
         record.pending = true;
-        record.log.push(json!({
-            "at":at.to_rfc3339(), "route":"/chat/completions", "model":g.model,
-            "request":body, "status":504, "response":null, "usage":null,
-        }));
+        record.failure = None;
+        record.rejected = false;
+        record.truncated = false;
+        record.invalid = None;
+        record.log.push(GatewayEntry {
+            at: json!(at.to_rfc3339()),
+            route: "/chat/completions".into(),
+            model: g.model.clone(),
+            request: body.clone(),
+            status: 504,
+            response: Value::Null,
+            usage: Value::Null,
+        });
         record.log.len() - 1
     };
     let response = upstream(g, body).await;
@@ -140,13 +157,13 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
     let secret = String::from_utf8_lossy(&raw).contains(&g.key) || contains_key(&data, &g.key);
     let usage = &data["usage"];
     let entry = &mut r.log[entry];
-    entry["status"] = json!(status.as_u16());
-    entry["response"] = if secret {
+    entry.status = status.as_u16();
+    entry.response = if secret {
         json!("[redacted]")
     } else {
         data.clone()
     };
-    entry["usage"] = if secret { Value::Null } else { usage.clone() };
+    entry.usage = if secret { Value::Null } else { usage.clone() };
     let counts = usage["prompt_tokens"]
         .as_u64()
         .zip(usage["completion_tokens"].as_u64());
@@ -196,24 +213,15 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
 // Provider examples: https://github.com/vllm-project/vllm/issues/20409
 // and https://github.com/BerriAI/litellm-docs/blob/main/docs/proxy/reliability.md
 fn context_overflow(status: StatusCode, data: &Value) -> bool {
+    let err = &data["error"];
     matches!(
         status,
         StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
-    ) && ["code", "type", "message"]
-        .iter()
-        .filter_map(|key| data["error"][key].as_str())
-        .any(|value| {
-            let value = value.to_ascii_lowercase().replace('_', " ");
-            [
-                "context length",
-                "maximum context",
-                "context window",
-                "too many tokens",
-                "prompt is too long",
-            ]
-            .iter()
-            .any(|phrase| value.contains(phrase))
-        })
+    ) && is_context_overflow(
+        err["code"].as_str(),
+        err["type"].as_str(),
+        err["message"].as_str(),
+    )
 }
 
 const UPSTREAM_ATTEMPTS: u32 = 4;
@@ -224,16 +232,9 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 // longer than that five minutes and shorter than a rollout's time limit.
 const MAX_RETRY_AFTER_SECONDS: u64 = 30;
 const RETRY_AFTER_WINDOW: std::time::Duration = std::time::Duration::from_secs(420);
-async fn retry_delay(attempt: u32, retry_after: Option<&str>) {
+async fn retry_delay(attempt: u32, retry_after: Option<u64>) {
     use std::time::Duration;
-    let asked = retry_after.and_then(|s| {
-        s.parse::<u64>().ok().or_else(|| {
-            chrono::DateTime::parse_from_rfc2822(s)
-                .ok()
-                .map(|date| (date.to_utc() - chrono::Utc::now()).num_seconds().max(0) as u64)
-        })
-    });
-    let wait = match asked {
+    let wait = match retry_after {
         Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_RETRY_AFTER_SECONDS)),
         None => Duration::from_millis(1000 << attempt.min(4)),
     };
@@ -255,7 +256,7 @@ async fn upstream(g: &Gateway, body: &Value) -> Result<(StatusCode, Vec<u8>, Val
     let mut unprompted = 0;
     let mut attempt = 0;
     'attempts: loop {
-        let addresses: Vec<_> = tokio::time::timeout(
+        let mut addresses: Vec<_> = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             tokio::net::lookup_host((host, port)),
         )
@@ -264,14 +265,26 @@ async fn upstream(g: &Gateway, body: &Value) -> Result<(StatusCode, Vec<u8>, Val
         .map_err(|_| "Provider address lookup failed")?
         .collect();
         check_addresses(&addresses, host_allowed(host, &g.allowlist))?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(600))
-            .resolve_to_addrs(host, &addresses)
-            .build()
-            .map_err(|_| "Could not create provider client")?;
+        addresses.sort_unstable();
+        addresses.dedup();
+        let client = {
+            let mut cached = g.client.lock().unwrap();
+            match cached.as_ref() {
+                Some((prev, client)) if prev == &addresses => client.clone(),
+                _ => {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(10))
+                        .timeout(std::time::Duration::from_secs(600))
+                        .resolve_to_addrs(host, &addresses)
+                        .build()
+                        .map_err(|_| "Could not create provider client")?;
+                    *cached = Some((addresses, client.clone()));
+                    client
+                }
+            }
+        };
         let result = client
             .post(&g.url)
             .bearer_auth(&g.key)
@@ -294,7 +307,8 @@ async fn upstream(g: &Gateway, body: &Value) -> Result<(StatusCode, Vec<u8>, Val
             let retry_after = response
                 .headers()
                 .get("retry-after")
-                .and_then(|v| v.to_str().ok());
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
             let again = match retry_after {
                 Some(_) => started.elapsed() < RETRY_AFTER_WINDOW,
                 None => unprompted + 1 < UPSTREAM_ATTEMPTS,
@@ -331,7 +345,7 @@ async fn upstream(g: &Gateway, body: &Value) -> Result<(StatusCode, Vec<u8>, Val
 }
 
 fn retryable(error: &reqwest::Error) -> bool {
-    error.is_connect() || !error.is_timeout()
+    error.is_connect() || ((error.is_request() || error.is_body()) && !error.is_timeout())
 }
 
 fn transport_error(error: reqwest::Error) -> String {
@@ -364,6 +378,7 @@ impl Gateway {
         provider: &super::Provider,
         model: &str,
         cap: u64,
+        allowlist: &str,
         record: Arc<Mutex<Record>>,
         closed: watch::Receiver<()>,
     ) -> Self {
@@ -374,10 +389,11 @@ impl Gateway {
                 provider.base_url.trim_end_matches('/')
             ),
             key: provider.api_key.clone(),
-            allowlist: std::env::var("ACCLIMATE_PROVIDER_HTTP_HOSTS").unwrap_or_default(),
+            allowlist: allowlist.into(),
             cap,
             record,
             serial: Default::default(),
+            client: Default::default(),
             closed,
         }
     }
@@ -386,7 +402,7 @@ impl Gateway {
         prepare(body, &[&self.model]) && !contains_key(body, &self.key)
     }
 
-    pub async fn probe(&self) -> Value {
+    pub async fn probe(&self) -> ProbeModelResult {
         let mut body = json!({"model":self.model,"messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":1});
         let reply = if self.prepare_request(&mut body) {
             // Retries could otherwise hold an executor slot on a provider that never answers.
@@ -404,7 +420,7 @@ fn probe_result(
     model: &str,
     key: &str,
     reply: Result<(StatusCode, Vec<u8>, Value), String>,
-) -> Value {
+) -> ProbeModelResult {
     let (ok, usage, message) = match reply {
         Err(e) => (false, false, Some(e)),
         Ok((status, _, data)) if !status.is_success() => {
@@ -453,7 +469,12 @@ fn probe_result(
             .take(256)
             .collect::<String>()
     });
-    json!({"model":model,"ok":ok,"usage":usage,"message":message})
+    ProbeModelResult {
+        model: model.into(),
+        ok,
+        usage,
+        message,
+    }
 }
 
 fn completion_request(model: &str, instruction: &str, data: &Value) -> Value {
@@ -479,7 +500,7 @@ impl Gateway {
             let r = self.record.lock().unwrap();
             return Err(super::Failure {
                 code: if r.invalid.is_some() || r.capped {
-                    "judge-budget"
+                    ErrorCode::JudgeBudget
                 } else {
                     super::provider_failure_code(&r)
                 },
@@ -492,18 +513,18 @@ impl Gateway {
         let record = self.record.lock().unwrap();
         if record.truncated || record.spent() > self.cap {
             return Err(super::Failure {
-                code: "judge-budget",
+                code: ErrorCode::JudgeBudget,
                 message: "Judge reply exceeded its token budget".into(),
             });
         }
         record
             .log
             .last()
-            .and_then(|v| v.pointer("/response/choices/0/message/content"))
+            .and_then(|v| v.response.pointer("/choices/0/message/content"))
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| super::Failure {
-                code: "judge-invalid-reply",
+                code: ErrorCode::JudgeInvalidReply,
                 message: "Judge reply has no text content".into(),
             })
     }
@@ -520,6 +541,7 @@ pub(crate) fn test_gateway(model: &str, url: String, key: &str, cap: u64) -> Gat
         allowlist: "127.0.0.1".into(),
         record: Default::default(),
         serial: Default::default(),
+        client: Default::default(),
         closed: watch::channel(()).1,
     }
 }
@@ -541,13 +563,10 @@ mod tests {
         let result = |s, d| probe_result("model", "private-key", Ok((s, vec![], d)));
         let mut data = json!({"choices":[{"message":{"content":"a"}}]});
         let missing = result(StatusCode::OK, data.clone());
-        assert_eq!(
-            (missing["ok"].as_bool(), missing["usage"].as_bool()),
-            (Some(true), Some(false))
-        );
+        assert_eq!((missing.ok, missing.usage), (true, false));
         data["usage"] = json!({"prompt_tokens":2,"completion_tokens":1});
         assert_eq!(
-            result(StatusCode::OK, data),
+            json!(result(StatusCode::OK, data)),
             json!({"model":"model","ok":true,"usage":true,"message":null})
         );
         for (status, detail) in [
@@ -555,8 +574,8 @@ mod tests {
             (StatusCode::NOT_FOUND, "unknown model"),
         ] {
             let r = result(status, json!({"error":{"message":detail}}));
-            assert_eq!(r["ok"], false);
-            let msg = r["message"].as_str().unwrap();
+            assert!(!r.ok);
+            let msg = r.message.as_deref().unwrap();
             assert!(
                 msg.contains(&status.as_u16().to_string())
                     && msg.contains(&detail.replace("private-key", "[redacted]"))
@@ -564,7 +583,7 @@ mod tests {
         }
         for message in ["Provider request timed out", RESOLVED_PRIVATE] {
             assert_eq!(
-                probe_result("model", "private-key", Err(message.into())),
+                json!(probe_result("model", "private-key", Err(message.into()))),
                 json!({"model":"model","ok":false,"usage":false,"message":message})
             );
         }
@@ -593,14 +612,17 @@ mod tests {
         );
         let (url, server) = fake_upstream(app).await;
         let g = test_gateway("model", url, "private-key", 1);
-        assert!(g.probe().await["message"].as_str().unwrap().contains("307"));
+        assert!(g.probe().await.message.as_deref().unwrap().contains("307"));
         let refused = Gateway {
             allowlist: String::new(),
             ..g
         };
         assert!(
-            refused.probe().await["message"]
-                .as_str()
+            refused
+                .probe()
+                .await
+                .message
+                .as_deref()
                 .unwrap()
                 .contains("ACCLIMATE_PROVIDER_HTTP_HOSTS")
         );
@@ -852,6 +874,8 @@ mod tests {
                 ("type", "maximum_context"),
                 ("message", "Exceeded context window"),
                 ("message", "Too many tokens"),
+                ("message", "Too many input tokens"),
+                ("code", "too_many_input_tokens"),
                 ("message", "Prompt is too long"),
             ] {
                 let data = json!({"error":{(key):value}});
@@ -881,5 +905,130 @@ mod tests {
         assert!(prepare(&mut body, &["task", "judge"]));
         assert_eq!(body["store"], false);
         assert!(contains_key(&json!([{"x":"echoed secret"}]), "secret"));
+    }
+    #[test]
+    fn record_reset_budget_clears_status_flags() {
+        let mut record = Record {
+            input: 10,
+            output: 5,
+            budget_start: 0,
+            capped: true,
+            failure: Some("upstream failed".into()),
+            rejected: true,
+            pending: false,
+            truncated: true,
+            invalid: Some("empty content"),
+            ..Default::default()
+        };
+        record.reset_budget();
+        assert_eq!(record.budget_start, 15);
+        assert_eq!(record.spent(), 0);
+        assert!(!record.capped);
+        assert!(record.failure.is_none());
+        assert!(!record.rejected);
+        assert!(!record.truncated);
+        assert!(record.invalid.is_none());
+    }
+    #[tokio::test]
+    async fn forward_clears_prior_status_flags_on_subsequent_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({"choices":[{"message":{"content":null}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})),
+                        ),
+                        1 => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"error":{"message":"temporary key issue"}})),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})),
+                        ),
+                    }
+                }
+            }),
+        );
+        let (url, server) = fake_upstream(app).await;
+        let gateway = test_gateway("task", url, "secret", 100);
+        assert_eq!(
+            forward(&gateway, &mut json!({"model":"task"}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(gateway.record.lock().unwrap().invalid.is_some());
+        assert_eq!(
+            forward(&gateway, &mut json!({"model":"task"}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        {
+            let record = gateway.record.lock().unwrap();
+            assert!(record.invalid.is_none());
+            assert!(record.failure.is_some() && record.rejected);
+        }
+        assert_eq!(
+            forward(&gateway, &mut json!({"model":"task"}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let record = gateway.record.lock().unwrap();
+        assert!(record.failure.is_none());
+        assert!(!record.rejected);
+        assert!(!record.truncated);
+        assert!(record.invalid.is_none());
+        assert!(!record.pending);
+        assert!(gateway.client.lock().unwrap().is_some());
+        server.abort();
+    }
+    #[test]
+    fn retry_after_parser_trims_and_rejects_malformed_values() {
+        assert_eq!(parse_retry_after(" 5 "), Some(5));
+        assert_eq!(parse_retry_after("0"), Some(0));
+        assert_eq!(parse_retry_after("garbage"), None);
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("-3"), None);
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc2822();
+        let parsed = parse_retry_after(&format!("  {future}  ")).unwrap();
+        assert!((5..=10).contains(&parsed));
+    }
+    #[tokio::test]
+    async fn malformed_retry_after_obeys_upstream_attempt_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "not-a-date")],
+                    )
+                }
+            }),
+        );
+        let (url, server) = fake_upstream(app).await;
+        let g = test_gateway("model", url, "key", 10);
+        assert_eq!(
+            upstream(&g, &json!({})).await.unwrap().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), UPSTREAM_ATTEMPTS as usize);
+        server.abort();
     }
 }

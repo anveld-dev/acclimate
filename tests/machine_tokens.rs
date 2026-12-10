@@ -90,10 +90,7 @@ async fn session(db: &sqlx::PgPool, project: &str, role: &str) -> String {
 }
 
 async fn fixture() -> Fixture {
-    let db = sqlx::PgPool::connect(&common::database_url())
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let project = format!("tokens-{}", Uuid::new_v4());
     let other = format!("tokens-{}", Uuid::new_v4());
     for p in [&project, &other] {
@@ -142,6 +139,8 @@ async fn fixture() -> Fixture {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(grants),
     });
@@ -431,4 +430,138 @@ async fn admins_issue_rotate_and_revoke_read_tokens_without_restart() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn zero_overlap_rotation_succeeds_at_100_tokens_and_health_skips_auth_writes() {
+    let f = fixture().await;
+    let tokens_url = format!("/v1/workspaces/{}/machine-tokens", f.project);
+
+    // Issue one real token and verify /health and 404 do not touch last_used_at.
+    let (s, issued) = call(
+        &f.app,
+        "POST",
+        &tokens_url,
+        As::Browser(&f.admin),
+        json!({"name": "health-probe-canary"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{issued}");
+    let canary_id: Uuid = issued["token"]["id"].as_str().unwrap().parse().unwrap();
+    let canary_secret = issued["secret"].as_str().unwrap();
+
+    for (uri, expected_status) in [
+        ("/health", StatusCode::OK),
+        ("/no-such-route", StatusCode::NOT_FOUND),
+    ] {
+        let resp = f
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {canary_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status, "{uri}");
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+    }
+    let last_used: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT last_used_at FROM machine_tokens WHERE id=$1")
+            .bind(canary_id)
+            .fetch_one(&f.db)
+            .await
+            .unwrap();
+    assert!(
+        last_used.is_none(),
+        "health/404 must not update last_used_at"
+    );
+
+    // Calling /v1/workspaces with the machine token updates last_used_at and succeeds.
+    assert_eq!(
+        call(
+            &f.app,
+            "GET",
+            "/v1/workspaces",
+            As::Machine(canary_secret),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Fill the workspace up to 100 active tokens (1 already exists).
+    for idx in 1..100 {
+        let id = Uuid::new_v4();
+        let name = format!("fill-{idx}");
+        sqlx::query(
+            "INSERT INTO machine_tokens(id,project_id,principal_id,name,secret_hash,secret_prefix,rights,created_by,expires_at) \
+             VALUES($1,$2,$3,$4,$5,'acm_fill',ARRAY['read'],'fixture',now()+interval '30 days')",
+        )
+        .bind(id)
+        .bind(&f.project)
+        .bind(format!("machine:{name}"))
+        .bind(&name)
+        .bind(format!("fill-hash-{id}"))
+        .execute(&f.db)
+        .await
+        .unwrap();
+    }
+
+    // 101st issue and overlapping rotation must be refused at limit 100.
+    let (s, limit_err) = call(
+        &f.app,
+        "POST",
+        &tokens_url,
+        As::Browser(&f.admin),
+        json!({"name": "overflow"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(limit_err["error"]["code"], "machine_token_limit");
+
+    let (s, overlap_err) = call(
+        &f.app,
+        "POST",
+        &format!("{tokens_url}/{canary_id}/rotate"),
+        As::Browser(&f.admin),
+        json!({"overlapSeconds": 60}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(overlap_err["error"]["code"], "machine_token_limit");
+
+    // Zero-overlap rotation revokes the old token first so it succeeds at 100 active tokens.
+    let (s, rotated) = call(
+        &f.app,
+        "POST",
+        &format!("{tokens_url}/{canary_id}/rotate"),
+        As::Browser(&f.admin),
+        json!({"overlapSeconds": 0, "reason": "at-limit-rotation"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{rotated}");
+    assert_eq!(rotated["previous"]["status"], "revoked");
+    assert_eq!(
+        rotated["token"]["rotatedFrom"],
+        json!(canary_id.to_string())
+    );
+    let active_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_tokens WHERE project_id=$1 AND revoked_at IS NULL AND expires_at>now()",
+    )
+    .bind(&f.project)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert_eq!(active_count, 100);
 }

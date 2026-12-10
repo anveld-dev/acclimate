@@ -14,20 +14,6 @@ import { Shell } from '../components/shell';
 import { readNavigation } from '../server/navigation-state';
 import { Button } from '@/components/ui/button';
 import styles from '../styles.css?url';
-import railStyles from '../components/shell-rail.css?url';
-import bundleHeaderStyles from '../components/bundle-header.css?url';
-import syntaxStyles from '../components/syntax.css?url';
-import fileWorkspaceStyles from '../components/file-workspace.css?url';
-import sourceEditorStyles from '../components/source-editor.css?url';
-import sdkSetupStyles from '../components/sdk-setup.css?url';
-import pageHeaderStyles from '../components/page-header.css?url';
-import workspacePageStyles from '../components/workspace-pages.css?url';
-import workspaceMemberStyles from '../components/workspace-members.css?url';
-import bundleLibraryStyles from '../components/bundle-library.css?url';
-import settingsPageStyles from '../components/settings-pages.css?url';
-import changesReleasesStyles from '../components/changes-releases.css?url';
-import versionInspectorStyles from '../components/version-inspector.css?url';
-import publishedSourceStyles from '../components/published-source.css?url';
 
 export const Route = createRootRoute({
   loader: async ({ location, cause }) => {
@@ -54,21 +40,6 @@ export const Route = createRootRoute({
     ],
     links: [
       { rel: 'stylesheet', href: styles },
-      { rel: 'stylesheet', href: railStyles },
-      { rel: 'stylesheet', href: bundleHeaderStyles },
-      { rel: 'stylesheet', href: syntaxStyles },
-      { rel: 'stylesheet', href: fileWorkspaceStyles },
-      { rel: 'stylesheet', href: sdkSetupStyles },
-      { rel: 'stylesheet', href: changesReleasesStyles },
-      { rel: 'stylesheet', href: versionInspectorStyles },
-      { rel: 'stylesheet', href: pageHeaderStyles },
-      { rel: 'stylesheet', href: workspacePageStyles },
-      { rel: 'stylesheet', href: workspaceMemberStyles },
-      { rel: 'stylesheet', href: bundleLibraryStyles },
-      { rel: 'stylesheet', href: settingsPageStyles },
-      // Source view rules load last so they override the shared workspace styles.
-      { rel: 'stylesheet', href: sourceEditorStyles },
-      { rel: 'stylesheet', href: publishedSourceStyles },
       { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
     ],
   }),

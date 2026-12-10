@@ -16,6 +16,7 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # Configure this environment for main only and scope the Cloudflare secrets to it.
     environment: docs
     steps:

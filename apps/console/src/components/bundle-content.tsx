@@ -16,6 +16,7 @@ import { CopyButton } from './copy-button';
 import { FileNavigator } from './file-navigator';
 import { FileTree } from './file-tree';
 import { SyntaxCode } from './syntax-code';
+import { downloadTextFile } from '../lib/download';
 
 type Ready = Extract<ConsoleState, { status: 'ready' }>;
 export function BundleContent({
@@ -83,14 +84,7 @@ export function BundleContent({
     });
   function download() {
     if (!selected) return;
-    const url = URL.createObjectURL(
-      new Blob([selected.text], { type: 'text/plain;charset=utf-8' }),
-    );
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = selected.path.split('/').at(-1)!;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadTextFile(selected.path.split('/').at(-1)!, selected.text);
   }
   return (
     <div className="space-y-4">
@@ -191,7 +185,7 @@ export function BundleContent({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <h2 className="break-words text-sm font-semibold">{fileTitle(selected)}</h2>
                       <div className="content-entry-metadata flex flex-wrap items-center gap-2">
-                        <a
+                        <ConsoleLink
                           className="published-revision-link text-sm text-muted-foreground"
                           href={
                             bundleHref(scope, 'releases') +
@@ -202,7 +196,7 @@ export function BundleContent({
                         >
                           <span className="published-state-prefix">Published ·&nbsp;</span>revision{' '}
                           {state.resolution.revision}
-                        </a>
+                        </ConsoleLink>
                         <KindBadge kind={selected.kind} />
                       </div>
                     </div>

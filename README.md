@@ -85,7 +85,7 @@ Install the TypeScript SDK in your application from npm. This version matches an
 npm install @anveld/acclimate-sdk@0.3.0
 ```
 
-The Codex, Claude, Pi and Cursor plugins also ship under `@anveld`. The Python SDK is `acclimate-sdk` on PyPI. See [Install the SDKs](https://acclimate.anveld.dev/docs/get-started/install) for package links and commands.
+The Codex, Claude, Pi, Cursor, Vercel AI SDK, OpenAI Agents SDK and LangChain/LangGraph plugins also ship under `@anveld`. The Python SDK is `acclimate-sdk` on PyPI. See [Install the SDKs](https://acclimate.anveld.dev/docs/get-started/install) for package links and commands.
 
 ## Examples
 
@@ -104,7 +104,7 @@ deploy/init.sh --domain example.com --email you@example.com
 docker compose up -d --build --wait
 ```
 
-The service is written in Rust and stores bundles, versions and releases in PostgreSQL. The web console uses Keycloak sign-in. Each Acclimate release publishes service and console images to GHCR, and attaches the SDK tarballs and Python wheel to its GitHub Release. You can also build them from a checkout. See [Self-host Acclimate](https://acclimate.anveld.dev/docs/operate/self-host) and the [deployment files](deploy/README.md).
+The service is written in Rust and stores bundles, versions and releases in PostgreSQL. The web console uses Keycloak sign-in. Each Acclimate release publishes service, console, executor and runner images to GHCR, and attaches the SDK tarballs and Python wheel to its GitHub Release. You can also build them from a checkout. See [Self-host Acclimate](https://acclimate.anveld.dev/docs/operate/self-host) and the [deployment files](deploy/README.md).
 
 ## Develop
 

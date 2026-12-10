@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 import socket
@@ -48,6 +49,16 @@ class HttpResponse:
 
 # Custom transports must not follow redirects and should enforce request.max_response_bytes.
 HttpTransport = Callable[[HttpRequest], HttpResponse]
+
+
+def _default_cache_dir() -> Path:
+    """Where verified payloads are cached when the caller passes no ``cache_dir``."""
+    return Path.home().resolve() / ".cache" / "acclimate" / "python"
+
+
+def _token_scope(token: str) -> str:
+    """The cache scope for a bearer token. Only the token's digest reaches the cache."""
+    return "python:" + hashlib.sha256(token.encode()).hexdigest()
 
 
 def _header(headers: Mapping[str, str], name: str, default: str | None = None) -> str | None:
@@ -164,7 +175,7 @@ class AcclimateClient:
         after a transport failure or HTTP 502, 503 or 504.
         """
         if cache_dir is None:
-            cache_dir = Path.home().resolve() / ".cache" / "acclimate" / "python"
+            cache_dir = _default_cache_dir()
         version, bound = _resolve_and_cache_with_binding(
             self, workspace_id, bundle_id, channel=channel, version_id=version_id,
             cache_dir=str(cache_dir),
@@ -306,7 +317,7 @@ class AcclimateClient:
         return urllib.parse.quote(value, safe="")
 
     def _base(self, p: str, b: str | None = None) -> str:
-        path = "/v1/workspaces/" + self._part(p) + "/bundles"
+        path = self._workspace(p) + "/bundles"
         return path if b is None else path + "/" + self._part(b)
 
     def health(self) -> str:
@@ -314,6 +325,16 @@ class AcclimateClient:
 
     def _workspace(self, workspace_id: str) -> str:
         return "/v1/workspaces/" + self._part(workspace_id)
+
+    @staticmethod
+    def _query(**options: str | int | None) -> str:
+        """A query string of the options that are not None, in argument order, or ``""``."""
+        query = urllib.parse.urlencode({k: v for k, v in options.items() if v is not None})
+        return "?" + query if query else ""
+
+    @classmethod
+    def _listing(cls, cursor: str | None = None, limit: int = 50) -> str:
+        return cls._query(limit=limit, cursor=cursor)
 
     def list_workspaces(self, *, cursor: str | None = None, limit: int = 50) -> Page[Workspace]:
         return self._request("GET", "/v1/workspaces" + self._listing(cursor, limit))
@@ -387,12 +408,9 @@ class AcclimateClient:
         self, workspace_id: str, bundle_id: str, channel: str, *,
         limit: int = 20, before_revision: str | None = None,
     ) -> ReleasePage:
-        query = {"limit": str(limit)}
-        if before_revision is not None:
-            query["beforeRevision"] = before_revision
         return self._request(
             "GET", self._base(workspace_id, bundle_id) + "/channels/" + self._part(channel)
-            + "/releases?" + urllib.parse.urlencode(query),
+            + "/releases" + self._query(limit=limit, beforeRevision=before_revision),
         )
 
     def create_release(
@@ -414,21 +432,13 @@ class AcclimateClient:
         )
 
     def create_connection(self, workspace_id: str, request: CreateConnectionRequest, key: str) -> Connection:
-        return self._request("POST", "/v1/workspaces/" + self._part(workspace_id) + "/connections", request, key)
+        return self._request("POST", self._workspace(workspace_id) + "/connections", request, key)
 
     def list_connections(self, workspace_id: str, *, cursor: str | None = None, limit: int = 50) -> Page[Connection]:
-        query = {"limit": str(limit)}
-        if cursor is not None:
-            query["cursor"] = cursor
-        return self._request("GET", "/v1/workspaces/" + self._part(workspace_id) + "/connections?" + urllib.parse.urlencode(query))
+        return self._request("GET", self._workspace(workspace_id) + "/connections" + self._listing(cursor, limit))
 
     def _loop_path(self, workspace_id: str, bundle_id: str) -> str:
         return self._base(workspace_id, bundle_id) + "/learning"
-
-    @staticmethod
-    def _learning_query(**options: str | int | None) -> str:
-        query = urllib.parse.urlencode({k: v for k, v in options.items() if v is not None})
-        return "?" + query if query else ""
 
     def enroll_learning_loop(self, workspace_id: str, bundle_id: str, body: LearningLoopRequest,
                              key: str | None = None) -> LearningLoop:
@@ -449,24 +459,24 @@ class AcclimateClient:
     def list_learning_rounds(self, workspace_id: str, bundle_id: str, *,
                              before: int | None = None, limit: int | None = None) -> LearningRoundPage:
         path = self._loop_path(workspace_id, bundle_id) + "/rounds"
-        return self._request("GET", path + self._learning_query(before=before, limit=limit))
+        return self._request("GET", path + self._query(before=before, limit=limit))
 
     def get_learning_round(self, workspace_id: str, bundle_id: str, round_id: str, *,
                            evaluation: str | None = None) -> LearningRound:
         path = self._loop_path(workspace_id, bundle_id) + "/rounds/" + self._part(round_id)
-        return self._request("GET", path + self._learning_query(evaluation=evaluation))
+        return self._request("GET", path + self._query(evaluation=evaluation))
 
     def get_learning_memory(self, workspace_id: str, bundle_id: str, *,
                             revision: int | None = None) -> LearningMemory:
         """Read the latest optimizer memory or the exact revision requested."""
         path = self._loop_path(workspace_id, bundle_id) + "/memory"
-        return self._request("GET", path + self._learning_query(revision=revision))
+        return self._request("GET", path + self._query(revision=revision))
 
     def start_learning_loop(self, workspace_id: str, bundle_id: str) -> LearningLoop:
         return self._request("POST", self._loop_path(workspace_id, bundle_id) + "/start", _optional_key=True)
 
     def list_learning_tasks(self, workspace_id: str, bundle_id: str, *, after: str | None = None, limit: int | None = None, split: str | None = None, source: str | None = None, admission: str | None = None, flagged: bool | None = None, confirmed: bool | None = None) -> LearningTaskPage:
-        return self._request("GET", self._loop_path(workspace_id, bundle_id) + "/tasks" + self._learning_query(after=after, limit=limit, split=split, source=source, admission=admission, flagged=None if flagged is None else str(flagged).lower(), confirmed=None if confirmed is None else str(confirmed).lower()))
+        return self._request("GET", self._loop_path(workspace_id, bundle_id) + "/tasks" + self._query(after=after, limit=limit, split=split, source=source, admission=admission, flagged=None if flagged is None else str(flagged).lower(), confirmed=None if confirmed is None else str(confirmed).lower()))
 
     def create_learning_task(self, workspace_id: str, bundle_id: str, body: LearningTaskRequest) -> LearningTaskReceipt:
         return self._request("POST", self._loop_path(workspace_id, bundle_id) + "/tasks", body, _optional_key=True)
@@ -503,7 +513,7 @@ class AcclimateClient:
         return self._request("GET", self._loop_path(workspace_id, bundle_id) + f"/tasks/imports/{self._part(id)}")
 
     def import_learning_tasks(self, workspace_id: str, bundle_id: str, data: bytes, content_type: str, filename: str | None = None) -> LearningImport:
-        return self._request("POST", self._loop_path(workspace_id, bundle_id) + "/tasks/import" + self._learning_query(filename=filename), _body_bytes=data, _content_type=content_type, _optional_key=True)
+        return self._request("POST", self._loop_path(workspace_id, bundle_id) + "/tasks/import" + self._query(filename=filename), _body_bytes=data, _content_type=content_type, _optional_key=True)
 
     def list_blocked_learning_versions(self, workspace_id: str, bundle_id: str) -> list[BlockedLearningVersion]:
         return self._request("GET", self._loop_path(workspace_id, bundle_id) + "/blocked-versions")
@@ -524,7 +534,7 @@ class AcclimateClient:
         return self._request("PUT", self._workspace(workspace_id) + "/model-provider", body, _optional_key=True)
 
     def _connection(self, workspace_id: str, connection_id: str) -> str:
-        return "/v1/workspaces/" + self._part(workspace_id) + "/connections/" + self._part(connection_id)
+        return self._workspace(workspace_id) + "/connections/" + self._part(connection_id)
 
     def create_connection_credential(
         self, workspace_id: str, connection_id: str, kind: ConnectionCredentialKind, key: str
@@ -545,23 +555,14 @@ class AcclimateClient:
     def list_delivery_receipts(
         self, workspace_id: str, connection_id: str, *, cursor: str | None = None, limit: int = 50
     ) -> Page[DeliveryReceipt]:
-        query = {"limit": str(limit)}
-        if cursor is not None:
-            query["cursor"] = cursor
-        return self._request("GET", self._connection(workspace_id, connection_id) + "/receipts?" + urllib.parse.urlencode(query))
-
-    def _listing(self, cursor=None, limit=50):
-        query = {"limit": str(limit)}
-        if cursor is not None:
-            query["cursor"] = cursor
-        return "?" + urllib.parse.urlencode(query)
+        return self._request("GET", self._connection(workspace_id, connection_id) + "/receipts" + self._listing(cursor, limit))
 
     def list_connection_observations(self, workspace_id: str, *, cursor: str | None = None, limit: int = 50) -> ConnectionObservationPage:
-        return self._request("GET", "/v1/workspaces/" + self._part(workspace_id) + "/connection-observations" + self._listing(cursor, limit))
+        return self._request("GET", self._workspace(workspace_id) + "/connection-observations" + self._listing(cursor, limit))
 
     def get_operation(self, workspace_id: str, operation_id: str, *, operation_path: str | None = None) -> Operation:
-        query = "?" + urllib.parse.urlencode({"operationPath": operation_path}) if operation_path is not None else ""
-        return self._request("GET", "/v1/workspaces/" + self._part(workspace_id) + "/operations/" + self._part(operation_id) + query)
+        return self._request("GET", self._workspace(workspace_id) + "/operations/" + self._part(operation_id)
+                             + self._query(operationPath=operation_path))
 
     def close_operation(self, workspace_id: str, operation_id: str, *, operation_path: str) -> Operation:
-        return self._request("POST", "/v1/workspaces/" + self._part(workspace_id) + "/operations/" + self._part(operation_id) + "/close", {"operationPath": operation_path}, operation_id)
+        return self._request("POST", self._workspace(workspace_id) + "/operations/" + self._part(operation_id) + "/close", {"operationPath": operation_path}, operation_id)

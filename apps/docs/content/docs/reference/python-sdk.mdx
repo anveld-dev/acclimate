@@ -45,7 +45,7 @@ Send `system_prompt(job.version["payload"])` as your system message, as [Jobs](/
 | `acclimate.release(bundle, payload, *, channel="stable", reason)` | Uploads and releases the payload, as [`release`](/docs/reference/typescript-sdk#jobs) does in TypeScript |
 | `acclimate.rollback(bundle, *, channel="stable", reason)` | Releases the version the channel served before its latest release |
 
-On each call, `job()`, `release()` and `rollback()` list the workspace's bundles page by page and use the first one with that name. They raise `UsageError` when none has it. `release()` and `rollback()` return a `ReleaseResult` dictionary with the TypeScript keys, and a moved channel raises `ApiError` with code `revision_conflict`. `acclimate.client` is the underlying `AcclimateClient`.
+On each call, `job()`, `release()` and `rollback()` list the workspace's bundles page by page and use the one with that name. They raise `UsageError` with field `bundle` when no bundle or more than one bundle has it, as `findBundle` does in TypeScript. `release()` and `rollback()` return a `ReleaseResult` dictionary with the TypeScript keys, and a moved channel raises `ApiError` with code `revision_conflict`. `acclimate.client` is the underlying `AcclimateClient`.
 
 | Job member | What it is |
 | --- | --- |

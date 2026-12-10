@@ -10,7 +10,7 @@ from typing import Any
 
 from ._jobs import Acclimate, Job
 from .client import AcclimateClient
-from .delivery import PreparedDelivery, system_prompt as render_system_prompt
+from .delivery import PreparedDelivery
 from .receipts import DeliveryReporter
 from .types import (
     Bundle,
@@ -301,15 +301,11 @@ class AsyncJob:
 
     @property
     def instructions(self) -> str:
-        return "\n\n".join(
-            file["text"]
-            for file in self._job.version["payload"]["files"]
-            if file["kind"] == "instruction"
-        )
+        return self._job.instructions
 
     @property
     def system_prompt(self) -> str:
-        return render_system_prompt(self._job.version["payload"])
+        return self._job.system_prompt
 
     async def prepare(self, destination: str | Path | None = None) -> AsyncPreparedDelivery:
         return await _run_prepare_cancellable(lambda: self._job.prepare(destination))

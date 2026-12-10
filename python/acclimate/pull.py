@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,8 @@ import sys
 from urllib.parse import urlsplit
 
 from .errors import AcclimateError
-from .client import AcclimateClient, ApiError
+from ._jobs import _bundle_ids_named
+from .client import AcclimateClient, ApiError, _default_cache_dir, _token_scope
 from .delivery import resolve_and_cache
 
 USAGE = "pull --bundle <name or id> --out <file> [--channel <name>] [--config <file>]"
@@ -42,22 +42,14 @@ def _target(flags):
             "config.missing", "Set ACCLIMATE_URL, ACCLIMATE_WORKSPACE and ACCLIMATE_TOKEN.",
             hint="--url and --workspace can replace the first two. The token is read only from ACCLIMATE_TOKEN.",
         )
-    scope = "python:" + hashlib.sha256(token.encode()).hexdigest()
-    cache = Path.home().resolve() / ".cache" / "acclimate" / "python"
-    return AcclimateClient(url, token, scope), workspace, str(cache)
+    return AcclimateClient(url, token, _token_scope(token)), workspace, str(_default_cache_dir())
 
 
 def _bundle_id(client, workspace, value):
     """Find a bundle by name, or take a UUID as its ID."""
     if _UUID.match(value):
         return value
-    matches, cursor = [], None
-    while True:
-        page = client.list_bundles(workspace, cursor=cursor, limit=100)
-        matches += [bundle["id"] for bundle in page["items"] if bundle["name"] == value]
-        cursor = page["nextCursor"]
-        if cursor is None:
-            break
+    matches = _bundle_ids_named(client, workspace, value)
     if len(matches) > 1:
         raise PullError("bundle.ambiguous", f"More than one bundle is named {json.dumps(value)}.",
                         field="--bundle", hint="Pass the bundle ID instead.")

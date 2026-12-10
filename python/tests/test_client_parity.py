@@ -18,10 +18,6 @@ ROOT = Path(__file__).resolve().parents[2]
 TS_CLIENT = ROOT / "packages" / "sdk" / "src" / "client.ts"
 FIXTURES = ROOT / "contracts" / "fixtures"
 
-# TypeScript methods with no Python counterpart, and why. Keep this list in sync
-# with the parity table in apps/docs/content/docs/reference/python-sdk.mdx.
-DELIBERATE_OMISSIONS: set[str] = set()
-
 
 def snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
@@ -97,10 +93,10 @@ class ParityTest(unittest.TestCase):
 
     def test_every_typescript_client_method_has_a_python_counterpart(self):
         missing = sorted(
-            name for name in typescript_client_methods() - DELIBERATE_OMISSIONS
+            name for name in typescript_client_methods()
             if not callable(getattr(AcclimateClient, name, None))
         )
-        self.assertEqual(missing, [], "Add these methods or document the omission")
+        self.assertEqual(missing, [], "Add these methods to AcclimateClient")
 
     def test_task_changes_and_imports_preserve_wire_shapes(self):
         client = AcclimateClient(self.url, "token", "scope", session_token="session")

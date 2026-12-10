@@ -439,6 +439,11 @@ class PreparedFiles:
         self.cleanup()
 
 
+def _instructions(payload: BundlePayload) -> str:
+    """The instruction files' text only, joined by a blank line."""
+    return "\n\n".join(f["text"] for f in payload["files"] if f["kind"] == "instruction")
+
+
 def system_prompt(payload: BundlePayload) -> str:
     """Render a bundle as the system message the learning loop's rollouts send.
 
@@ -466,7 +471,7 @@ class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
         self.files = staged.files
         self.directory = directory
         # The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it.
-        self.instructions = "\n\n".join(f["text"] for f in version["payload"]["files"] if f["kind"] == "instruction")
+        self.instructions = _instructions(version["payload"])
         self.system_prompt = system_prompt(version["payload"])
         self.skill_files = [f for f in self.files if f["kind"] == "skill"]
         self._staged = staged

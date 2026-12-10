@@ -28,6 +28,7 @@ export type {
   PreparedDelivery,
 } from './prepare.js';
 export * from './types.js';
+export type { Json } from './json.js';
 export { createReceiptReporter } from './reporting.js';
 export type {
   ReceiptReporterOptions,

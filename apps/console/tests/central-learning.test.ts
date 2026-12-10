@@ -13,6 +13,7 @@ import { streamImport } from '../src/server/stream-import';
 import { RolloutEvidence } from '../src/components/learning-evidence';
 import { centralRequest } from '../src/server/central-core';
 import { consoleEnvironment } from './console-fixture';
+import { parseHtml } from './html-query';
 const env = { ...consoleEnvironment, CONSOLE_ALLOW_EDITS: 'true' };
 const scope = { workspaceId: 'example', bundleId: 'bundle' };
 test('imports preserve spreadsheet bytes, filename and the signed-in session', async () => {
@@ -61,23 +62,28 @@ test('cards expose provenance, admission and held-out criteria confirmation to e
     admission: 'set-aside',
     admissionReason: 'judge-unstable',
   };
-  const html = renderToStaticMarkup(createElement(TaskEditor, { card, edit: true, run: () => {} }));
-  const tried = renderToStaticMarkup(
-    createElement(TaskEditor, {
-      card,
-      edit: true,
-      run: () => {},
-      trial: {
-        taskId: 'card',
-        trialId: 'one',
-        status: 'completed',
-        output: 'trial output',
-        verdict: { passed: true },
-      },
-    }),
+  const doc = parseHtml(
+    renderToStaticMarkup(createElement(TaskEditor, { card, edit: true, run: () => {} })),
   );
-  assert.match(tried, /<article[\s\S]*trial output[\s\S]*<\/article>/);
-  assert.doesNotMatch(html, /Trial result/);
+  const triedDoc = parseHtml(
+    renderToStaticMarkup(
+      createElement(TaskEditor, {
+        card,
+        edit: true,
+        run: () => {},
+        trial: {
+          taskId: 'card',
+          trialId: 'one',
+          status: 'completed',
+          output: 'trial output',
+          verdict: { passed: true },
+        },
+      }),
+    ),
+  );
+  assert.ok(triedDoc.byTag('article').some((article) => article.text().includes('trial output')));
+  const docText = doc.text();
+  assert.equal(docText.includes('Trial result'), false);
   for (const label of [
     'tickets.csv',
     'Be specific',
@@ -86,28 +92,30 @@ test('cards expose provenance, admission and held-out criteria confirmation to e
     'Edit task',
     'Try task',
   ])
-    assert.ok(html.includes(label));
-  assert.doesNotMatch(
+    assert.ok(docText.includes(label));
+  const readOnlyText = parseHtml(
     renderToStaticMarkup(createElement(TaskEditor, { card, edit: false, run: () => {} })),
-    /Confirm criteria|Delete task/,
-  );
+  ).text();
+  assert.doesNotMatch(readOnlyText, /Confirm criteria|Delete task/);
 });
 
 test('round evidence displays judge reasons and gateway responses', () => {
-  const html = renderToStaticMarkup(
-    createElement(RolloutEvidence, {
-      r: {
-        score: 0,
-        passed: false,
-        reasons: ['Missing the refund date'],
-        gatewayLog: [{ response: 'Tomorrow' }],
-      },
-      i: 0,
-    }),
-  );
-  assert.match(html, /Missing the refund date/);
-  assert.match(html, /Gateway log/);
-  assert.match(html, /Tomorrow/);
+  const text = parseHtml(
+    renderToStaticMarkup(
+      createElement(RolloutEvidence, {
+        r: {
+          score: 0,
+          passed: false,
+          reasons: ['Missing the refund date'],
+          gatewayLog: [{ response: 'Tomorrow' }],
+        },
+        i: 0,
+      }),
+    ),
+  ).text();
+  assert.ok(text.includes('Missing the refund date'));
+  assert.ok(text.includes('Gateway log'));
+  assert.ok(text.includes('Tomorrow'));
 });
 test('provider failures explain the service-side error', async () => {
   await assert.rejects(
@@ -213,27 +221,29 @@ test('rollback reports an already restored parent without issuing a mutation', a
   assert.match(JSON.stringify(result), /already live/);
 });
 test('each unconfirmed held-out card has a confirm action, and another card’s trial stays off it', () => {
-  const html = renderToStaticMarkup(
-    createElement(TaskEditor, {
-      card: {
-        taskId: 'two',
-        addedRevision: 1,
-        source: 'console',
-        input: 'hello',
-        split: 'held-out',
-        admission: 'pending',
-        grader: { type: 'exact', expected: 'hi' },
-      },
-      edit: true,
-      run: () => {},
-      trial: { taskId: 'one', trialId: 'other', status: 'pending' },
-    }),
-  );
-  assert.match(html, /Confirm expected answer/);
-  assert.match(html, /Needs your confirmation/);
-  assert.match(html, /never shown to the optimizer/);
-  assert.doesNotMatch(html, /Waiting for admission checks/);
-  assert.doesNotMatch(html, /Trial result/);
+  const text = parseHtml(
+    renderToStaticMarkup(
+      createElement(TaskEditor, {
+        card: {
+          taskId: 'two',
+          addedRevision: 1,
+          source: 'console',
+          input: 'hello',
+          split: 'held-out',
+          admission: 'pending',
+          grader: { type: 'exact', expected: 'hi' },
+        },
+        edit: true,
+        run: () => {},
+        trial: { taskId: 'one', trialId: 'other', status: 'pending' },
+      }),
+    ),
+  ).text();
+  assert.ok(text.includes('Confirm expected answer'));
+  assert.ok(text.includes('Needs your confirmation'));
+  assert.ok(text.includes('never shown to the optimizer'));
+  assert.equal(text.includes('Waiting for admission checks'), false);
+  assert.equal(text.includes('Trial result'), false);
 });
 
 test('failure causes, new codes and short task IDs read plainly', () => {

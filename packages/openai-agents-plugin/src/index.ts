@@ -1,11 +1,12 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
 import {
   nativeSource,
+  type BundleSkill,
+  type DeliveryReceiptRequest,
   type NativeInput,
   type PrepareInProcessOptions,
+  type SkillSummary,
   type StrictSkillToolJsonSchema,
-} from '../../sdk/src/plugin-prep.js';
-import type { BundleSkill, SkillSummary } from '../../sdk/src/skills.js';
+} from '@anveld/acclimate-sdk';
 
 export interface PrepareOpenAiAgentsOptions extends PrepareInProcessOptions {
   /** Automatically call `cleanup()` when `agent_end` / `hooks.onAgentEnd` runs. Defaults to `false`. */
@@ -29,6 +30,7 @@ export interface OpenAiAgentsHooks {
 export interface OpenAiAgentsEventEmitter {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface PreparedOpenAiAgentsVersion {
@@ -102,8 +104,10 @@ export function prepare(
       emitter.on('agent_start', onStart);
       if (cleanupOnEnd) emitter.on('agent_end', onEnd);
       return () => {
-        emitter.off?.('agent_start', onStart);
-        if (cleanupOnEnd) emitter.off?.('agent_end', onEnd);
+        (emitter.off ?? emitter.removeListener)?.call(emitter, 'agent_start', onStart);
+        if (cleanupOnEnd) {
+          (emitter.off ?? emitter.removeListener)?.call(emitter, 'agent_end', onEnd);
+        }
       };
     },
     hooks: {

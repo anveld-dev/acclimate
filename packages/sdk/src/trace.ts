@@ -3,6 +3,7 @@ const limit = 16 * 1024;
 export class TranscriptError extends Error {
   constructor(message: string, readonly trace: string) {
     super(message);
+    this.name = 'TranscriptError';
   }
 }
 

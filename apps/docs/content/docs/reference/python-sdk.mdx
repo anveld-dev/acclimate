@@ -15,12 +15,15 @@ Import everything from the root package.
 
 | Group | Names |
 | --- | --- |
-| Jobs | `Acclimate`, `Job` |
-| Client | `AcclimateClient`, `HttpRequest`, `HttpResponse`, `HttpTransport` |
-| Delivery | `system_prompt`, `resolve_and_cache`, `prepare_files`, `validate_payload`, `PreparedFiles`, `PreparedDelivery` |
+| Jobs | `Acclimate`, `Job`, `AsyncAcclimate`, `AsyncJob` |
+| Client | `AcclimateClient`, `AsyncAcclimateClient`, `HttpRequest`, `HttpResponse`, `HttpTransport` |
+| Delivery | `system_prompt`, `resolve_and_cache`, `prepare_files`, `validate_payload`, `verify_payload_bytes`, `file_kind_for_path`, `payload_digest`, `Delivery`, `PreparedFiles`, `PreparedDelivery`, `AsyncDelivery`, `AsyncPreparedDelivery` |
+| Compatibility | `CompatibilityIssue`, `compatibility_issues`, `assert_compatible` |
+| Skills and prompts | `BundleSkill`, `BundleSkillFile`, `SkillLookup`, `SkillSummary`, `extract_bundle_skills`, `render_bundle_prompt`, `select_approved_memory` |
+| Telemetry | `telemetry_attributes` |
 | Receipts | `DeliveryReporter`, `BoundDeliveryReporter` |
-| Errors | `AcclimateError`, `UsageError`, `ApiError`, `TransportError`, `DeliveryError` |
-| Wire types | Every name in `acclimate.types` |
+| Errors | `AcclimateError`, `UsageError`, `ApiError`, `TransportError`, `TransportErrorCode`, `DeliveryError`, `DeliveryErrorCode` |
+| Wire types | Every name in `acclimate.types`, including `LearningLoopStatus` and `LearningEvaluationStatus` |
 
 ## Jobs
 
@@ -39,9 +42,9 @@ Send `system_prompt(job.version["payload"])` as your system message, as [Jobs](/
 
 | Call | What it does |
 | --- | --- |
-| `Acclimate.from_env(*, cache_dir=None)` | Reads the three environment variables |
-| `Acclimate(url=None, workspace=None, token=None, *, cache_dir=None)` | Takes the values as arguments, each falling back to its variable when `None` |
-| `acclimate.job(bundle, *, channel="stable")` | Finds the bundle, resolves the release, downloads and verifies the version and returns a `Job` |
+| `Acclimate.from_env(*, cache_dir=None, scope=None, connection_id=None, transport=None)` | Reads the three environment variables |
+| `Acclimate(url=None, workspace=None, token=None, *, cache_dir=None, scope=None, connection_id=None, transport=None)` | Takes the values as arguments, each falling back to its variable when `None` |
+| `acclimate.job(bundle, *, channel=None, version_id=None, reporter=None, offline=None, max_cache_bytes=20971520)` | Finds the bundle, resolves the release (or inspects `version_id`), downloads and verifies the version and returns a `Job` (`channel="stable"` when neither `channel` nor `version_id` is passed) |
 | `acclimate.release(bundle, payload, *, channel="stable", reason)` | Uploads and releases the payload, as [`release`](/docs/reference/typescript-sdk#jobs) does in TypeScript |
 | `acclimate.rollback(bundle, *, channel="stable", reason)` | Releases the version the channel served before its latest release |
 
@@ -78,18 +81,19 @@ The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#
 
 ### Prepare a job
 
-`client.prepare(workspace_id, bundle_id, *, channel=None, version_id=None, cache_dir=None, destination=None, offline=None, max_cache_bytes=20971520, reporter=None)`
+`client.prepare(workspace_id, bundle_id, *, channel=None, version_id=None, cache_dir=None, destination=None, offline=None, max_cache_bytes=20971520, reporter=None, materialize=True)`
 
 | Argument | Value |
 | --- | --- |
 | `channel` or `version_id` | Exactly one |
 | `cache_dir` | `~/.cache/acclimate/python` by default |
-| `destination` | A new temporary directory by default |
+| `materialize` | Set to `False` to return a `Delivery` without writing job files to disk (cannot be combined with `destination`) |
+| `destination` | A new temporary directory by default (when `materialize=True`) |
 | `offline` | `{"pinned_version_id": version_id}` allows the [offline fallback](/docs/reference/typescript-sdk#cache-and-offline-fallback) |
 | `max_cache_bytes` | Size the cache is trimmed to, at most 1 GiB |
 | `reporter` | A [`DeliveryReporter`](#receipts) |
 
-The result is a context manager that removes the job's files when the block exits. For a background job, keep the object and call `cleanup()` after the job has stopped and its result is saved. Its members match the [TypeScript result](/docs/reference/typescript-sdk#prepare-a-job) in snake_case: `version`, `system_prompt`, `instructions`, `skill_files`, `files`, `directory`, `report_started()` and `cleanup()`. `version["stale"]` is true when the version came from the offline cache.
+The result (`PreparedDelivery` when `materialize=True`, or `Delivery` when `materialize=False`) is a context manager with an idempotent, thread-safe `cleanup()` that removes any staged files when the block exits. For a background job, keep the object and call `cleanup()` after the job has stopped and its result is saved. Its members match the [TypeScript result](/docs/reference/typescript-sdk#prepare-a-job) in snake_case: `version`, `system_prompt`, `instructions`, `report_started()`, `cleanup()`, and (when `materialize=True`) `skill_files`, `files` and `directory`. `version["stale"]` is true when the version came from the offline cache.
 
 ```python
 client.prepare(workspace_id, bundle_id, version_id=pinned, offline={"pinned_version_id": pinned})
@@ -104,15 +108,15 @@ Each method is the snake_case form of a [TypeScript method](/docs/reference/type
 - `resolve_channel(workspace_id, bundle_id, channel, *, etag=None)` returns a `(resolution, etag, not_modified)` tuple.
 - `inspect_source` returns `None` when the channel has no release.
 - `create_connection_credential(workspace_id, connection_id, kind, key)` takes the kind as a string.
+- `revoke_connection_credential` returns `None` (TypeScript returns `{ revoked: true }`).
 - `report_delivery_receipt(workspace_id, connection_id, receipt)` takes no key. It uses the receipt's `eventId`.
-- `get_operation` and `close_operation` take `operation_path=` as a keyword.
+- `get_operation` and `close_operation` take an optional `operation_path=None` keyword.
 - `timeout` is in seconds, where TypeScript's `timeoutMs` is in milliseconds.
 - Pass `transport=` (an `HttpTransport` callable taking `HttpRequest` and returning `HttpResponse`) in place of TypeScript's `fetch` option.
-- `Acclimate.job` has no `version_id` argument.
 
 ## Learning
 
-The learning methods are the snake_case forms of the [TypeScript learning methods](/docs/reference/typescript-sdk#learning), such as `start_learning_loop`, with the same keys, filters, content types and signed-in-only methods. The [ticket triage example](/docs/tutorials/first-learning-round) drives a loop with them.
+The learning methods are the snake_case forms of the [TypeScript learning methods](/docs/reference/typescript-sdk#learning), such as `start_learning_loop`, with the same keys, filters, content types and signed-in-only methods. `enroll_learning_loop`, `start_learning_loop`, `pause_learning_loop`, `resume_learning_loop`, `stop_learning_loop` and `rollback_learning_round` all take an optional `key=None`. The [ticket triage example](/docs/tutorials/first-learning-round) drives a loop with them.
 
 `list_learning_tasks` takes its filters as keywords, and `import_learning_tasks(workspace_id, bundle_id, data, content_type, filename=None)` takes the file's bytes.
 
@@ -122,20 +126,25 @@ The learning methods are the snake_case forms of the [TypeScript learning method
 | --- | --- |
 | `system_prompt(payload)` | Render a payload as the system message a learning rollout sends, as `systemPrompt` does |
 | `resolve_and_cache(client, workspace_id, bundle_id, *, cache_dir, channel=None, version_id=None, offline=None, max_cache_bytes=20971520, reporter=None)` | Resolve and verify a version without writing job files |
-| `prepare_files(version, destination)` | Write a verified version's files into a private directory |
+| `prepare_files(version, destination)` | Write a verified version's files into a private directory (`PreparedFiles`) |
+| `verify_payload_bytes(data, expected_digest)` | Check payload bytes against a SHA-256 digest and return the parsed `BundlePayload` |
 | `validate_payload(payload)` | Check a bundle payload without calling the service |
-| `extract_bundle_skills(payload)` | Parse `skills/<name>/SKILL.md` manifests and supporting files from a bundle payload |
+| `file_kind_for_path(path)` | Infer `"instruction"`, `"skill"` or `"memory"` from a bundle-relative path |
+| `payload_digest(payload)` | Compute the canonical `sha256:...` digest the service stores |
+| `compatibility_issues(payload, target)` | Return a list of `CompatibilityIssue` objects for `codex`, `claude`, `pi` or `cursor` |
+| `assert_compatible(payload, target)` | Raise `DeliveryError` (`invalid_payload`) when `compatibility_issues` finds any |
+| `extract_bundle_skills(payload)` | Parse `BundleSkill` records (with `BundleSkillFile` entries) from `skills/<name>/SKILL.md` manifests and supporting files |
 | `select_approved_memory(payload, approved_memory_paths=None)` | Filter bundle memory files to an approved list (or return all when omitted) |
 | `render_bundle_prompt(payload, *, include_skills=True, approved_memory_paths=None)` | Render a system prompt with optional skill omission and approved memory filtering |
-| `SkillLookup(payload)` | Build progressive-disclosure `list_skills()` and `read_skill(name, file_path=None)` helpers |
+| `SkillLookup(payload)` | Build progressive-disclosure `list_skills()` (returning `SkillSummary`) and `read_skill(name, file_path=None)` helpers |
 | `telemetry_attributes(source)` | Build OpenTelemetry-compatible `acclimate.*` attributes from a verified version or delivery |
 
 ## Async client and framework integrations
 
-- `AsyncAcclimateClient`, `AsyncAcclimate`, `AsyncJob`, and `AsyncPreparedDelivery` provide `asyncio`-compatible wrappers over the synchronous client and delivery helpers with zero third-party dependencies.
+- `AsyncAcclimateClient` has full method parity with `AcclimateClient` (including `prepare(..., materialize=False)` returning `AsyncDelivery` and `materialize=True` returning `AsyncPreparedDelivery`), and `AsyncAcclimate` / `AsyncJob` mirror `Acclimate` / `Job` for `asyncio` with zero third-party dependencies.
 - `acclimate.integrations` ships zero-dependency adapters for Claude Agent SDK (`acclimate.integrations.claude`), OpenAI Agents SDK (`acclimate.integrations.openai_agents`), LangChain / LangGraph (`acclimate.integrations.langchain`), and PydanticAI (`acclimate.integrations.pydantic_ai`).
 
-Use a [wheel built from the current checkout](/docs/get-started/install#build-only-the-python-wheel) for these APIs. Assign cleanup to one owner per delivery, especially when an async adapter wraps a synchronous `PreparedDelivery`. Concurrent cleanup of a synchronous delivery can raise an error. If a task is canceled while its async exit is waiting for a worker thread, cleanup may be skipped. In cancellable workflows, keep a reference to the prepared object. After the canceled task has stopped, a supervising task can await `cleanup()` on `AsyncPreparedDelivery` or `acleanup()` on the framework adapter.
+Use a [wheel built from the current checkout](/docs/get-started/install#build-only-the-python-wheel) for these APIs. `cleanup()` is idempotent and thread-safe across `PreparedFiles`, `PreparedDelivery`, `AsyncDelivery`, `AsyncPreparedDelivery` and `acclimate.integrations` adapters. Still assign cleanup ownership cleanly in cancellable async workflows: if a task is canceled while its async exit is waiting on a worker thread, cleanup may be skipped, so keep a reference to the prepared object and have a supervising task await `cleanup()` on `AsyncDelivery` / `AsyncPreparedDelivery` or `acleanup()` on the framework adapter after the canceled task stops.
 
 ## Receipts
 

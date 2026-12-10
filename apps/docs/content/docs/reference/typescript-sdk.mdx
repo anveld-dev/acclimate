@@ -21,7 +21,7 @@ Other paths inside the package are private and can change in any Acclimate relea
 | | Plugin helpers: `nativeSource` (and `nativeSource.prepareInProcess`) |
 | | Errors: `AcclimateError`, `AcclimateUsageError`, `TransportError`, `ApiError`, `DeliveryError` |
 | `@anveld/acclimate-sdk/validation` | `validatePayload`, `fileKindForPath`, `DeliveryError`, `compatibilityIssues`, `assertCompatible`, for checking a payload without the client |
-| `@anveld/acclimate-sdk/native-files` | `prepareNativeFiles`, `nativeSource` and `transcriptTail`, for plugin authors |
+| `@anveld/acclimate-sdk/native-files` | `prepareNativeFiles`, `nativeSource`, `transcriptTail` and `TranscriptError`, for plugin authors |
 
 The root entry point also exports every wire type, such as `Bundle`, `VersionMetadata`, `Release` and `Page`, and the option types, such as `ClientOptions`, `CachePolicy`, `OfflinePolicy` and `PrepareDeliveryOptions`. The package also installs the [`acclimate` command](#the-acclimate-command).
 
@@ -47,7 +47,7 @@ Send `systemPrompt(job.version.payload)` as your system message: it is the messa
 | `baseUrl` | `ACCLIMATE_URL` | Base URL of the API |
 | `workspaceId` | `ACCLIMATE_WORKSPACE` | Workspace ID |
 | `token` | `ACCLIMATE_TOKEN` | The credential |
-| `scope` | `connectionId` or the workspace ID | Name that separates this application's cache entries |
+| `scope` | `connectionId` (lowercased) or the workspace ID | Name that separates this application's cache entries |
 | `connectionId` | None | Optional connection UUID for connection-scoped delivery and receipts |
 | `cacheDir` | `~/.cache/acclimate/typescript` | Cache directory |
 
@@ -86,7 +86,7 @@ On each call, `acclimate.job(bundleName, options)` lists bundles in the workspac
 | `token` | Required | The credential, sent as a bearer token |
 | `scope` | `connectionId` | Stable application name that separates cache entries. Required without `connectionId`. Never use a token. |
 | `connectionId` | None | The connection's UUID, when reading for a connection |
-| `retries` | `2` | 0 to 3 resends of a write with an idempotency key after a transport failure or HTTP 5xx. Reads are not retried. |
+| `retries` | `2` | 0 to 3 resends (with capped backoff, honoring `Retry-After`) of a write with an idempotency key after a transport failure, HTTP 429 or HTTP 5xx. Reads are not retried. |
 | `timeoutMs` | `30000` | Timeout of each request, up to 120,000 |
 | `maxPayloadBytes` | 1 MiB | Largest payload the client downloads, up to 2 MiB |
 | `maxJsonResponseBytes` | 4 MiB | Largest JSON response the client reads, up to 8 MiB |
@@ -144,6 +144,7 @@ Every method takes `workspaceId` first, then `bundleId` where the route has one.
 - `resolveChannel(workspaceId, bundleId, channel, { etag })` returns `{ resolution, etag, notModified }`.
 - `inspectSource(workspaceId, bundleId, channel)` returns the channel's latest release as a resolution, or `null` when the channel has none.
 - `listReleases` pages with `{ limit, beforeRevision }` instead of a cursor.
+- `revokeConnectionCredential` returns `{ revoked: true }`.
 
 ## Learning
 
@@ -157,9 +158,9 @@ Every method takes `workspaceId` first, then `bundleId` where the route has one.
 | Rounds and rollback | `listLearningRounds`, `getLearningRound`, `getLearningMemory`, `getLearningUsage`, `rollbackLearningRound`, `listBlockedLearningVersions`, `unblockLearningVersion` |
 | Model provider | `getModelProvider`, `setModelProvider` |
 
-- `enrollLearningLoop` turns on learning or changes its settings. It, `pauseLearningLoop`, `resumeLearningLoop` and `stopLearningLoop` take an optional idempotency key.
+- `enrollLearningLoop` turns on learning or changes its settings. It, `startLearningLoop`, `pauseLearningLoop`, `resumeLearningLoop`, `stopLearningLoop` and `rollbackLearningRound` take an optional idempotency key.
 - `listLearningTasks` takes `{ after, limit, split, source, admission, flagged, confirmed }`.
-- `importLearningTasks(workspaceId, bundleId, data, contentType, filename?)` takes the file's bytes as an `ArrayBuffer`. Send `text/plain`, `text/csv`, `application/x-ndjson`, `application/jsonl` or the xlsx type `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`. For another type the service uses the filename's extension (`csv`, `jsonl`, `xlsx` or `text`), or reads plain text without one.
+- `importLearningTasks(workspaceId, bundleId, data, contentType, filename?)` takes the file's bytes as an `ArrayBuffer | Uint8Array`. Send `text/plain`, `text/csv`, `application/x-ndjson`, `application/jsonl` or the xlsx type `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`. For another type the service uses the filename's extension (`csv`, `jsonl`, `xlsx` or `text`), or reads plain text without one.
 - `confirmLearningTasks`, `exportHeldOutTasks` and `setModelProvider` need a signed-in person, not a machine token.
 
 ## Lower-level helpers

@@ -3,7 +3,6 @@ import json
 import re
 import secrets
 import subprocess
-import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,7 +97,7 @@ def workspace(context):
     context.add_cleanup(server.shutdown)
     internal = port()
     w.provider_url = f"http://host.docker.internal:{server.server_port}/v1"
-    w.enable_email()
+    w.enable_email(restart=False)
     w.h.env.update(ACCLIMATE_INTERNAL_BIND=f"0.0.0.0:{internal}",
                    ACCLIMATE_PROVIDER_HTTP_HOSTS="host.docker.internal",
                    ACCLIMATE_PROVIDER_ENCRYPTION_KEY=provider_key(w.h),
@@ -109,8 +108,12 @@ def workspace(context):
     w.prepare_browser_identity()
     token = json.loads(subprocess.check_output([ROOT / "target/debug/acclimate-service", "--create-executor-token"],
                                                 env=w.h.env))["token"]
-    runner = build_test_image(context.add_cleanup, "executor/runner")
-    image = build_test_image(context.add_cleanup, "-f", "executor/Dockerfile", ".")
+    runner = build_test_image(
+        context.add_cleanup, "executor/runner", env_var="ACCLIMATE_TEST_RUNNER_IMAGE"
+    )
+    image = build_test_image(
+        context.add_cleanup, "-f", "executor/Dockerfile", ".", env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE"
+    )
     start_worker(context.add_cleanup, runner, image, token, internal, concurrency=8)
     w.learning = w.bundle + "/learning"
     w.learning_page = "/w/" + w.h.project + "/bundles/" + w.setup["bundle"]["id"] + "/learning"

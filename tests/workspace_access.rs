@@ -12,9 +12,7 @@ use uuid::Uuid;
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn workspace_membership_and_session_revocation() {
     // Explicit isolated test database only; never use a developer/demo DATABASE_URL.
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let project = format!("access-{}", Uuid::new_v4());
     let other = format!("access-{}", Uuid::new_v4());
     for p in [&project, &other] {
@@ -55,6 +53,8 @@ async fn workspace_membership_and_session_revocation() {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(grants),
     });

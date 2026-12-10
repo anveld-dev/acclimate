@@ -1,5 +1,6 @@
-import { accessTransport } from './access-core';
+import { AccessServiceError, accessTransport } from './access-core';
 import type { Environment } from './selection';
+import { isUuid, isWorkspaceId } from '../lib/identifiers';
 export type Invitation = {
   id: string;
   email: string;
@@ -25,7 +26,16 @@ export type InvitationResult =
       workspaceId?: string;
     }
   | { ok: false; message: string };
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const INVITATION_ERROR_CODES = new Set([
+  'not_found',
+  'email_not_verified',
+  'invitation_closed',
+  'already_member',
+  'invitation_exists',
+  'invitation_limit',
+  'resend_unavailable',
+  'email_unavailable',
+]);
 export async function invitationCommand(
   env: Environment,
   input: InvitationCommand,
@@ -33,12 +43,9 @@ export async function invitationCommand(
 ): Promise<InvitationResult> {
   if (!input || !['list', 'create', 'resend', 'revoke', 'preview', 'accept'].includes(input.kind))
     return { ok: false, message: 'Invalid invitation action.' };
-  if ('id' in input && !uuid.test(input.id))
+  if ('id' in input && !isUuid(input.id))
     return { ok: false, message: 'Invalid invitation link.' };
-  if (
-    'workspaceId' in input &&
-    (!/^[a-zA-Z0-9_.-]{1,128}$/.test(input.workspaceId) || ['.', '..'].includes(input.workspaceId))
-  )
+  if ('workspaceId' in input && !isWorkspaceId(input.workspaceId))
     return { ok: false, message: 'Invalid workspace.' };
   try {
     const request = accessTransport(env, fetcher);
@@ -70,7 +77,9 @@ export async function invitationCommand(
     return {
       ok: false,
       message:
-        error instanceof Error && error.name === 'InvitationError'
+        error instanceof AccessServiceError &&
+        INVITATION_ERROR_CODES.has(error.code) &&
+        error.message
           ? error.message
           : 'Could not confirm this invitation. Check your account and try again.',
     };

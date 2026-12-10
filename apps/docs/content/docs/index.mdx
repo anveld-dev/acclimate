@@ -84,7 +84,7 @@ Two measured rounds, each evaluating five candidates and adopting one:
 
 <TrustDiagram />
 
-- **The optimizer** receives the bundle, improvement memory and the evolve tasks with their rollouts, judge reasons, gateway logs of each model request and reply, and, for a failed exact-match task, the expected answer. Held-out tasks, scores and logs never reach it, except one bit: its history shows when a revert or rollback replaced a release and when a candidate was dropped as a blocked version.
+- **The optimizer** receives the bundle, improvement memory and the evolve tasks with their rollouts, judge reasons, gateway logs of each model request and reply, and, for a failed exact-match task, the expected answer. Held-out tasks, scores and logs never reach it; optimizer history omits reverts, and its only indirect signal is when a later candidate is dropped as `blocked-version`.
 - **The task model and the judge model** read tasks from both splits, because they score them.
 - **The sandbox** receives only the bundle and the task input, never the expected answer or criteria.
 - **The model provider's API key** is stored encrypted by the service. The executor holds it in memory only.

@@ -1,5 +1,5 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
+import type { DeliveryReceiptRequest } from '@anveld/acclimate-sdk';
+import { prepareNativeFiles, type NativeInput } from '@anveld/acclimate-sdk/native-files';
 
 export interface PreparedPiVersion {
   cwd: string;
@@ -24,7 +24,7 @@ export interface PreparedPiVersion {
 /** Stage verified files in a private workspace for a host-owned Pi ResourceLoader/session. */
 export async function prepare(
   version: NativeInput,
-  _options: { approvedMemoryPaths?: string[] } = {},
+  options: { approvedMemoryPaths?: readonly string[] } = {},
 ): Promise<PreparedPiVersion> {
   const staged = await prepareNativeFiles(version, {
     mapping: {
@@ -34,6 +34,9 @@ export async function prepare(
     },
     prefix: 'acclimate-pi-',
     target: 'pi',
+    ...(options.approvedMemoryPaths !== undefined
+      ? { approvedMemoryPaths: options.approvedMemoryPaths }
+      : {}),
   });
   const resources = staged.files.map(({ sourcePath, kind, absolutePath }) => ({
     path: sourcePath,

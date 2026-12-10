@@ -7,8 +7,19 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, expect
 
 
+def default_url():
+    ports_file = Path(__file__).resolve().parents[2] / '.local/stack/ports.json'
+    try:
+        port = json.loads(ports_file.read_text())['port']
+    except (OSError, ValueError, KeyError, TypeError):
+        port = 3443
+    if type(port) is not int or not 1 <= port <= 65535:
+        port = 3443
+    return f'https://localhost:{port}/auth/login'
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--url',default='https://localhost:3443/auth/login');parser.add_argument('--output',required=True,type=Path);args=parser.parse_args()
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--url',default=default_url());parser.add_argument('--output',required=True,type=Path);args=parser.parse_args()
     assert urlsplit(args.url).hostname in ('localhost','127.0.0.1')
     args.output.mkdir(parents=True,exist_ok=False,mode=0o700)
     states=[];errors=[]

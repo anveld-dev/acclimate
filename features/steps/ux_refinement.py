@@ -8,9 +8,6 @@ from features.steps.remediation_recovery import records
 from scripts.bdd.interactions import open_details
 
 
-INVALID_TEXT = 'Keep this browser text while correcting the invalid path.'
-EXTERNAL_TEXT = 'Generation two saved independently by another operator.'
-BROWSER_TEXT = '  My later browser edits.\n\nPreserve whitespace and this final line.\n'
 UNUSED_INSTRUCTIONS = 'Unused typed instructions must never become imported content.'
 
 

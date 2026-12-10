@@ -41,5 +41,8 @@ export function complete(body, socketPath = '/lease/gateway') {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  run().catch(() => process.exit(1));
+  run().catch(err => {
+    process.stderr.write((err instanceof Error ? err.message : String(err)) + '\n');
+    process.exit(1);
+  });
 }

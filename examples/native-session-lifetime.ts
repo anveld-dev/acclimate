@@ -1,5 +1,8 @@
 export class ExecutionUncertainError extends Error {
-  constructor() { super('Native execution may still be running.'); }
+  constructor() {
+    super('Native execution may still be running.');
+    this.name = 'ExecutionUncertainError';
+  }
 }
 
 /**

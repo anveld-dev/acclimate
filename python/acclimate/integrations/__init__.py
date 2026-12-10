@@ -1,20 +1,31 @@
 """Framework integrations for Acclimate Python deliveries.
 
-All integrations accept a ``VerifiedVersion``, ``PreparedDelivery``, or
-``AsyncPreparedDelivery`` and require no third-party packages at import time.
+All integrations accept a ``VerifiedVersion``, ``Delivery``, ``PreparedDelivery``,
+``AsyncDelivery``, or ``AsyncPreparedDelivery`` and require no third-party packages
+at import time.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+import threading
+from typing import Any, Self
 
-from ..async_client import AsyncPreparedDelivery
-from ..delivery import PreparedDelivery
-from ..types import DeliveryReceiptRequest, VerifiedVersion
+from ..async_client import AsyncDelivery
+from ..delivery import Delivery, validate_payload
+from ..skills import (
+    BundleSkill,
+    SkillLookup,
+    _extract_bundle_skills_validated,
+    _render_bundle_prompt_validated,
+    _select_approved_memory_validated,
+)
+from ..telemetry import telemetry_attributes
+from ..types import BundlePayload, DeliveryReceiptRequest, VerifiedVersion
 
-DeliveryInput = VerifiedVersion | PreparedDelivery | AsyncPreparedDelivery
+DeliveryInput = VerifiedVersion | Delivery | AsyncDelivery
 
 
 def unwrap_source(
@@ -24,12 +35,18 @@ def unwrap_source(
     Callable[[], DeliveryReceiptRequest | None],
     Callable[[], None],
 ]:
-    """Split a verified version or prepared delivery into version + lifecycle callbacks."""
-    if isinstance(source, AsyncPreparedDelivery):
+    """Split a verified version or delivery handle into version + lifecycle callbacks."""
+    if isinstance(source, AsyncDelivery):
         return source.version, source.report_started, source.cleanup_sync
-    if isinstance(source, PreparedDelivery):
+    if isinstance(source, Delivery):
         return source.version, source.report_started, source.cleanup
     return source, (lambda: None), (lambda: None)
+
+
+def notify_delivery_prepared(source: DeliveryInput) -> None:
+    """Emit the optional ``prepared`` receipt once for a non-materialized delivery handle."""
+    if isinstance(source, (Delivery, AsyncDelivery)):
+        source._notify_prepared()
 
 
 async def run_cleanup_async(cleanup_fn: Callable[[], None]) -> None:
@@ -39,7 +56,7 @@ async def run_cleanup_async(cleanup_fn: Callable[[], None]) -> None:
 def make_skill_tool_callables(
     list_skills: Callable[[], list[Any]],
     read_skill: Callable[[str, str | None], str],
-) -> tuple[Callable[[], list[Any]], Callable[[str, str | None], str]]:
+) -> tuple[Callable[[], list[dict[str, Any]]], Callable[[str, str | None], str]]:
     """Build documented, strictly-typed tool functions for progressive skill disclosure."""
 
     def list_acclimate_skills() -> list[dict[str, Any]]:
@@ -58,4 +75,113 @@ def make_skill_tool_callables(
     return list_acclimate_skills, read_acclimate_skill
 
 
-__all__ = ["DeliveryInput"]
+@dataclass(frozen=True)
+class _PreparedInProcessData:
+    verified: VerifiedVersion
+    payload: BundlePayload
+    version_id: str
+    digest: str
+    system_prompt: str
+    skills: tuple[BundleSkill, ...]
+    memory_files: list[dict[str, str]]
+    telemetry: dict[str, str | bool]
+    report_started: Callable[[], DeliveryReceiptRequest | None]
+    release: Callable[[], None]
+
+
+def _prepare_in_process(
+    source: DeliveryInput,
+    *,
+    include_skills_in_prompt: bool = True,
+    approved_memory_paths: Sequence[str] | None = None,
+) -> _PreparedInProcessData:
+    verified, report_started, release = unwrap_source(source)
+    try:
+        payload = verified["payload"]
+        validate_payload(payload)
+        memory_files = _select_approved_memory_validated(payload, approved_memory_paths)
+        prompt = _render_bundle_prompt_validated(
+            payload,
+            include_skills=include_skills_in_prompt,
+            approved_memory=memory_files,
+        )
+        skills = tuple(_extract_bundle_skills_validated(payload))
+        telemetry = telemetry_attributes(verified)
+        notify_delivery_prepared(source)
+    except BaseException:
+        try:
+            release()
+        except Exception:
+            pass
+        raise
+    return _PreparedInProcessData(
+        verified=verified,
+        payload=payload,
+        version_id=verified["version"]["id"],
+        digest=verified["version"]["digest"],
+        system_prompt=prompt,
+        skills=skills,
+        memory_files=memory_files,
+        telemetry=telemetry,
+        report_started=report_started,
+        release=release,
+    )
+
+
+class PreparedInProcessVersion:
+    """Shared base for in-process framework adapters with lazy skill lookup and thread-safe cleanup."""
+
+    def __init__(self, data: _PreparedInProcessData):
+        self.version_id = data.version_id
+        self.digest = data.digest
+        self.system_prompt = data.system_prompt
+        self.skills = data.skills
+        self.memory_files = data.memory_files
+        self._payload = data.payload
+        self._lookup: SkillLookup | None = None
+        self._lookup_lock = threading.Lock()
+        self._report_started = data.report_started
+        self._release = data.release
+        self._cleanup_lock = threading.Lock()
+        self._cleaned = False
+
+    def _get_lookup(self) -> SkillLookup:
+        with self._lookup_lock:
+            if self._lookup is None:
+                self._lookup = SkillLookup(self._payload, _skills=self.skills)
+            return self._lookup
+
+    def skill_tools(
+        self,
+    ) -> tuple[Callable[[], list[dict[str, Any]]], Callable[[str, str | None], str]]:
+        """Return ``(list_acclimate_skills, read_acclimate_skill)`` tool callables."""
+        lookup = self._get_lookup()
+        return make_skill_tool_callables(lookup.list_skills, lookup.read_skill)
+
+    def report_started(self) -> DeliveryReceiptRequest | None:
+        return self._report_started()
+
+    def cleanup(self) -> None:
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._release()
+            self._cleaned = True
+
+    async def acleanup(self) -> None:
+        await run_cleanup_async(self.cleanup)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.cleanup()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.acleanup()
+
+
+__all__ = ["DeliveryInput", "PreparedInProcessVersion"]

@@ -77,8 +77,6 @@ def rewrite_url(url, source, current):
         exported = 'source/repository/' + target.relative_to(ROOT).as_posix()
         SOURCE_EXPORTS[target] = exported
         dest = relative(exported, current)
-    elif target == (ROOT / '.repos.json').resolve():
-        dest = relative('source/repositories.json', current)
     elif target.is_file() and target.suffix == '.md' and target.is_relative_to(ROOT / 'docs'):
         exported = 'source/' + target.relative_to(ROOT / 'docs').as_posix()
         SOURCE_EXPORTS[target] = exported
@@ -276,9 +274,8 @@ def build():
             if stale.exists():
                 stale.unlink()
     (OUT / 'source').mkdir(exist_ok=True)
-    shutil.copyfile(ROOT / '.repos.json', OUT / 'source/repositories.json')
     (OUT / 'site-manifest.json').write_text(json.dumps([{'source': src, 'route': route, 'group': group, 'title': title} for src, route, group, title, _ in PAGES] + note_manifest, indent=2) + '\n')
-    inputs = [ROOT / src for src, *_ in PAGES] + [ROOT / '.repos.json', ROOT / 'scripts/build_docs.py', ROOT / 'scripts/docs-requirements.txt']
+    inputs = [ROOT / src for src, *_ in PAGES] + [ROOT / 'scripts/build_docs.py', ROOT / 'scripts/docs-requirements.txt']
     inputs += [ASSETS / name for name in ('styles.css', 'app.js', 'diagrams.css', 'diagrams.json')]
     inputs += sorted((ASSETS / 'diagrams').glob('*.html'))
     inputs += sorted(SOURCE_EXPORTS)

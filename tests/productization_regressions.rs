@@ -10,14 +10,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn fixture(max_connections: u32) -> (AppState, String, Vec<(Uuid, String)>) {
-    let url = common::database_url();
-    let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .acquire_timeout(Duration::from_secs(2))
-        .connect(&url)
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool_with(max_connections).await;
     let project = format!("regression-{}", Uuid::new_v4());
     sqlx::query("INSERT INTO projects(id,name) VALUES($1,$1)")
         .bind(&project)
@@ -49,6 +42,8 @@ async fn fixture(max_connections: u32) -> (AppState, String, Vec<(Uuid, String)>
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db,
         grants: Arc::new(vec![Grant {
             token: "aci_machine".into(),

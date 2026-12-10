@@ -1,4 +1,4 @@
-import { ConfirmDialog, LearningConfirm } from './confirm-dialog';
+import { LearningConfirm } from './confirm-dialog';
 import { useBackgroundRefresh } from './use-background-refresh';
 import { Checkbox } from './ui/checkbox';
 import { Textarea } from './ui/textarea';
@@ -9,10 +9,10 @@ import {
   useCallback,
   useRef,
   type DragEvent,
-  type ReactNode,
   type RefObject,
 } from 'react';
-import { ChevronRight, FileUp, MoreHorizontal } from 'lucide-react';
+import { useRouter } from '@tanstack/react-router';
+import { FileUp } from 'lucide-react';
 import type { LearningScope } from '../lib/learning';
 import {
   mediaTypes,
@@ -31,8 +31,6 @@ import {
   checkFailed,
   confirmAllDescription,
   confirmationSummary,
-  describeAdmissionReason,
-  describeTrialError,
   emptyListText,
   filterCards,
   linkedTask,
@@ -40,344 +38,24 @@ import {
   pageSize,
   recheckQueued,
   recheckSummary,
-  scoreText,
   shortTaskId,
   taskElementId,
   type Confirmation,
   type SplitFilter,
   type TaskReviewCommand,
 } from '../lib/task-review';
-import { LearningImports, TaskId } from './task-review';
+import { downloadTextFile } from '../lib/download';
+import { LearningImports } from './task-review';
 import { LearningEvidence } from './learning-evidence';
 import { Panel } from './panel';
 import { ListToolbar } from './list-toolbar';
 import { Field } from './ui/field';
-import { StatusBadge, type StatusTone } from './status-badge';
 import { Button } from './ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from './ui/dropdown-menu';
-const pretty = (value: unknown) => JSON.stringify(value, null, 2);
-const codeBlock =
-  'rounded-md border bg-muted/40 px-3 py-2 font-mono text-[13px] leading-relaxed whitespace-pre-wrap break-words';
-const sectionLabel = 'text-xs font-medium text-muted-foreground';
+import { TaskEditor, lines, pretty } from './task-editor';
+
+export { TaskEditor };
+
 const maxImportBytes = 64 * 1024 * 1024;
-
-function admissionBadge(card: TaskCard): { label: string; tone: StatusTone } {
-  if (awaitsConfirmation(card)) return { label: 'Needs your confirmation', tone: 'warning' };
-  if (card.admission === 'admitted') return { label: 'Admitted', tone: 'success' };
-  if (card.admission === 'set-aside') return { label: 'Set aside', tone: 'danger' };
-  if (card.admission === 'pending') return { label: 'Pending', tone: 'info' };
-  return { label: describeLearning(card.admission), tone: 'neutral' };
-}
-
-function taskSource(card: TaskCard) {
-  const place = card.sourceFile
-    ? card.sourceFile + (card.sourceRow ? ', row ' + card.sourceRow : '')
-    : card.sourceRow
-      ? 'Row ' + card.sourceRow
-      : '';
-  if (card.source === 'import') return place || 'Imported';
-  return place ? 'Console · ' + place : 'Written in the console';
-}
-
-export function TaskEditor({
-  card,
-  edit,
-  run,
-  recheck,
-  trial,
-  focused,
-  children,
-}: {
-  trial?: CardTrial;
-  card: TaskCard;
-  edit: boolean;
-  run: (data: CentralCommand) => void;
-  recheck?: (id: string) => void;
-  focused?: boolean;
-  /** Extra content at the foot of the card, such as the last rollout of a flagged task. */
-  children?: ReactNode;
-}) {
-  const [error, setError] = useState('');
-  const [editing, setEditing] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const more = useRef<HTMLButtonElement>(null);
-  const elementId = taskElementId(card.taskId);
-  const short = shortTaskId(card.taskId);
-  const unconfirmed = card.split === 'held-out' && !card.confirmedBy;
-  const admission = admissionBadge(card);
-  const exact = card.grader.type === 'exact';
-  return (
-    <article
-      id={elementId}
-      tabIndex={-1}
-      className={
-        'space-y-3 rounded-lg border bg-card p-4 outline-none' +
-        (focused ? ' ring-2 ring-primary' : '')
-      }
-    >
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-        <TaskId id={card.taskId} />
-        <span className="flex flex-wrap items-center gap-1.5">
-          <StatusBadge tone={card.split === 'held-out' ? 'info' : 'neutral'}>
-            {card.split}
-          </StatusBadge>
-          <StatusBadge
-            tone={admission.tone}
-            title={awaitsConfirmation(card) ? undefined : describeLearning(card.admission)}
-          >
-            {admission.label}
-          </StatusBadge>
-        </span>
-        <span className="min-w-0 text-sm break-words text-muted-foreground sm:ml-auto">
-          {taskSource(card)}
-        </span>
-      </header>
-      {card.flagReason && (
-        <p data-tone="warning" className="rounded-md border px-3 py-2 text-sm">
-          {describeLearning(card.flagReason)}
-        </p>
-      )}
-      {card.admissionReason && (
-        <p
-          data-tone={card.admission === 'set-aside' ? 'danger' : 'neutral'}
-          className="rounded-md border px-3 py-2 text-sm"
-        >
-          {describeAdmissionReason(card.admissionReason)}
-        </p>
-      )}
-      <div className="space-y-1.5">
-        <h4 className={sectionLabel}>Input</h4>
-        <pre className={codeBlock}>{fieldText(card.input)}</pre>
-      </div>
-      <div className="space-y-1.5">
-        <h4 className={sectionLabel}>{exact ? 'Expected answer' : 'Criteria'}</h4>
-        {card.grader.type === 'exact' ? (
-          <pre className={codeBlock}>{fieldText(card.grader.expected)}</pre>
-        ) : (
-          <ul className="list-disc space-y-0.5 pl-5 text-sm">
-            {card.grader.criteria.map((criterion, i) => (
-              <li key={i}>{criterion}</li>
-            ))}
-          </ul>
-        )}
-      </div>
-      {card.grader.type === 'criteria' && card.grader.reference != null && (
-        <details className="group/reference text-sm">
-          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3.5 transition-transform group-open/reference:rotate-90"
-            />
-            Reference answer
-          </summary>
-          <p className="mt-1.5 pl-5 whitespace-pre-wrap">{fieldText(card.grader.reference)}</p>
-        </details>
-      )}
-      {unconfirmed && (
-        <div
-          data-tone="warning"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5 text-sm"
-        >
-          <p className="min-w-0 flex-1 basis-80">
-            Held-out tasks catch regressions and are never shown to the optimizer, so a person
-            confirms the {exact ? 'expected answer' : 'criteria'} before the task counts. Review
-            this task and confirm it.
-          </p>
-          {edit && (
-            <Button
-              size="sm"
-              onClick={() => run({ action: 'edit', id: card.taskId, body: { confirm: true } })}
-            >
-              {exact ? 'Confirm expected answer' : 'Confirm criteria'}
-            </Button>
-          )}
-        </div>
-      )}
-      {edit && (
-        <>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" onClick={() => run({ action: 'try', id: card.taskId })}>
-              Try task
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              aria-expanded={editing}
-              aria-controls={elementId + '-edit'}
-              onClick={() => setEditing((open) => !open)}
-            >
-              Edit task
-            </Button>
-            {recheck && checkFailed(card) && (
-              <Button variant="outline" size="sm" onClick={() => recheck(card.taskId)}>
-                Run check again
-              </Button>
-            )}
-            <DropdownMenu modal={false}>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  ref={more}
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="ml-auto"
-                  aria-label={`More actions for task ${short}`}
-                >
-                  <MoreHorizontal aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-auto min-w-40">
-                <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(true)}>
-                  Delete task
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <ConfirmDialog
-              open={deleting}
-              onOpenChange={setDeleting}
-              label="Delete task"
-              description="Retire this task from future rounds. Past rounds keep their original task revision."
-              destructive
-              returnFocusRef={more}
-              onConfirm={() => run({ action: 'retire', id: card.taskId })}
-            />
-          </div>
-          {editing && (
-            <form
-              id={elementId + '-edit'}
-              aria-label={`Edit task ${short}`}
-              className="space-y-4 rounded-md border bg-muted/20 p-4"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const data = new FormData(e.currentTarget);
-                try {
-                  const input = readField(data, 'input', card.input);
-                  const value = String(data.get('value'));
-                  const grader: TaskCard['grader'] =
-                    card.grader.type === 'exact'
-                      ? { type: 'exact', expected: readField(data, 'value', card.grader.expected) }
-                      : {
-                          type: 'criteria',
-                          criteria: lines(value),
-                          ...(String(data.get('reference') ?? '').trim()
-                            ? { reference: readField(data, 'reference', card.grader.reference) }
-                            : {}),
-                        };
-                  setError('');
-                  run({
-                    action: 'edit',
-                    id: card.taskId,
-                    body: { input, grader },
-                  });
-                } catch {
-                  setError('Keep structured inputs and answers in valid JSON.');
-                }
-              }}
-            >
-              <Field label="Task input" htmlFor={elementId + '-input'}>
-                <Textarea
-                  id={elementId + '-input'}
-                  name="input"
-                  defaultValue={fieldText(card.input)}
-                  required
-                />
-              </Field>
-              <Field
-                label={exact ? 'Expected answer' : 'Criteria (one per line)'}
-                htmlFor={elementId + '-value'}
-              >
-                <Textarea
-                  id={elementId + '-value'}
-                  name="value"
-                  defaultValue={
-                    card.grader.type === 'exact'
-                      ? fieldText(card.grader.expected)
-                      : card.grader.criteria.join('\n')
-                  }
-                  required
-                />
-              </Field>
-              {card.grader.type === 'criteria' && (
-                <Field label="Reference answer (optional)" htmlFor={elementId + '-reference'}>
-                  <Textarea
-                    id={elementId + '-reference'}
-                    name="reference"
-                    defaultValue={fieldText(card.grader.reference)}
-                  />
-                </Field>
-              )}
-              {error && <p role="alert">{error}</p>}
-              <div className="flex flex-wrap justify-end gap-2">
-                <Button type="button" variant="ghost" onClick={() => setEditing(false)}>
-                  Cancel
-                </Button>
-                <Button>Save task</Button>
-              </div>
-            </form>
-          )}
-        </>
-      )}
-      {trial?.taskId === card.taskId && (
-        <section
-          aria-label="Trial result"
-          className="space-y-2 rounded-md border bg-muted/20 p-3 text-sm"
-          role="status"
-        >
-          <h3 className="font-medium">
-            Trial ·{' '}
-            {trial.status === 'failed'
-              ? 'Executor error'
-              : trial.status === 'pending'
-                ? 'Waiting for executor'
-                : 'Completed'}
-          </h3>
-          {trial.status === 'failed' && (
-            <p>
-              {describeTrialError(trial.error?.code)}
-              {trial.error?.code && <> Error code: {trial.error.code}.</>}
-            </p>
-          )}
-          {trial.verdict && (
-            <>
-              <p>
-                {trial.verdict.passed ? 'Passed' : 'Failed'}
-                {typeof trial.verdict.score === 'number' &&
-                  ' · ' + scoreText(trial.verdict.score)}{' '}
-                · Judge reasoning
-              </p>
-              <pre className={codeBlock}>{pretty(trial.verdict.reasons)}</pre>
-              <p className={sectionLabel}>Output</p>
-              <pre className={codeBlock}>{fieldText(trial.output)}</pre>
-              <details>
-                <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                  Gateway log
-                </summary>
-                <pre className={codeBlock + ' mt-1.5'}>{pretty(trial.gatewayLog)}</pre>
-              </details>
-            </>
-          )}
-        </section>
-      )}
-      {children}
-    </article>
-  );
-}
-const lines = (value: string) =>
-  value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean);
-const fieldText = (value: unknown) => (typeof value === 'string' ? value : pretty(value));
-function readField(data: FormData, name: string, original: unknown) {
-  const value = String(data.get(name) ?? '');
-  return original === undefined || typeof original === 'string' ? value : JSON.parse(value);
-}
 
 /** A file chooser in a drop zone that shows the chosen file name. */
 function FilePicker({
@@ -678,6 +356,7 @@ export function LearningTasks({
   edit: boolean;
   refresh: () => Promise<void>;
 }) {
+  const router = useRouter({ warn: false });
   const { workspaceId, bundleId } = scope;
   const [cards, setCards] = useState<TaskCard[]>();
   const [usage, setUsage] = useState<Usage[]>();
@@ -693,10 +372,16 @@ export function LearningTasks({
   const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState(0);
-  const [focus, setFocus] = useState<string>();
+  const [focusTarget, setFocusTarget] = useState<{ id: string; seq: number }>();
+  const focus = focusTarget?.id;
   const [writing, setWriting] = useState(false);
   const writeButton = useRef<HTMLButtonElement>(null);
+  const scopeVersionRef = useRef(0);
   const filters = { split, admission, source, flagged, needsConfirmation: confirming };
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
   const visible = cards ? filterCards(cards, filters) : [];
   const lastPage = Math.max(0, Math.ceil(visible.length / pageSize) - 1);
   const currentPage = Math.min(lastPage, page);
@@ -708,6 +393,12 @@ export function LearningTasks({
     <T,>(data: Parameters<typeof taskReviewRequest>[0]) => taskReviewRequest<T>(data),
     [],
   );
+  useEffect(() => {
+    scopeVersionRef.current += 1;
+    return () => {
+      scopeVersionRef.current += 1;
+    };
+  }, [workspaceId, bundleId]);
   useEffect(() => {
     let active = true;
     const target = { workspaceId, bundleId };
@@ -731,129 +422,173 @@ export function LearningTasks({
   }, [workspaceId, bundleId, revision]);
   // Follow `#task-<id>` and `?task=<id>` links once the cards are loaded.
   const loaded = cards !== undefined;
-  const scrolled = useRef<string>(undefined);
+  const scrolled = useRef<number>(undefined);
   useEffect(() => {
     if (!loaded) return;
-    const follow = () => {
+    const follow = (location: { hash: string; search: string }) => {
+      const id = linkedTask(location);
       scrolled.current = undefined;
-      setFocus(linkedTask(window.location));
+      setFocusTarget((previous) => (id ? { id, seq: (previous?.seq ?? 0) + 1 } : undefined));
     };
-    follow();
-    window.addEventListener('hashchange', follow);
-    return () => window.removeEventListener('hashchange', follow);
-  }, [loaded]);
+    follow(
+      router
+        ? { hash: router.state.location.hash, search: router.state.location.searchStr }
+        : window.location,
+    );
+    const onHashChange = () => follow(window.location);
+    window.addEventListener('hashchange', onHashChange);
+    const unsubscribe = router?.subscribe('onResolved', (event) => {
+      follow({ hash: event.toLocation.hash, search: event.toLocation.searchStr });
+    });
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      unsubscribe?.();
+    };
+  }, [loaded, router]);
   useEffect(() => {
-    if (!focus || !cards) return;
-    let index = visible.findIndex((c) => c.taskId === focus);
-    if (index < 0 && cards.some((c) => c.taskId === focus)) {
+    if (!loaded || !focusTarget) return;
+    const currentCards = cardsRef.current;
+    if (!currentCards) return;
+    let index = filterCards(currentCards, filtersRef.current).findIndex(
+      (c) => c.taskId === focusTarget.id,
+    );
+    if (index < 0 && currentCards.some((c) => c.taskId === focusTarget.id)) {
       // The linked task is hidden by a filter: clear the filters so it can be shown.
       setSplit('');
       setAdmission('');
       setSource('');
       setFlagged(false);
       setConfirming(false);
-      index = cards.findIndex((c) => c.taskId === focus);
+      index = currentCards.findIndex((c) => c.taskId === focusTarget.id);
     }
     if (index < 0) {
       setNotice(
-        `Task ${shortTaskId(focus)} was not found. It may have been deleted. Check the task ID in the link.`,
+        `Task ${shortTaskId(focusTarget.id)} was not found. It may have been deleted. Check the task ID in the link.`,
       );
-      setFocus(undefined);
+      setFocusTarget(undefined);
       return;
     }
     setPage(Math.floor(index / pageSize));
-    // Place the linked task once per link, so polling does not move the page again.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, loaded]);
+  }, [focusTarget, loaded]);
   const focusShown = Boolean(focus) && shown.some((c) => c.taskId === focus);
   useEffect(() => {
-    if (!focus || !focusShown || scrolled.current === focus) return;
-    scrolled.current = focus;
-    const element = document.getElementById(taskElementId(focus));
+    if (!focusTarget || !focusShown || scrolled.current === focusTarget.seq) return;
+    scrolled.current = focusTarget.seq;
+    const element = document.getElementById(taskElementId(focusTarget.id));
     element?.scrollIntoView({ block: 'start' });
     element?.focus({ preventScroll: true });
-  }, [focus, focusShown]);
+  }, [focusTarget, focusShown]);
   const { trialId, importId, enabled } = pendingTaskReads(trial, job, cards);
+  const wasPollingEnabled = useRef(false);
+  useEffect(() => {
+    if (enabled && !wasPollingEnabled.current) {
+      setIntervalMs(3000);
+    }
+    wasPollingEnabled.current = enabled;
+  }, [enabled]);
   useBackgroundRefresh(
     async () => {
+      const scopeVersion = scopeVersionRef.current;
       try {
         if (trialId) {
           const next = await learningRequest<Trial>({ ...scope, action: 'trial', id: trialId });
+          if (scopeVersion !== scopeVersionRef.current) return;
           setTrial((current) =>
             current && current.trialId === trialId ? { ...next, taskId: current.taskId } : current,
           );
         }
-        let reloadCards = cards?.some((card) => card.admission === 'pending');
+        let reloadCards = cardsRef.current?.some((card) => card.admission === 'pending');
         if (importId) {
           const next = await learningRequest<ImportStatus>({
             ...scope,
             action: 'progress',
             id: importId,
           });
+          if (scopeVersion !== scopeVersionRef.current) return;
           setJob((current) => (current?.importId === importId ? next : current));
           if (job?.pending !== next.pending || job?.status !== next.status) {
             reloadCards = true;
           }
         }
-        if (reloadCards) setCards(await learningRequest<TaskCard[]>({ ...scope, action: 'tasks' }));
+        if (reloadCards) {
+          const nextCards = await learningRequest<TaskCard[]>({ ...scope, action: 'tasks' });
+          if (scopeVersion !== scopeVersionRef.current) return;
+          setCards(nextCards);
+        }
       } finally {
-        setIntervalMs((n) => Math.min(30000, n * 2));
+        if (scopeVersion === scopeVersionRef.current) {
+          setIntervalMs((n) => Math.min(30000, n * 2));
+        }
       }
     },
     { enabled, interval, allowScroll: true, allowButtonFocus: true },
   );
   async function run(data: CentralCommand) {
+    const scopeVersion = scopeVersionRef.current;
     setBusy(true);
     report('');
     try {
       const request = { ...scope, ...data };
       if (data.action === 'try') {
         const result = await learningRequest<{ trialId: string }>(request);
+        if (scopeVersion !== scopeVersionRef.current) return false;
         setIntervalMs(3000);
         setTrial({ taskId: data.id, trialId: result.trialId, status: 'pending' });
       } else if (data.action === 'export') {
         const result = await learningRequest<unknown>(request);
-        const url = URL.createObjectURL(new Blob([pretty(result)], { type: 'application/json' }));
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'held-out-tasks.json';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } else await learningRequest(request);
+        if (scopeVersion !== scopeVersionRef.current) return false;
+        downloadTextFile('held-out-tasks.json', pretty(result), 'application/json');
+      } else {
+        await learningRequest(request);
+      }
+      if (scopeVersion !== scopeVersionRef.current) return false;
       if (!['try', 'export'].includes(data.action)) {
         reload((n) => n + 1);
         await refresh();
       }
       return true;
     } catch (e) {
-      report(e instanceof Error ? e.message : 'Request failed.');
+      if (scopeVersion === scopeVersionRef.current) {
+        report(e instanceof Error ? e.message : 'Request failed.');
+      }
       return false;
     } finally {
-      setBusy(false);
+      if (scopeVersion === scopeVersionRef.current) {
+        setBusy(false);
+      }
     }
   }
   async function review(data: TaskReviewCommand) {
+    const scopeVersion = scopeVersionRef.current;
     setBusy(true);
     report('');
     setNotice('');
     try {
       const request = { workspaceId, bundleId, ...data };
       if (data.action === 'confirm') {
-        setNotice(confirmationSummary(await taskReviewRequest<Confirmation>(request)));
+        const result = await taskReviewRequest<Confirmation>(request);
+        if (scopeVersion !== scopeVersionRef.current) return;
+        setNotice(confirmationSummary(result));
       } else if (data.action === 'recheck') {
         await taskReviewRequest(request);
+        if (scopeVersion !== scopeVersionRef.current) return;
         setNotice(recheckQueued);
       } else if (data.action === 'recheckAll') {
         const result = await taskReviewRequest<{ taskIds: string[] }>(request);
+        if (scopeVersion !== scopeVersionRef.current) return;
         setNotice(recheckSummary(result.taskIds.length));
       }
       setIntervalMs(3000);
       reload((n) => n + 1);
       await refresh();
     } catch (e) {
-      report(e instanceof Error ? e.message : 'Request failed.');
+      if (scopeVersion === scopeVersionRef.current) {
+        report(e instanceof Error ? e.message : 'Request failed.');
+      }
     } finally {
-      setBusy(false);
+      if (scopeVersion === scopeVersionRef.current) {
+        setBusy(false);
+      }
     }
   }
   const admitted = cards?.filter((t) => t.admission === 'admitted').length ?? 0;

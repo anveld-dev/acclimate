@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { main, readPayloadSource } from '../../src/cli.js';
+import { main, readPayloadSource, type CliIo } from '../../src/cli.js';
 import { fakeService } from './fake-service.js';
 
 const payload = {
@@ -17,43 +17,52 @@ const payload = {
 async function setup() {
   const service = await fakeService();
   const directory = await mkdtemp(path.join(await realpath(tmpdir()), 'acclimate-cli-'));
-  const saved = { ...process.env };
-  Object.assign(process.env, {
+  const env: NodeJS.ProcessEnv = {
     ACCLIMATE_URL: service.url,
     ACCLIMATE_WORKSPACE: service.workspace,
     ACCLIMATE_TOKEN: 'PRIVATE_CANARY',
     HOME: directory,
-  });
+  };
+  async function runCli(io: Pick<CliIo, 'env' | 'cacheDir'>, argv: string[]) {
+    let stdout = '',
+      stderr = '';
+    const status = await main(argv, {
+      env: io.env ?? env,
+      ...(io.cacheDir !== undefined ? { cacheDir: io.cacheDir } : {}),
+      stdout: {
+        write(chunk) {
+          stdout += String(chunk);
+          return true;
+        },
+      },
+      stderr: {
+        write(chunk) {
+          stderr += String(chunk);
+          return true;
+        },
+      },
+    });
+    assert.ok(!stdout.includes('PRIVATE_CANARY') && !stderr.includes('PRIVATE_CANARY'));
+    let json;
+    try {
+      json = JSON.parse(stdout);
+    } catch {
+      json = undefined;
+    }
+    return { status, json, stdout, stderr };
+  }
   return {
     service,
     directory,
+    env,
     /** Run one command and return its exit status, its JSON line and its stderr sentence. */
-    async cli(...argv: string[]) {
-      let stdout = '',
-        stderr = '';
-      const write = process.stdout.write,
-        writeError = process.stderr.write;
-      process.stdout.write = ((value: unknown) => ((stdout += String(value)), true)) as typeof write;
-      process.stderr.write = ((value: unknown) => ((stderr += String(value)), true)) as typeof write;
-      let status: number;
-      try {
-        status = await main(argv);
-      } finally {
-        process.stdout.write = write;
-        process.stderr.write = writeError;
-      }
-      assert.ok(!stdout.includes('PRIVATE_CANARY') && !stderr.includes('PRIVATE_CANARY'));
-      let json;
-      try {
-        json = JSON.parse(stdout);
-      } catch {
-        json = undefined;
-      }
-      return { status, json, stdout, stderr };
+    cli(...argv: string[]) {
+      return runCli({}, argv);
+    },
+    cliWith(io: Pick<CliIo, 'env' | 'cacheDir'>, ...argv: string[]) {
+      return runCli(io, argv);
     },
     async cleanup() {
-      for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
-      Object.assign(process.env, saved);
       await service.close();
       await rm(directory, { recursive: true, force: true });
     },
@@ -104,7 +113,18 @@ test('pull reads the environment, finds the bundle by name or ID and never overw
     assert.deepEqual([beta.status, beta.json.error.code], [1, 'bundle.missing']);
     const nameless = await f.cli('pull', '--bundle', 'Nobody', '--out', out + '.none');
     assert.deepEqual([nameless.status, nameless.json.error.code], [1, 'bundle.missing']);
-    delete process.env.ACCLIMATE_TOKEN;
+    const explicitCache = path.join(f.directory, 'explicit-cache');
+    const cached = await f.cliWith(
+      { cacheDir: explicitCache },
+      'pull',
+      '--bundle',
+      'Support agent',
+      '--out',
+      out + '.cached',
+    );
+    assert.equal(cached.status, 0, cached.stdout);
+    assert.ok((await readdir(explicitCache)).length > 0);
+    delete f.env.ACCLIMATE_TOKEN;
     const unset = await f.cli('pull', '--bundle', 'Support agent', '--out', out + '.unset');
     assert.deepEqual([unset.status, unset.json.error.code], [1, 'config.missing']);
   } finally {
@@ -123,12 +143,26 @@ test('pull still accepts a private config file, which names its own service and 
       schemaVersion: 1, serviceUrl: f.service.url, workspaceId: f.service.workspace,
       scope: 'evaluator', token: 'PRIVATE_CANARY', cacheDir: path.join(f.directory, 'cache'),
     }), { mode: 0o600 });
-    process.env.ACCLIMATE_URL = 'http://127.0.0.1:9';
+    f.env.ACCLIMATE_URL = 'http://127.0.0.1:9';
     const pulled = await f.cli('pull', '--config', config, '--bundle', bundle.id, '--out', path.join(f.directory, 'p.json'));
     assert.equal(pulled.status, 0, pulled.stdout);
+    const envTokenConfig = path.join(configuration, 'pull-env-token.json');
+    await writeFile(envTokenConfig, JSON.stringify({
+      schemaVersion: 1, serviceUrl: f.service.url, workspaceId: f.service.workspace,
+      scope: 'evaluator', cacheDir: path.join(f.directory, 'cache'),
+    }), { mode: 0o600 });
+    const envTokenPull = await f.cli('pull', '--config', envTokenConfig, '--bundle', bundle.id, '--out', path.join(f.directory, 'env-token.json'));
+    assert.equal(envTokenPull.status, 0, envTokenPull.stdout);
     await chmod(config, 0o644);
     const open = await f.cli('pull', '--config', config, '--bundle', bundle.id, '--out', path.join(f.directory, 'q.json'));
     assert.deepEqual([open.status, open.json.error.code], [1, 'config.permissions']);
+    await chmod(config, 0o600);
+    await writeFile(config, JSON.stringify({
+      schemaVersion: 1, serviceUrl: 'not-a-url', workspaceId: f.service.workspace,
+      scope: 'evaluator', token: 'PRIVATE_CANARY', cacheDir: path.join(f.directory, 'cache'),
+    }), { mode: 0o600 });
+    const badUrl = await f.cli('pull', '--config', config, '--bundle', bundle.id, '--out', path.join(f.directory, 'r.json'));
+    assert.deepEqual([badUrl.status, badUrl.json.error.code, badUrl.json.error.field], [1, 'config.url', '--config']);
   } finally {
     await f.cleanup();
   }
@@ -232,7 +266,7 @@ test('the installed executable runs a command and exits with its status', async 
     f.service.addBundle('Support agent', payload);
     const bin = fileURLToPath(new URL('../../src/cli-bin.ts', import.meta.url));
     const run = (...args: string[]) =>
-      promisify(execFile)(process.execPath, ['--import', 'tsx', bin, ...args], { env: process.env }).then(
+      promisify(execFile)(process.execPath, ['--import', 'tsx', bin, ...args], { env: { ...process.env, ...f.env } }).then(
         (result) => ({ code: 0, ...result }),
         (error) => ({ code: error.code as number, stdout: error.stdout as string, stderr: error.stderr as string }),
       );

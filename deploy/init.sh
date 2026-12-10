@@ -185,5 +185,14 @@ Keycloak asks you to change it at your first sign-in:
 
 Next, from $root:
 
+EOF
+if [ "$version" != local ]; then
+	cat <<'EOF'
+  docker compose pull
+  docker compose up -d --wait
+EOF
+else
+	cat <<'EOF'
   docker compose up -d --build --wait
 EOF
+fi

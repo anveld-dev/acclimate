@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { rejectObsoleteConsoleModes } from './configuration';
 import { getCookie, setCookie } from '@tanstack/react-start/server';
+import { isScopeIdentifier } from '../lib/identifiers';
 export type Selection = { workspaceId: string; bundleId: string; channel: string };
 export type BundleScope = Selection;
 export type ResourceScope = { workspaceId: string; bundleId?: string; channel?: string };
@@ -9,12 +10,9 @@ export type Environment = Record<string, string | undefined>;
 export function scopedEnvironment(env: Environment, scope: ResourceScope): Environment {
   if (
     !scope ||
-    typeof scope.workspaceId !== 'string' ||
-    !/^[^\x00-\x20\x7f/]{1,200}$/.test(scope.workspaceId) ||
+    !isScopeIdentifier(scope.workspaceId) ||
     [scope.bundleId, scope.channel].some(
-      (value) =>
-        value !== undefined &&
-        (typeof value !== 'string' || !/^[^\x00-\x20\x7f/]{1,200}$/.test(value)),
+      (value) => value !== undefined && !isScopeIdentifier(value),
     )
   )
     throw new Error('Invalid resource scope.');
@@ -60,10 +58,8 @@ export function validSelection(value: unknown): value is Selection {
   return (
     !!value &&
     typeof value === 'object' &&
-    ['workspaceId', 'bundleId', 'channel'].every(
-      (k) =>
-        typeof (value as Record<string, unknown>)[k] === 'string' &&
-        /^[^\x00-\x20\x7f/]{1,200}$/.test((value as Record<string, string>)[k]),
+    ['workspaceId', 'bundleId', 'channel'].every((k) =>
+      isScopeIdentifier((value as Record<string, unknown>)[k]),
     )
   );
 }

@@ -1,10 +1,11 @@
+import { isChannelName, isUuid, isWorkspaceId } from './identifiers';
+
 // Only submitted text lives here. Unresolved metadata outlives explicit text forgetting.
 const owners = ['releases', 'library'] as const;
 export const MAX_OPERATION_BYTES = 2 * 1024 * 1024;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isOperationKey(key: string): boolean {
-  return typeof key === 'string' && UUID.test(key);
+  return isUuid(key);
 }
 
 /** Canonical targets shared by browser recovery and server replay. Authorization stays server-owned. */
@@ -14,9 +15,7 @@ export function validateOperationTarget(
   scope: { workspaceId?: string; bundleId?: string; channel?: string } = {},
 ) {
   if (
-    !/^[A-Za-z0-9_.-]{1,128}$/.test(workspaceId) ||
-    workspaceId === '.' ||
-    workspaceId === '..' ||
+    !isWorkspaceId(workspaceId) ||
     typeof path !== 'string' ||
     /[%?#\\]/.test(path)
   )
@@ -29,9 +28,9 @@ export function validateOperationTarget(
   if (
     parts.length === 5 &&
     parts[0] === 'bundles' &&
-    UUID.test(parts[1]) &&
+    isUuid(parts[1]) &&
     parts[2] === 'channels' &&
-    /^[A-Za-z0-9_-]{1,64}$/.test(parts[3]) &&
+    isChannelName(parts[3]) &&
     parts[4] === 'releases'
   ) {
     allowed = true;

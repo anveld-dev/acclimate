@@ -27,7 +27,7 @@ async fn executor_leases_recover_and_keep_secrets_out_of_storage() {
     )
     .await
     .unwrap();
-    let app = executor::router(pool.clone(), Some(key), f.state.runtime.clone());
+    let app = executor::router(pool.clone(), Some(Arc::new(key)), f.state.runtime.clone());
     let (id, token) = executor::create_credential(pool).await.unwrap();
     verify_provider(&app, &token, &identity).await;
     assert_eq!(post(&f.app, "", &token, acquire.clone()).await.0, 404);
@@ -240,7 +240,7 @@ async fn trial_leases_resolve_admission_and_validate_material() {
     )
     .await
     .unwrap();
-    let app = executor::router(pool.clone(), Some(key), f.state.runtime.clone());
+    let app = executor::router(pool.clone(), Some(Arc::new(key)), f.state.runtime.clone());
     let (_, token) = executor::create_credential(pool).await.unwrap();
     verify_provider(&app, &token, &identity).await;
     let target = TrialTarget {
@@ -303,7 +303,7 @@ async fn trial_leases_resolve_admission_and_validate_material() {
                 json!({"input":outcome,"grader":grader}),
             )
             .await;
-        for _ in 0..if outcome == "pending" { 4 } else { 2 } {
+        for _ in 0..2 {
             let (status, lease) = post(&app, "", &token, json!({"executor":identity})).await;
             assert_eq!(status, 200, "{lease}");
             assert_eq!(lease["kind"], "grade");

@@ -50,4 +50,4 @@ This copies `.claude/settings.json`, `.claude/agents/`, `.claude/commands/`, `.c
 
 ## Qualification
 
-Offline tests cover staging, the overlay, receipts and the option types against the SDK. Live Claude sessions are not qualified by this package. See the Claude Agent SDK guide (Integrations section of the Acclimate docs) and `examples/claude-agent.ts`.
+Offline tests cover staging, the overlay, receipts and the option types against the SDK. Live Claude sessions are not qualified by this package. See the [Claude Agent SDK guide](https://acclimate.anveld.dev/docs/guides/coding-agents#claude-agent-sdk) and `examples/claude-agent.ts`.

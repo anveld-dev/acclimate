@@ -1,3 +1,4 @@
+import { readFrontmatterScalar, scanFrontmatter } from './frontmatter.js';
 import type { BundleFile, BundlePayload } from './types.js';
 import { DeliveryError, validatePayload } from './validation.js';
 
@@ -37,80 +38,23 @@ export interface SkillLookup {
   readSkill(name: string, filePath?: string): string;
 }
 
-const KEY_LINE = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$/s;
-const BLOCK_SCALAR = /^[>|](?:[-+][1-9]?|[1-9][-+]?)?(?:[ \t]+#.*)?[ \t]*$/s;
-const QUOTED = /^(["']).*\1$/s;
-
-function unquote(value: string): string | undefined {
-  const trimmed = value.replace(/[ \t]+$/, '');
-  return QUOTED.test(trimmed) ? trimmed.slice(1, -1) : undefined;
-}
-
 function parseFrontmatter(text: string): {
   name?: string;
   description?: string;
   body: string;
 } {
-  const normalized = text.replaceAll('\r\n', '\n');
-  if (!normalized.startsWith('---\n')) {
-    return { body: normalized };
-  }
-  const rest = normalized.slice(4).split('\n');
-  const end = rest.indexOf('---');
-  if (end < 0) {
-    return { body: normalized };
-  }
-  const entries: Array<{ key: string; value: string; continuation: string[] }> = [];
-  for (const line of rest.slice(0, end)) {
-    if (/^\s*$/.test(line)) {
-      const previous = entries.at(-1);
-      if (previous && BLOCK_SCALAR.test(previous.value.replace(/^[ \t]+/, ''))) {
-        previous.continuation.push('');
-      }
-      continue;
-    }
-    if (line.startsWith('#')) continue;
-    if (line.startsWith(' ') || line.startsWith('\t')) {
-      const previous = entries.at(-1);
-      if (previous) previous.continuation.push(line);
-      continue;
-    }
-    const match = line.match(KEY_LINE);
-    if (!match) continue;
-    entries.push({ key: match[1]!, value: match[2]!, continuation: [] });
+  const scanned = scanFrontmatter(text);
+  if (scanned.problem?.reason === 'missing') {
+    return { body: scanned.body };
   }
   const readScalar = (key: string): string | undefined => {
-    const entry = entries.filter((item) => item.key === key).at(-1);
-    if (!entry) return undefined;
-    const inline = entry.value.replace(/^[ \t]+/, '');
-    if (BLOCK_SCALAR.test(inline)) {
-      const nonEmpty = entry.continuation.filter((line) => /\S/.test(line));
-      if (!nonEmpty.length) return undefined;
-      const minIndent = Math.min(
-        ...nonEmpty.map((line) => line.match(/^[ \t]*/)?.[0].length ?? 0),
-      );
-      const dedented = entry.continuation.map((line) =>
-        /\S/.test(line) ? line.slice(minIndent) : '',
-      );
-      if (inline.startsWith('|')) {
-        return dedented.join('\n').trim() || undefined;
-      }
-      return dedented
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .join(' ')
-        .trim() || undefined;
-    }
-    return (unquote(inline) ?? inline).trim() || undefined;
+    const entry = scanned.entries.filter((item) => item.key === key).at(-1);
+    return entry ? readFrontmatterScalar(entry) : undefined;
   };
-  const body = rest
-    .slice(end + 1)
-    .join('\n')
-    .replace(/^\n+/, '');
   return {
     name: readScalar('name'),
     description: readScalar('description'),
-    body,
+    body: scanned.body,
   };
 }
 

@@ -7,93 +7,99 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from collections.abc import Sequence
+from ._validation import (
+    MAX_PAYLOAD_BYTES as _MAX_PAYLOAD_BYTES,
+    validate_payload as validate_payload,
+)
 from .errors import AcclimateError, ApiError, TransportError, UsageError
-from .types import BundlePayload, OfflinePolicy, VerifiedVersion
+from .types import (
+    BundlePayload,
+    ChannelResolution,
+    DeliveryReceiptRequest,
+    FileKind,
+    OfflinePolicy,
+    VerifiedVersion,
+    VersionMetadata,
+)
 from .receipts import (
     BoundDeliveryReporter,
+    DeliveryReporter,
+    ReceiptSource,
     lookup_delivery_binding,
     register_delivery_binding,
 )
 
 if TYPE_CHECKING:
     from .client import AcclimateClient
+    from .compatibility import CompatibilityIssue
 
 
-DeliveryErrorCode = Literal["cache_miss", "collision", "digest_mismatch", "invalid_cache", "invalid_payload",
-                           "invalid_response", "stale_resolution", "unsafe_cache", "unsafe_destination",
-                           "unsafe_path", "unsupported_platform", "unsupported_schema"]
+DeliveryErrorCode = Literal[
+    "cache_miss",
+    "collision",
+    "digest_mismatch",
+    "invalid_cache",
+    "invalid_overlay",
+    "invalid_payload",
+    "invalid_response",
+    "stale_resolution",
+    "unsafe_cache",
+    "unsafe_destination",
+    "unsafe_path",
+    "unsupported_platform",
+    "unsupported_schema",
+]
 
 
 class DeliveryError(AcclimateError):
     """Delivered content could not be resolved, verified, cached or written safely."""
 
     code: DeliveryErrorCode
+    issues: list[CompatibilityIssue] | None
 
-    def __init__(self, code: DeliveryErrorCode, message: str):
-        super().__init__(code, message)
-
-
-def validate_payload(value: Any) -> None:
-    if (
-        not isinstance(value, dict)
-        or set(value) != {"schemaVersion", "files"}
-        or type(value["schemaVersion"]) is not int
-        or value["schemaVersion"] != 1
-        or not isinstance(value["files"], list)
-        or not 1 <= len(value["files"]) <= 128
+    def __init__(
+        self,
+        code: DeliveryErrorCode,
+        message: str,
+        issues: Sequence[CompatibilityIssue] | None = None,
     ):
+        super().__init__(code, message)
+        self.issues = list(issues) if issues is not None else None
+
+
+def file_kind_for_path(path: str) -> FileKind:
+    """Return the bundle file kind inferred from its bundle-relative path."""
+    if path.startswith("skills/"):
+        return "skill"
+    if path.startswith("memory/"):
+        return "memory"
+    return "instruction"
+
+
+def verify_payload_bytes(data: bytes, expected_digest: str) -> BundlePayload:
+    """Verify immutable payload bytes against an expected SHA-256 digest before decoding."""
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    if digest != expected_digest:
         raise DeliveryError(
-            "unsupported_schema", "Unsupported or malformed bundle payload schema"
+            "digest_mismatch",
+            "Payload SHA-256 does not match version metadata",
         )
-    paths = set()
-    total = 0
-    for f in value["files"]:
-        if (
-            not isinstance(f, dict)
-            or set(f) != {"path", "kind", "text"}
-            or not isinstance(f["path"], str)
-            or not isinstance(f["text"], str)
-            or f["kind"] not in ("instruction", "skill", "memory")
-        ):
-            raise DeliveryError("invalid_payload", "Bundle contains an invalid file")
-        p = f["path"]
-        if (
-            not p
-            or len(p) > 240
-            or not re.fullmatch(r"[-A-Za-z0-9._/]+", p)
-            or any(
-                not x
-                or x in (".", "..")
-                or re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", x)
-                for x in p.split("/")
-            )
-        ):
-            raise DeliveryError("invalid_payload", "Bundle contains an unsafe path")
-        lower = p.lower()
-        if lower in paths or any(
-            lower.startswith(x + "/") or x.startswith(lower + "/") for x in paths
-        ):
-            raise DeliveryError("invalid_payload", "Bundle contains colliding paths")
-        paths.add(lower)
-        try:
-            size = len(f["text"].encode("utf-8"))
-        except UnicodeError as e:
-            raise DeliveryError("invalid_payload", "Invalid text encoding") from e
-        if size > 256 * 1024:
-            raise DeliveryError("invalid_payload", "File exceeds size limit")
-        total += size
-    if total > 1048576:
-        raise DeliveryError("invalid_payload", "Bundle exceeds size limit")
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError) as e:
+        raise DeliveryError("invalid_payload", "Payload is not UTF-8 JSON") from e
+    validate_payload(payload)
+    return cast(BundlePayload, payload)
 
 
-def _private_dir(path: str) -> int:
+def _private_dir(path: str, *, code: DeliveryErrorCode = "unsafe_destination") -> int:
     if os.name != "posix":
         raise DeliveryError(
             "unsupported_platform", "Private filesystem helpers require POSIX"
@@ -111,15 +117,17 @@ def _private_dir(path: str) -> int:
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
             except OSError as e:
-                raise DeliveryError(
-                    "unsafe_destination", "Path contains a symlink or non-directory"
-                ) from e
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise DeliveryError(
+                        code, "Path contains a symlink or non-directory"
+                    ) from e
+                raise
             os.close(fd)
             fd = child
         metadata = os.fstat(fd)
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise DeliveryError(
-                "unsafe_destination",
+                code,
                 "Existing directory must be private and owned by the current user",
             )
         return fd
@@ -129,14 +137,25 @@ def _private_dir(path: str) -> int:
 
 
 def _key(client: AcclimateClient, *parts: str) -> str:
-    return hashlib.sha256(
-        "\0".join((client.base_url, client.scope, *parts)).encode()
-    ).hexdigest()
+    connection_id = getattr(client, "connection_id", None)
+    if connection_id:
+        encoded = json.dumps(
+            [client.base_url, client.scope, connection_id, *parts],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    else:
+        encoded = "\0".join((client.base_url, client.scope, *parts))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _read(fd: int, key: str) -> Any:
     try:
-        f = os.open(key, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        f = os.open(
+            key,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd,
+        )
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -161,10 +180,18 @@ def _write(fd: int, key: str, value: Any) -> None:
     f = os.open(
         name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd
     )
+    f_owned = True
     try:
         with os.fdopen(f, "w", encoding="utf-8") as out:
+            f_owned = False
             json.dump(value, out, separators=(",", ":"), ensure_ascii=True)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(name, key, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        if f_owned:
+            os.close(f)
+        raise
     finally:
         try:
             os.unlink(name, dir_fd=fd)
@@ -219,23 +246,33 @@ def _resolve_and_cache_with_binding(
     version_id: str | None = None,
     offline: OfflinePolicy | None = None,
     max_cache_bytes: int = 20 * 1024 * 1024,
-    reporter=None,
+    reporter: DeliveryReporter | None = None,
 ) -> tuple[VerifiedVersion, Any | None]:
     """Resolve a channel online or inspect an exact version, returning any bound reporter explicitly."""
     if (channel is None) == (version_id is None):
         raise UsageError("Select exactly one channel or version_id", "selection")
     offline_pinned_version = _offline_pin(offline, channel)
-    if not 1 <= max_cache_bytes <= 1024 * 1024 * 1024:
+    if type(max_cache_bytes) is not int or not 1 <= max_cache_bytes <= 1024 * 1024 * 1024:
         raise UsageError("invalid max_cache_bytes", "max_cache_bytes")
-    fd = _private_dir(cache_dir)
+    fd = _private_dir(cache_dir, code="unsafe_cache")
     now = time.time()
     stale = False
     resolved_at = now
-    resolution = None
+    resolution: ChannelResolution | None = None
+    channel_key: str | None = None
     try:
         if channel is not None:
-            key = _key(client, workspace_id, bundle_id, "channel", channel)
-            old = _read(fd, key)
+            channel_key = _key(client, workspace_id, bundle_id, "channel", channel)
+            try:
+                old = _read(fd, channel_key)
+            except DeliveryError as e:
+                if e.code != "invalid_cache":
+                    raise
+                try:
+                    os.unlink(channel_key, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                old = None
             response, etag, not_modified = client.resolve_channel(
                 workspace_id,
                 bundle_id,
@@ -260,9 +297,9 @@ def _resolve_and_cache_with_binding(
                 )
             _version(resolution.get("version"), bundle_id)
             _write(
-                fd, key, {"resolution": resolution, "resolvedAt": now, "etag": etag}
+                fd, channel_key, {"resolution": resolution, "resolvedAt": now, "etag": etag}
             )
-            version = resolution["version"]
+            version: VersionMetadata = resolution["version"]
         else:
             assert version_id is not None
             index_key = _key(client, workspace_id, bundle_id, "version", version_id)
@@ -278,54 +315,78 @@ def _resolve_and_cache_with_binding(
                     raise DeliveryError(
                         "cache_miss", "Pinned version is not cached"
                     ) from e
-                version = old.get("version")
+                version = cast(VersionMetadata, old.get("version"))
                 stale = True
-                resolved_at = old["cachedAt"]
+                resolved_at = float(old["cachedAt"])
             _version(version, bundle_id, version_id)
         payload_key = _key(
             client, workspace_id, bundle_id, version["id"], version["digest"]
         )
-        cached = _read(fd, payload_key)
-        data = None
-        if isinstance(cached, dict):
-            try:
-                data = base64.b64decode(cached["payloadBytes"], validate=True)
-            except (ValueError, KeyError, TypeError):
-                raise DeliveryError("invalid_cache", "Malformed cached payload")
-            if (
-                len(data) > 1048576
-                or "sha256:" + hashlib.sha256(data).hexdigest() != version["digest"]
-            ):
-                raise DeliveryError("digest_mismatch", "Cached payload digest mismatch")
-        downloaded = data is None
-        if data is None:
-            data = client.get_payload(workspace_id, bundle_id, version["id"])
-            if len(data) > 1048576:
-                raise DeliveryError("invalid_payload", "Payload exceeds size limit")
-            if "sha256:" + hashlib.sha256(data).hexdigest() != version["digest"]:
-                raise DeliveryError(
-                    "digest_mismatch", "Downloaded payload digest mismatch"
-                )
+        data: bytes | None = None
+        payload: BundlePayload | None = None
         try:
-            payload = json.loads(data.decode("utf-8"))
-        except (UnicodeError, ValueError) as e:
-            raise DeliveryError("invalid_payload", "Payload is not UTF-8 JSON") from e
-        validate_payload(payload)
-        if cached is None:
+            cached = _read(fd, payload_key)
+        except DeliveryError as e:
+            if e.code == "invalid_cache" or (e.code == "unsafe_cache" and "too large" in str(e)):
+                try:
+                    os.unlink(payload_key, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                if stale:
+                    raise
+                cached = None
+            else:
+                raise
+        if cached is not None:
+            try:
+                if not isinstance(cached, dict) or not isinstance(cached.get("payloadBytes"), str):
+                    raise DeliveryError("invalid_cache", "Malformed cached payload")
+                try:
+                    data = base64.b64decode(cached["payloadBytes"], validate=True)
+                except (ValueError, TypeError) as e:
+                    raise DeliveryError("invalid_cache", "Malformed cached payload") from e
+                if len(data) > _MAX_PAYLOAD_BYTES:
+                    raise DeliveryError("invalid_cache", "Cached payload exceeds size limit")
+                payload = verify_payload_bytes(data, version["digest"])
+            except DeliveryError as e:
+                if e.code in ("invalid_cache", "digest_mismatch", "invalid_payload", "unsupported_schema"):
+                    try:
+                        os.unlink(payload_key, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+                    if stale:
+                        raise
+                    data = None
+                    payload = None
+                else:
+                    raise
+        downloaded = payload is None
+        if downloaded:
+            data = client.get_payload(workspace_id, bundle_id, version["id"])
+            if len(data) > _MAX_PAYLOAD_BYTES:
+                raise DeliveryError("invalid_payload", "Payload exceeds size limit")
+            payload = verify_payload_bytes(data, version["digest"])
+        assert payload is not None
+        if downloaded:
+            assert data is not None
             _write(
                 fd,
                 payload_key,
                 {"payloadBytes": base64.b64encode(data).decode("ascii")},
             )
+        version_index_key = _key(client, workspace_id, bundle_id, "version", version["id"])
         if not stale:
             _write(
                 fd,
-                _key(client, workspace_id, bundle_id, "version", version["id"]),
+                version_index_key,
                 {"version": version, "cachedAt": now},
             )
-        # Evict oldest regular entries without following symlinks; preserve the payload just used.
+        protected = {payload_key, version_index_key}
+        if channel_key is not None:
+            protected.add(channel_key)
+        # Evict oldest regular entries without following symlinks; preserve active entries.
         # Another thread or process sharing the cache may evict an entry first.
-        entries = []
+        entries: list[tuple[float, str, int]] = []
         for name in os.listdir(fd):
             if not re.fullmatch("[a-f0-9]{64}", name):
                 continue
@@ -340,7 +401,7 @@ def _resolve_and_cache_with_binding(
         for _, name, size in sorted(entries):
             if total <= max_cache_bytes:
                 break
-            if name == payload_key:
+            if name in protected:
                 continue
             try:
                 os.unlink(name, dir_fd=fd)
@@ -361,7 +422,7 @@ def _resolve_and_cache_with_binding(
         bound: Any | None = None
         if reporter is not None:
             try:
-                source = "network" if downloaded else "offline" if stale else "cache"
+                source: ReceiptSource = "network" if downloaded else "offline" if stale else "cache"
                 bound = reporter.bind(bundle_id, result, source)
                 if resolution is not None:
                     bound.report("resolved")
@@ -385,7 +446,7 @@ def resolve_and_cache(
     version_id: str | None = None,
     offline: OfflinePolicy | None = None,
     max_cache_bytes: int = 20 * 1024 * 1024,
-    reporter=None,
+    reporter: DeliveryReporter | None = None,
 ) -> VerifiedVersion:
     """Resolve a channel online, or inspect an exact version with optional pinned cache fallback."""
     result, bound = _resolve_and_cache_with_binding(
@@ -404,38 +465,65 @@ def resolve_and_cache(
     return result
 
 
-class PreparedFiles:
+class PreparedFiles(AbstractContextManager["PreparedFiles"]):
     def __init__(
         self,
         root_fd: int,
         files: list[dict[str, str]],
-        created: list[tuple[int, str, bool]],
+        created: list[tuple[tuple[str, ...], bool]],
     ):
-        self.files, self._root_fd, self._created = files, root_fd, created
+        self.files = files
+        self._root_fd: int | None = root_fd
+        self._created = created
+        self._lock = threading.Lock()
 
     def cleanup(self) -> None:
-        if self._root_fd is None:
-            return
-        for fd, name, is_dir in reversed(self._created):
+        with self._lock:
+            root_fd = self._root_fd
+            if root_fd is None:
+                return
+            created = self._created
+            self._root_fd = None
+            self._created = []
+            first_error: OSError | None = None
             try:
-                if is_dir:
-                    os.rmdir(name, dir_fd=fd)
-                else:
-                    os.unlink(name, dir_fd=fd)
-            except FileNotFoundError:
-                pass
-            except OSError as error:
-                if not is_dir or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                    raise
+                for parts, is_dir in reversed(created):
+                    dir_fd: int | None = None
+                    try:
+                        parent_fd = root_fd
+                        for segment in parts[:-1]:
+                            next_fd = os.open(
+                                segment,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=parent_fd,
+                            )
+                            if dir_fd is not None:
+                                os.close(dir_fd)
+                            dir_fd = next_fd
+                            parent_fd = dir_fd
+                        leaf = parts[-1]
+                        if is_dir:
+                            os.rmdir(leaf, dir_fd=parent_fd)
+                        else:
+                            os.unlink(leaf, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        if not is_dir or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                            if first_error is None:
+                                first_error = error
+                    finally:
+                        if dir_fd is not None:
+                            os.close(dir_fd)
             finally:
-                os.close(fd)
-        os.close(self._root_fd)
-        self._root_fd = None
+                os.close(root_fd)
+            if first_error is not None:
+                raise first_error
 
-    def __enter__(self):
+    def __enter__(self) -> PreparedFiles:
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: Any) -> None:
         self.cleanup()
 
 
@@ -455,33 +543,41 @@ def system_prompt(payload: BundlePayload) -> str:
     return "\n\n".join(f"# {file['path']}\n{file['text']}" for file in files)
 
 
-class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
-    """Pinned instructions, staged skills and the complete file inventory for one job."""
+class Delivery(AbstractContextManager["Delivery"]):
+    """Verified delivery handle for one job without staged files on disk."""
 
     def __init__(
         self,
         version: VerifiedVersion,
-        staged: PreparedFiles,
-        directory: str,
-        owned: bool,
+        *,
         binding: Any = None,
+        prepared_reported: bool = False,
     ):
         # The verified version this job runs. Its metadata is ``version["version"]``.
         self.version = version
-        self.files = staged.files
-        self.directory = directory
         # The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it.
         self.instructions = _instructions(version["payload"])
         self.system_prompt = system_prompt(version["payload"])
-        self.skill_files = [f for f in self.files if f["kind"] == "skill"]
-        self._staged = staged
-        self._owned = owned
         self._binding = binding if binding is not None else lookup_delivery_binding(version)
         self._started = False
-        self._started_receipt: dict[str, Any] | None = None
+        self._started_receipt: DeliveryReceiptRequest | None = None
         self._start_lock = threading.Lock()
+        self._prepared_reported = prepared_reported
+        self._prepared_lock = threading.Lock()
 
-    def report_started(self) -> dict[str, Any] | None:
+    def _notify_prepared(self) -> None:
+        with self._prepared_lock:
+            if self._prepared_reported:
+                return
+            self._prepared_reported = True
+        binding = self._binding
+        if binding is not None:
+            try:
+                binding.report_prepared()
+            except Exception:
+                pass
+
+    def report_started(self) -> DeliveryReceiptRequest | None:
         """Queue this job's start once and return a copy of its exact audit receipt."""
         binding = self._binding
         if binding is None:
@@ -494,19 +590,54 @@ class PreparedDelivery(AbstractContextManager["PreparedDelivery"]):
                 try:
                     receipt = binding.report_started()
                     if isinstance(receipt, dict):
-                        self._started_receipt = receipt.copy()
+                        self._started_receipt = cast(DeliveryReceiptRequest, dict(receipt))
                 except Exception:
                     pass
-            return self._started_receipt.copy() if self._started_receipt is not None else None
+            return (
+                cast(DeliveryReceiptRequest, dict(self._started_receipt))
+                if self._started_receipt is not None
+                else None
+            )
 
     def cleanup(self) -> None:
-        self._staged.cleanup()
-        if self._owned:
-            _remove_job_directory(self.directory)
-            self._owned = False
+        return None
 
-    def __exit__(self, *args) -> None:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
         self.cleanup()
+
+
+class PreparedDelivery(Delivery):
+    """Pinned instructions, staged skills and the complete file inventory for one job."""
+
+    def __init__(
+        self,
+        version: VerifiedVersion,
+        staged: PreparedFiles,
+        directory: str,
+        owned: bool,
+        binding: Any = None,
+    ):
+        super().__init__(version, binding=binding, prepared_reported=True)
+        self.files = staged.files
+        self.directory = directory
+        self.skill_files = [f for f in self.files if f["kind"] == "skill"]
+        self._staged = staged
+        self._owned = owned
+        self._cleanup_lock = threading.Lock()
+
+    def cleanup(self) -> None:
+        with self._cleanup_lock:
+            try:
+                self._staged.cleanup()
+            finally:
+                if self._owned:
+                    try:
+                        _remove_job_directory(self.directory)
+                    finally:
+                        self._owned = False
 
 
 def _stage_delivery(
@@ -534,8 +665,8 @@ def _remove_job_directory(directory: str) -> None:
             raise
 
 
-def prepare_files(version: VerifiedVersion, destination: str) -> PreparedFiles:
-    return _prepare_files(version, destination, binding=None)
+def prepare_files(version: VerifiedVersion, destination: str | Path) -> PreparedFiles:
+    return _prepare_files(version, os.fspath(destination), binding=None)
 
 
 def _prepare_files(
@@ -543,14 +674,14 @@ def _prepare_files(
 ) -> PreparedFiles:
     validate_payload(version["payload"])
     root = os.path.abspath(destination)
-    root_fd = _private_dir(root)
+    root_fd = _private_dir(root, code="unsafe_destination")
     result = PreparedFiles(root_fd, [], [])
     try:
         for item in version["payload"]["files"]:
             parts = item["path"].split("/")
             current = os.dup(root_fd)
             try:
-                for segment in parts[:-1]:
+                for index, segment in enumerate(parts[:-1]):
                     names = os.listdir(current)
                     if any(
                         n.lower() == segment.lower() and n != segment for n in names
@@ -560,7 +691,7 @@ def _prepare_files(
                         )
                     try:
                         os.mkdir(segment, 0o700, dir_fd=current)
-                        result._created.append((os.dup(current), segment, True))
+                        result._created.append((tuple(parts[: index + 1]), True))
                     except FileExistsError:
                         pass
                     try:
@@ -570,9 +701,11 @@ def _prepare_files(
                             dir_fd=current,
                         )
                     except OSError as e:
-                        raise DeliveryError(
-                            "unsafe_destination", "Unsafe destination path"
-                        ) from e
+                        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise DeliveryError(
+                                "unsafe_destination", "Unsafe destination path"
+                            ) from e
+                        raise
                     os.close(current)
                     current = child
                 name = parts[-1]
@@ -586,9 +719,16 @@ def _prepare_files(
                     0o600,
                     dir_fd=current,
                 )
-                result._created.append((os.dup(current), name, False))
-                with os.fdopen(f, "w", encoding="utf-8", newline="") as out:
-                    out.write(item["text"])
+                fd_owned = True
+                try:
+                    result._created.append((tuple(parts), False))
+                    with os.fdopen(f, "w", encoding="utf-8", newline="") as out:
+                        fd_owned = False
+                        out.write(item["text"])
+                except BaseException:
+                    if fd_owned:
+                        os.close(f)
+                    raise
                 result.files.append(
                     {
                         "path": item["path"],

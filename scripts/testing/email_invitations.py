@@ -2,10 +2,7 @@
 """Real PostgreSQL + Rust + SMTP checks, isolated from the developer database/inbox."""
 import argparse
 import json
-import os
 from pathlib import Path
-import secrets
-import subprocess
 import sys
 import tempfile
 import time
@@ -14,8 +11,8 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts.mailpit import binary
-from scripts.productization.qualify import Harness, port
+from scripts.productization.qualify import Harness
+from scripts.testing.mail import MailpitFixture
 
 
 def qualify(pg_bin):
@@ -24,16 +21,9 @@ def qualify(pg_bin):
     checks = []
     with tempfile.TemporaryDirectory(prefix='acclimate-mail-test-') as directory:
         directory = Path(directory)
-        smtp, ui = port(), port()
-        log = (directory / 'mailpit.log').open('w')
         try:
-            mail = subprocess.Popen([str(binary()), '--smtp', f'127.0.0.1:{smtp}', '--listen', f'127.0.0.1:{ui}', '--database', str(directory / 'messages.db'), '--disable-version-check', '--quiet'], env={key:value for key,value in os.environ.items() if not key.startswith('MP_')}, stdout=log, stderr=log)
-            for _ in range(100):
-                try:
-                    if urlopen(f'http://127.0.0.1:{ui}/livez', timeout=1).status == 200: break
-                except OSError: time.sleep(.1)
-            else: raise RuntimeError('Disposable Mailpit not ready')
-            h.env.update(ACCLIMATE_SMTP_HOST='127.0.0.1', ACCLIMATE_SMTP_PORT=str(smtp), ACCLIMATE_SMTP_TLS='none', ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>', ACCLIMATE_CONSOLE_ORIGIN='https://console.fixture.invalid')
+            mail = MailpitFixture(directory)
+            h.env.update(ACCLIMATE_SMTP_HOST='127.0.0.1', ACCLIMATE_SMTP_PORT=str(mail.smtp_port), ACCLIMATE_SMTP_TLS='none', ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>', ACCLIMATE_CONSOLE_ORIGIN='https://console.fixture.invalid')
             h.start()
             sessions = {}
             def call(method, path, body=None, actor='admin', status=200):
@@ -62,17 +52,17 @@ def qualify(pg_bin):
             checks.append('Creating an invite normalizes email; repeated submission does not duplicate it')
             deadline=time.monotonic()+20
             while time.monotonic()<deadline:
-                messages=json.load(urlopen(f'http://127.0.0.1:{ui}/api/v1/messages'))['messages']
+                messages=json.load(urlopen(f'{mail.base}/api/v1/messages'))['messages']
                 if messages: break
                 time.sleep(.2)
             else: raise AssertionError('SMTP message was not captured')
-            message=json.load(urlopen(f'http://127.0.0.1:{ui}/api/v1/message/'+messages[0]['ID']))
+            message=json.load(urlopen(f'{mail.base}/api/v1/message/'+messages[0]['ID']))
             assert f'https://console.fixture.invalid/invitations/{first["id"]}' in message['Text']
             assert message['To'][0]['Address']=='alice@example.test'
             assert '<!doctype html>' in message['HTML'].lower()
             assert f'https://console.fixture.invalid/invitations/{first["id"]}' in message['HTML']
             assert 'Editor access' in message['HTML'] and 'Join workspace' in message['HTML']
-            assert 'multipart/alternative' in urlopen(f'http://127.0.0.1:{ui}/api/v1/message/'+messages[0]['ID']+'/raw').read().decode()
+            assert 'multipart/alternative' in urlopen(f'{mail.base}/api/v1/message/'+messages[0]['ID']+'/raw').read().decode()
             checks.append('Rust SMTP sends the configured sender, recipient and HTTPS invitation link to Mailpit')
             path='/v1/invitations/'+first['id']
             login('wrong','other@example.test')
@@ -124,11 +114,11 @@ def qualify(pg_bin):
             checks.append('Missing SMTP disables invitations instead of claiming mail was sent')
             return dict(ok=True,checks=checks,modelsCalled=False)
         finally:
-            h.close()
-            if mail:
-                mail.terminate()
-                mail.wait(timeout=10)
-            log.close()
+            try:
+                h.close()
+            finally:
+                if mail:
+                    mail.close()
 
 
 if __name__=='__main__':

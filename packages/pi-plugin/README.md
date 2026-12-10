@@ -37,4 +37,4 @@ try {
 }
 ```
 
-`createPiResourceLoader` loads only the staged instruction and skills, disables extensions, prompt templates, themes and ambient context files, and appends only the memory paths you approve. See the Pi guide (Integrations section of the Acclimate docs).
+`createPiResourceLoader` loads only the staged instruction and skills, disables extensions, prompt templates, themes and ambient context files, and appends only the memory paths you approve. See the [Pi guide](https://acclimate.anveld.dev/docs/guides/coding-agents#pi).

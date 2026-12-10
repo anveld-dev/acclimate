@@ -81,7 +81,7 @@ pub(crate) async fn create_bundle(
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &project, "write")?;
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct NewBundle {
         name: String,
         #[serde(default = "crate::compatibility::default_target")]
@@ -102,7 +102,7 @@ pub(crate) async fn create_bundle(
             "Unknown compatibility target",
         ));
     }
-    if name.trim().is_empty() || body.len() > 2 * 1024 * 1024 {
+    if name.trim().is_empty() || name.len() > 240 {
         return Err(crate::err(
             StatusCode::BAD_REQUEST,
             "invalid_content",
@@ -150,13 +150,6 @@ pub(crate) async fn create_version(
     body: Bytes,
 ) -> ApiResult<Response> {
     let a = crate::auth::actor(&h, &s, &project, "write")?;
-    if body.len() > 2 * 1024 * 1024 {
-        return Err(crate::err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "Request too large",
-        ));
-    }
     let bid = crate::path(&bundle)?;
     let req: CreateVersionRequest = serde_json::from_slice(&body).map_err(|_| {
         crate::err(

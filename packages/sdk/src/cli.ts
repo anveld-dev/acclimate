@@ -47,6 +47,13 @@ interface Target {
   cacheDir?: string;
 }
 
+export type CliIo = {
+  env?: Record<string, string | undefined>;
+  stdout?: { write(chunk: string): unknown };
+  stderr?: { write(chunk: string): unknown };
+  cacheDir?: string;
+};
+
 function usage(command: Command | undefined, code: string, message: string, field?: string): CliError {
   return new CliError(code, message, {
     ...(field ? { field } : {}),
@@ -54,15 +61,15 @@ function usage(command: Command | undefined, code: string, message: string, fiel
   });
 }
 
-function target(flags: Flags): Target {
-  const baseUrl = flags.url || process.env.ACCLIMATE_URL;
-  const workspaceId = flags.workspace || process.env.ACCLIMATE_WORKSPACE;
-  const token = process.env.ACCLIMATE_TOKEN;
+function target(flags: Flags, env: Record<string, string | undefined> = process.env, cacheDir?: string): Target {
+  const baseUrl = flags.url || env.ACCLIMATE_URL;
+  const workspaceId = flags.workspace || env.ACCLIMATE_WORKSPACE;
+  const token = env.ACCLIMATE_TOKEN;
   if (!baseUrl || !workspaceId || !token)
     throw new CliError('config.missing', 'Set ACCLIMATE_URL, ACCLIMATE_WORKSPACE and ACCLIMATE_TOKEN.', {
       hint: '--url and --workspace can replace the first two. The token is read only from ACCLIMATE_TOKEN.',
     });
-  return { client: new AcclimateClient({ baseUrl, token, scope: workspaceId }), workspaceId };
+  return { client: new AcclimateClient({ baseUrl, token, scope: workspaceId }), workspaceId, cacheDir };
 }
 
 /** Find a bundle by name, or take a UUID as its ID. */
@@ -136,6 +143,7 @@ export async function readPayloadSource(source: string): Promise<BundlePayload> 
 export async function pullPayload(
   { client, workspaceId, cacheDir }: Target,
   options: { bundle: string; channel: string; out: string },
+  env?: Record<string, string | undefined>,
 ) {
   const id = await bundleId({ client, workspaceId }, options.bundle);
   const missing = (httpStatus?: number) =>
@@ -151,7 +159,7 @@ export async function pullPayload(
     resolved = await resolveAndCache(
       client,
       { workspaceId, bundleId: id, versionId: source.version.id },
-      { cacheDir: cacheDir ?? (await defaultCacheDir()) },
+      { cacheDir: cacheDir ?? (await defaultCacheDir(env)) },
     );
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) throw missing(404);
@@ -209,7 +217,8 @@ type Flags = Partial<Record<'url' | 'workspace' | 'config' | 'bundle' | 'channel
   help?: boolean;
 };
 
-async function run(command: Command, flags: Flags, positionals: string[]) {
+async function run(command: Command, flags: Flags, positionals: string[], io?: CliIo) {
+  const env = io?.env ?? process.env;
   const channel = flags.channel || 'stable';
   const need = (...names: (keyof Flags)[]) => {
     for (const name of names)
@@ -226,18 +235,18 @@ async function run(command: Command, flags: Flags, positionals: string[]) {
     );
   if (command === 'pull') {
     need('bundle', 'out');
-    const config = flags.config ? await readPullConfig(flags.config) : undefined;
+    const config = flags.config ? await readPullConfig(flags.config, env) : undefined;
     const where = config
       ? {
           client: new AcclimateClient({ baseUrl: config.serviceUrl, scope: config.scope, token: config.token }),
           workspaceId: config.workspaceId,
           cacheDir: config.cacheDir,
         }
-      : target(flags);
-    return pullPayload(where, { bundle: flags.bundle!, channel, out: flags.out! });
+      : target(flags, env, io?.cacheDir);
+    return pullPayload(where, { bundle: flags.bundle!, channel, out: flags.out! }, env);
   }
   need('bundle');
-  const where = target(flags);
+  const where = target(flags, env, io?.cacheDir);
   if (command === 'publish') {
     const source = positionals[0];
     const payload = await readPayloadSource(source);
@@ -314,10 +323,12 @@ function failure(error: unknown) {
 }
 
 /** Run one `acclimate` command and return its exit status: 0, 1 for a failure, 2 for a usage error. */
-export async function main(argv: string[]): Promise<number> {
+export async function main(argv: readonly string[], io?: CliIo): Promise<number> {
+  const stdout = io?.stdout ?? process.stdout;
+  const stderr = io?.stderr ?? process.stderr;
   const [name, ...rest] = argv;
   if (!name || name === '--help' || name === '-h' || name === 'help') {
-    process.stdout.write(cliHelp);
+    stdout.write(cliHelp);
     return name ? 0 : 2;
   }
   try {
@@ -339,17 +350,17 @@ export async function main(argv: string[]): Promise<number> {
       },
     });
     if (values.help) {
-      process.stdout.write(`Usage: acclimate ${commands[command]}\n`);
+      stdout.write(`Usage: acclimate ${commands[command]}\n`);
       return 0;
     }
-    const { result, sentence } = await run(command, values as Flags, positionals);
-    process.stdout.write(JSON.stringify(result) + '\n');
-    process.stderr.write(sentence + '\n');
+    const { result, sentence } = await run(command, values as Flags, positionals, io);
+    stdout.write(JSON.stringify(result) + '\n');
+    stderr.write(sentence + '\n');
     return 0;
   } catch (error) {
     const detail = failure(error);
-    process.stdout.write(JSON.stringify({ error: detail }) + '\n');
-    process.stderr.write(`acclimate: ${detail.message}${'hint' in detail && detail.hint ? ` ${detail.hint}` : ''}\n`);
+    stdout.write(JSON.stringify({ error: detail }) + '\n');
+    stderr.write(`acclimate: ${detail.message}${'hint' in detail && detail.hint ? ` ${detail.hint}` : ''}\n`);
     return detail.code.startsWith('usage.') ? 2 : 1;
   }
 }

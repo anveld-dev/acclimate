@@ -45,6 +45,49 @@ export interface ChannelResult {
   notModified: boolean;
 }
 
+interface RequestOptions {
+  method: string;
+  path: string;
+  body?: string | ArrayBuffer;
+  idempotencyKey?: string;
+  headers?: Record<string, string>;
+  raw?: boolean;
+  channelResolution?: boolean;
+  optionalKey?: boolean;
+}
+
+const MAX_RETRY_DELAY_MS = 2_000;
+
+function parseRetryAfterMs(header: string | null): number {
+  if (!header) return 0;
+  const trimmed = header.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.max(0, Number(trimmed) * 1000);
+  const target = Date.parse(trimmed);
+  return Number.isFinite(target) ? Math.max(0, target - Date.now()) : 0;
+}
+
+function retryDelayMs(attempt: number, retryAfterHeader: string | null, timeoutMs: number): number {
+  const base = 50 * 2 ** attempt;
+  const jitter = Math.floor(Math.random() * base);
+  const retryAfter = parseRetryAfterMs(retryAfterHeader);
+  return Math.min(Math.max(base + jitter, retryAfter), MAX_RETRY_DELAY_MS, timeoutMs);
+}
+
+function toBodyBuffer(data: ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (!(data instanceof Uint8Array)) return data;
+  if (
+    data.buffer instanceof ArrayBuffer &&
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength
+  ) {
+    return data.buffer;
+  }
+  if (data.buffer instanceof ArrayBuffer) {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+  }
+  return Uint8Array.from(data).buffer;
+}
+
 export class AcclimateClient {
   readonly baseUrl: string;
   readonly scope: string;
@@ -199,41 +242,54 @@ export class AcclimateClient {
     const bytes = await this.readBytes(response, this.maxJsonResponseBytes);
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as T;
   }
+  private async toApiError(response: Response): Promise<ApiError> {
+    const err = await this.readJson<ApiErrorBody>(response).catch((error) => {
+      if (error instanceof ApiError) throw error;
+      return null;
+    });
+    return new ApiError(
+      response.status,
+      err?.error?.code ?? 'http_error',
+      err?.error?.message ?? `HTTP ${response.status}`,
+      err?.error?.requestId ?? response.headers.get('x-request-id') ?? '',
+      err?.error?.details,
+    );
+  }
+  private query(options: object = {}): string {
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(options)) {
+      if (value !== undefined) params.set(name, String(value));
+    }
+    return params.size ? `?${params}` : '';
+  }
   async health(): Promise<string> {
     const response = await this.send(this.baseUrl + '/health', {
       method: 'GET',
       signal: AbortSignal.timeout(this.timeoutMs),
       redirect: 'manual',
     });
-    if (!response.ok) {
-      const err = await this.readJson<ApiErrorBody>(response).catch((error) => {
-        if (error instanceof ApiError) throw error;
-        return null;
-      });
-      throw new ApiError(
-        response.status,
-        err?.error?.code ?? 'http_error',
-        err?.error?.message ?? `HTTP ${response.status}`,
-        err?.error?.requestId ?? response.headers.get('x-request-id') ?? '',
-        err?.error?.details,
-      );
-    }
+    if (!response.ok) throw await this.toApiError(response);
     return new TextDecoder('utf-8', { fatal: true }).decode(
       await this.readBytes(response, this.maxJsonResponseBytes),
     );
   }
-  private async request<T>(
-    method: string,
-    path: string,
-    body?: string | ArrayBuffer,
-    idempotencyKey?: string,
-    headers: Record<string, string> = {},
-    raw = false,
-    channelResolution = false,
-    optionalKey = false,
-  ): Promise<T> {
+  private async request<T>(options: RequestOptions): Promise<T> {
+    const {
+      method,
+      path,
+      body,
+      idempotencyKey,
+      headers = {},
+      raw = false,
+      channelResolution = false,
+      optionalKey = false,
+    } = options;
     const mutation = method !== 'GET' && method !== 'HEAD';
-    if (mutation && !(optionalKey && idempotencyKey === undefined) && (!idempotencyKey || !/^[\x20-\x7e]{1,128}$/.test(idempotencyKey)))
+    if (
+      mutation &&
+      !(optionalKey && idempotencyKey === undefined) &&
+      (!idempotencyKey || !/^[\x20-\x7e]{1,128}$/.test(idempotencyKey))
+    )
       throw new AcclimateUsageError(
         'mutations require a printable ASCII idempotency key (1..128 characters)',
         'idempotencyKey',
@@ -258,18 +314,15 @@ export class AcclimateClient {
         if (response.status === 304)
           return { notModified: true, etag: response.headers.get('etag') } as T;
         if (!response.ok) {
-          const err = await this.readJson<ApiErrorBody>(response).catch((error) => {
-            if (error instanceof ApiError) throw error;
-            return null;
-          });
-          if (response.status >= 500 && attempt < retries) continue;
-          throw new ApiError(
-            response.status,
-            err?.error?.code ?? 'http_error',
-            err?.error?.message ?? `HTTP ${response.status}`,
-            err?.error?.requestId ?? response.headers.get('x-request-id') ?? '',
-            err?.error?.details,
-          );
+          if ((response.status === 429 || response.status >= 500) && attempt < retries) {
+            const retryAfter = response.headers.get('retry-after');
+            await response.body?.cancel().catch(() => {});
+            await new Promise((resolve) =>
+              setTimeout(resolve, retryDelayMs(attempt, retryAfter, this.timeoutMs)),
+            );
+            continue;
+          }
+          throw await this.toApiError(response);
         }
         if (raw) {
           return (await this.readBytes(response, this.maxPayloadBytes, true)) as T;
@@ -280,9 +333,12 @@ export class AcclimateClient {
           return { resolution: value, etag: response.headers.get('etag'), notModified: false } as T;
         return value;
       } catch (error) {
-        if (error instanceof ApiError) throw error;
+        if (error instanceof ApiError || error instanceof AcclimateUsageError) throw error;
         last = error;
         if (attempt >= retries) throw error;
+        await new Promise((resolve) =>
+          setTimeout(resolve, retryDelayMs(attempt, null, this.timeoutMs)),
+        );
       }
     }
     throw last;
@@ -292,7 +348,12 @@ export class AcclimateClient {
     request: { name: string; compatibilityTarget?: import('./types.js').CompatibilityTarget },
     key: string,
   ): Promise<Bundle> {
-    return this.request('POST', this.path(workspaceId, '/bundles'), JSON.stringify(request), key);
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, '/bundles'),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   createVersion(
     workspaceId: string,
@@ -300,34 +361,30 @@ export class AcclimateClient {
     request: CreateVersionRequest,
     key: string,
   ): Promise<VersionMetadata> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, `/bundles/${this.part(bundleId)}/versions`),
-      JSON.stringify(request),
-      key,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, `/bundles/${this.part(bundleId)}/versions`),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   getVersion(workspaceId: string, bundleId: string, versionId: string): Promise<VersionMetadata> {
-    return this.request(
-      'GET',
-      this.path(workspaceId, `/bundles/${this.part(bundleId)}/versions/${this.part(versionId)}`),
-      undefined,
-      undefined,
-      this.deliveryHeaders(),
-    );
+    return this.request({
+      method: 'GET',
+      path: this.path(workspaceId, `/bundles/${this.part(bundleId)}/versions/${this.part(versionId)}`),
+      headers: this.deliveryHeaders(),
+    });
   }
   getPayload(workspaceId: string, bundleId: string, versionId: string): Promise<Uint8Array> {
-    return this.request(
-      'GET',
-      this.path(
+    return this.request({
+      method: 'GET',
+      path: this.path(
         workspaceId,
         `/bundles/${this.part(bundleId)}/versions/${this.part(versionId)}/payload`,
       ),
-      undefined,
-      undefined,
-      this.deliveryHeaders(),
-      true,
-    );
+      headers: this.deliveryHeaders(),
+      raw: true,
+    });
   }
   async resolveChannel(
     workspaceId: string,
@@ -335,15 +392,12 @@ export class AcclimateClient {
     channel: string,
     options: ChannelOptions = {},
   ): Promise<ChannelResult> {
-    const result = await this.request<ChannelResult>(
-      'GET',
-      this.path(workspaceId, `/bundles/${this.part(bundleId)}/channels/${this.part(channel)}`),
-      undefined,
-      undefined,
-      { ...this.deliveryHeaders(), ...(options.etag ? { 'If-None-Match': options.etag } : {}) },
-      false,
-      true,
-    );
+    const result = await this.request<ChannelResult>({
+      method: 'GET',
+      path: this.path(workspaceId, `/bundles/${this.part(bundleId)}/channels/${this.part(channel)}`),
+      headers: { ...this.deliveryHeaders(), ...(options.etag ? { 'If-None-Match': options.etag } : {}) },
+      channelResolution: true,
+    });
     return result.notModified ? { resolution: null, etag: result.etag, notModified: true } : result;
   }
   /** Inspect the channel’s latest release for evaluation or management. */
@@ -357,17 +411,13 @@ export class AcclimateClient {
     channel: string,
     options: { limit?: number; beforeRevision?: string } = {},
   ): Promise<ReleasePage> {
-    const query = new URLSearchParams();
-    if (options.limit !== undefined) query.set('limit', String(options.limit));
-    if (options.beforeRevision !== undefined) query.set('beforeRevision', options.beforeRevision);
-    const suffix = query.size ? `?${query}` : '';
-    return this.request(
-      'GET',
-      this.path(
+    return this.request({
+      method: 'GET',
+      path: this.path(
         workspaceId,
-        `/bundles/${this.part(bundleId)}/channels/${this.part(channel)}/releases${suffix}`,
+        `/bundles/${this.part(bundleId)}/channels/${this.part(channel)}/releases${this.query(options)}`,
       ),
-    );
+    });
   }
   createRelease(
     workspaceId: string,
@@ -376,151 +426,259 @@ export class AcclimateClient {
     request: CreateReleaseRequest,
     key: string,
   ): Promise<Release> {
-    return this.request(
-      'POST',
-      this.path(
+    return this.request({
+      method: 'POST',
+      path: this.path(
         workspaceId,
         `/bundles/${this.part(bundleId)}/channels/${this.part(channel)}/releases`,
       ),
-      JSON.stringify(request),
-      key,
-    );
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   private loopPath(workspaceId: string, bundleId: string): string {
     return this.path(workspaceId, `/bundles/${this.part(bundleId)}/learning`);
   }
-  private learningQuery(options: Record<string, string | number | boolean | undefined>): string {
-    const query = new URLSearchParams();
-    for (const [name, value] of Object.entries(options))
-      if (value !== undefined) query.set(name, String(value));
-    return query.size ? `?${query}` : '';
-  }
   enrollLearningLoop(workspaceId: string, bundleId: string, body: LearningLoopRequest, key?: string): Promise<LearningLoop> {
-    return this.request('PUT', this.loopPath(workspaceId, bundleId), JSON.stringify(body), key, {}, false, false, true);
+    return this.request({
+      method: 'PUT',
+      path: this.loopPath(workspaceId, bundleId),
+      body: JSON.stringify(body),
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   getLearningLoop(workspaceId: string, bundleId: string): Promise<LearningLoop> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId));
+    return this.request({ method: 'GET', path: this.loopPath(workspaceId, bundleId) });
   }
   pauseLearningLoop(workspaceId: string, bundleId: string, key?: string): Promise<LearningLoop> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + '/pause', undefined, key, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/pause',
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   resumeLearningLoop(workspaceId: string, bundleId: string, key?: string): Promise<LearningLoop> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + '/resume', undefined, key, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/resume',
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   stopLearningLoop(workspaceId: string, bundleId: string, key?: string): Promise<LearningLoop> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + '/stop', undefined, key, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/stop',
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   listLearningRounds(workspaceId: string, bundleId: string, options: { before?: number; limit?: number } = {}): Promise<{ items: LearningRoundSummary[]; next: number | null }> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + '/rounds' + this.learningQuery(options));
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/rounds' + this.query(options),
+    });
   }
   getLearningRound(workspaceId: string, bundleId: string, roundId: string, options: { evaluation?: string } = {}): Promise<LearningRound> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/rounds/${this.part(roundId)}` + this.learningQuery(options));
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + `/rounds/${this.part(roundId)}` + this.query(options),
+    });
   }
   getLearningMemory(workspaceId: string, bundleId: string, options: { revision?: number } = {}): Promise<LearningMemory> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + '/memory' + this.learningQuery(options));
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/memory' + this.query(options),
+    });
   }
-  startLearningLoop(workspaceId: string, bundleId: string): Promise<LearningLoop> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/start`, undefined, undefined, {}, false, false, true);
+  startLearningLoop(workspaceId: string, bundleId: string, key?: string): Promise<LearningLoop> {
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/start',
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   listLearningTasks(workspaceId: string, bundleId: string, options: { after?: string; limit?: number; split?: string; source?: string; admission?: string; flagged?: boolean; confirmed?: boolean } = {}): Promise<LearningTaskPage> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/tasks` + this.learningQuery(options));
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks' + this.query(options),
+    });
   }
   createLearningTask(workspaceId: string, bundleId: string, body: LearningTaskRequest): Promise<LearningTaskReceipt> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks`, JSON.stringify(body), undefined, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks',
+      body: JSON.stringify(body),
+      optionalKey: true,
+    });
   }
   editLearningTask(workspaceId: string, bundleId: string, id: string, body: LearningTaskEdit): Promise<LearningTaskRevision> {
-    return this.request('PATCH', this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}`, JSON.stringify(body), undefined, {}, false, false, true);
+    return this.request({
+      method: 'PATCH',
+      path: this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}`,
+      body: JSON.stringify(body),
+      optionalKey: true,
+    });
   }
   confirmLearningTasks(workspaceId: string, bundleId: string, taskIds: string[]): Promise<LearningTaskConfirmation> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks/confirm`, JSON.stringify({ taskIds }), undefined, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks/confirm',
+      body: JSON.stringify({ taskIds }),
+      optionalKey: true,
+    });
   }
   recheckLearningTask(workspaceId: string, bundleId: string, id: string): Promise<LearningTaskRecheck> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}/recheck`, undefined, undefined, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}/recheck`,
+      optionalKey: true,
+    });
   }
   recheckLearningTasks(workspaceId: string, bundleId: string, taskIds?: string[]): Promise<{ taskIds: string[] }> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks/recheck`, JSON.stringify(taskIds ? { taskIds } : {}), undefined, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks/recheck',
+      body: JSON.stringify(taskIds ? { taskIds } : {}),
+      optionalKey: true,
+    });
   }
   listLearningImports(workspaceId: string, bundleId: string): Promise<{ items: LearningImportSummary[] }> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/tasks/imports`);
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks/imports',
+    });
   }
   retireLearningTask(workspaceId: string, bundleId: string, id: string): Promise<LearningTaskRevision> {
-    return this.request('DELETE', this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}`, undefined, undefined, {}, false, false, true);
+    return this.request({
+      method: 'DELETE',
+      path: this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}`,
+      optionalKey: true,
+    });
   }
   exportHeldOutTasks(workspaceId: string, bundleId: string): Promise<LearningTaskPage> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + '/held-out-tasks/export');
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/held-out-tasks/export',
+    });
   }
   tryLearningTask(workspaceId: string, bundleId: string, id: string): Promise<LearningTrialReceipt> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}/try`, undefined, undefined, {}, false, false, true);
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + `/tasks/${this.part(id)}/try`,
+      optionalKey: true,
+    });
   }
   getLearningTrial(workspaceId: string, bundleId: string, id: string): Promise<LearningTrial> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/trials/${this.part(id)}`);
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + `/trials/${this.part(id)}`,
+    });
   }
   getLearningImport(workspaceId: string, bundleId: string, id: string): Promise<LearningImport> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/tasks/imports/${this.part(id)}`);
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + `/tasks/imports/${this.part(id)}`,
+    });
   }
-  importLearningTasks(workspaceId: string, bundleId: string, data: ArrayBuffer, contentType: string, filename?: string): Promise<LearningImport> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/tasks/import` + this.learningQuery({filename}), data, undefined, {'Content-Type': contentType}, false, false, true);
+  importLearningTasks(
+    workspaceId: string,
+    bundleId: string,
+    data: ArrayBuffer | Uint8Array,
+    contentType: string,
+    filename?: string,
+  ): Promise<LearningImport> {
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/tasks/import' + this.query({ filename }),
+      body: toBodyBuffer(data),
+      headers: { 'Content-Type': contentType },
+      optionalKey: true,
+    });
   }
   listBlockedLearningVersions(workspaceId: string, bundleId: string): Promise<BlockedLearningVersion[]> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + '/blocked-versions');
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/blocked-versions',
+    });
   }
   unblockLearningVersion(workspaceId: string, bundleId: string, digest: string): Promise<void> {
-    return this.request('DELETE', this.loopPath(workspaceId, bundleId) + '/blocked-versions/' + this.part(digest), undefined, undefined, {}, false, false, true);
+    return this.request({
+      method: 'DELETE',
+      path: this.loopPath(workspaceId, bundleId) + '/blocked-versions/' + this.part(digest),
+      optionalKey: true,
+    });
   }
   getLearningUsage(workspaceId: string, bundleId: string): Promise<LearningUsage> {
-    return this.request('GET', this.loopPath(workspaceId, bundleId) + `/usage`);
+    return this.request({
+      method: 'GET',
+      path: this.loopPath(workspaceId, bundleId) + '/usage',
+    });
   }
-  rollbackLearningRound(workspaceId: string, bundleId: string, body: LearningRollback): Promise<LearningLoop> {
-    return this.request('POST', this.loopPath(workspaceId, bundleId) + `/rollback`, JSON.stringify(body), undefined, {}, false, false, true);
+  rollbackLearningRound(
+    workspaceId: string,
+    bundleId: string,
+    body: LearningRollback,
+    key?: string,
+  ): Promise<LearningLoop> {
+    return this.request({
+      method: 'POST',
+      path: this.loopPath(workspaceId, bundleId) + '/rollback',
+      body: JSON.stringify(body),
+      idempotencyKey: key,
+      optionalKey: true,
+    });
   }
   getModelProvider(workspaceId: string): Promise<ModelProvider> {
-    return this.request('GET', this.path(workspaceId, '/model-provider'));
+    return this.request({ method: 'GET', path: this.path(workspaceId, '/model-provider') });
   }
   setModelProvider(workspaceId: string, body: ModelProviderRequest): Promise<ModelProvider> {
-    return this.request('PUT', this.path(workspaceId, '/model-provider'), JSON.stringify(body), undefined, {}, false, false, true);
-  }
-  private listing(options: ListOptions = {}): string {
-    const query = new URLSearchParams();
-    if (options.limit !== undefined) query.set('limit', String(options.limit));
-    if (options.cursor !== undefined) query.set('cursor', options.cursor);
-    return query.size ? `?${query}` : '';
+    return this.request({
+      method: 'PUT',
+      path: this.path(workspaceId, '/model-provider'),
+      body: JSON.stringify(body),
+      optionalKey: true,
+    });
   }
   listWorkspaces(options: ListOptions = {}): Promise<Page<Workspace>> {
-    return this.request('GET', `/v1/workspaces${this.listing(options)}`);
+    return this.request({ method: 'GET', path: `/v1/workspaces${this.query(options)}` });
   }
   listBundles(workspaceId: string, options: ListOptions = {}): Promise<Page<Bundle>> {
-    return this.request('GET', this.path(workspaceId, `/bundles${this.listing(options)}`));
+    return this.request({ method: 'GET', path: this.path(workspaceId, `/bundles${this.query(options)}`) });
   }
   listChannels(
     workspaceId: string,
     bundleId: string,
     options: ListOptions = {},
   ): Promise<Page<Channel>> {
-    return this.request(
-      'GET',
-      this.path(workspaceId, `/bundles/${this.part(bundleId)}/channels${this.listing(options)}`),
-    );
+    return this.request({
+      method: 'GET',
+      path: this.path(workspaceId, `/bundles/${this.part(bundleId)}/channels${this.query(options)}`),
+    });
   }
   createBundleSetup(
     workspaceId: string,
     request: BundleSetupRequest,
     key: string,
   ): Promise<BundleSetup> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, '/bundle-setups'),
-      JSON.stringify(request),
-      key,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, '/bundle-setups'),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   listConnectionObservations(
     workspaceId: string,
     options: ListOptions = {},
   ): Promise<Page<ConnectionObservation>> {
-    return this.request(
-      'GET',
-      this.path(workspaceId, '/connection-observations' + this.listing(options)),
-    );
+    return this.request({
+      method: 'GET',
+      path: this.path(workspaceId, '/connection-observations' + this.query(options)),
+    });
   }
 
   createConnection(
@@ -528,10 +686,18 @@ export class AcclimateClient {
     request: CreateConnectionRequest,
     key: string,
   ): Promise<Connection> {
-    return this.request('POST', this.path(workspaceId, '/connections'), JSON.stringify(request), key);
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, '/connections'),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   listConnections(workspaceId: string, options: ListOptions = {}): Promise<Page<Connection>> {
-    return this.request('GET', this.path(workspaceId, '/connections' + this.listing(options)));
+    return this.request({
+      method: 'GET',
+      path: this.path(workspaceId, '/connections' + this.query(options)),
+    });
   }
   createConnectionCredential(
     workspaceId: string,
@@ -539,36 +705,36 @@ export class AcclimateClient {
     request: { kind: ConnectionCredentialKind },
     key: string,
   ): Promise<ConnectionCredential> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, `/connections/${this.part(id)}/credentials`),
-      JSON.stringify(request),
-      key,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, `/connections/${this.part(id)}/credentials`),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   revokeConnection(workspaceId: string, id: string, key: string): Promise<Connection> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, `/connections/${this.part(id)}/revoke`),
-      '{}',
-      key,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, `/connections/${this.part(id)}/revoke`),
+      body: '{}',
+      idempotencyKey: key,
+    });
   }
   revokeConnectionCredential(
     workspaceId: string,
     id: string,
     credentialId: string,
     key: string,
-  ): Promise<void> {
-    return this.request(
-      'POST',
-      this.path(
+  ): Promise<{ revoked: true }> {
+    return this.request({
+      method: 'POST',
+      path: this.path(
         workspaceId,
         `/connections/${this.part(id)}/credentials/${this.part(credentialId)}/revoke`,
       ),
-      '{}',
-      key,
-    );
+      body: '{}',
+      idempotencyKey: key,
+    });
   }
   reportDeliveryReceipt(
     workspaceId: string,
@@ -576,40 +742,42 @@ export class AcclimateClient {
     request: DeliveryReceiptRequest,
     key: string,
   ): Promise<DeliveryReceipt> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, `/connections/${this.part(id)}/receipts`),
-      JSON.stringify(request),
-      key,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, `/connections/${this.part(id)}/receipts`),
+      body: JSON.stringify(request),
+      idempotencyKey: key,
+    });
   }
   listDeliveryReceipts(
     workspaceId: string,
     id: string,
     options: ListOptions = {},
   ): Promise<Page<DeliveryReceipt>> {
-    return this.request(
-      'GET',
-      this.path(workspaceId, `/connections/${this.part(id)}/receipts${this.listing(options)}`),
-    );
+    return this.request({
+      method: 'GET',
+      path: this.path(workspaceId, `/connections/${this.part(id)}/receipts${this.query(options)}`),
+    });
   }
   getOperation(workspaceId: string, operationId: string, operationPath?: string): Promise<Operation> {
-    const query = operationPath ? `?operationPath=${encodeURIComponent(operationPath)}` : '';
-    return this.request(
-      'GET',
-      this.path(workspaceId, `/operations/${this.part(operationId)}${query}`),
-    );
+    return this.request({
+      method: 'GET',
+      path: this.path(
+        workspaceId,
+        `/operations/${this.part(operationId)}${this.query({ operationPath: operationPath || undefined })}`,
+      ),
+    });
   }
   closeOperation(
     workspaceId: string,
     operationId: string,
     operationPath?: string,
   ): Promise<Operation> {
-    return this.request(
-      'POST',
-      this.path(workspaceId, `/operations/${this.part(operationId)}/close`),
-      JSON.stringify({ operationPath }),
-      operationId,
-    );
+    return this.request({
+      method: 'POST',
+      path: this.path(workspaceId, `/operations/${this.part(operationId)}/close`),
+      body: JSON.stringify({ operationPath }),
+      idempotencyKey: operationId,
+    });
   }
 }

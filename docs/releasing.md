@@ -1,10 +1,10 @@
 # Publish an Acclimate release
 
-1. Set the same `MAJOR.MINOR.PATCH` version in the root and console `package.json` files, the SDK and plugin manifests under `packages/`, `python/pyproject.toml`, and `Cargo.toml`. Update any inter-package version references and refresh `package-lock.json` with `npm install --package-lock-only --ignore-scripts` and `Cargo.lock` with `cargo update --workspace`.
+1. Set the same `MAJOR.MINOR.PATCH` version in the root and console `package.json` files, the SDK and plugin manifests under `packages/`, `python/pyproject.toml`, `Cargo.toml`, `executor/Cargo.toml`, `executor/provider-address/Cargo.toml`, and `executor/protocol/Cargo.toml`. Update any inter-package version references and refresh `package-lock.json` with `npm install --package-lock-only --ignore-scripts` and `Cargo.lock` with `cargo update --workspace`.
 2. Update `CHANGELOG.md` with a section headed `## [MAJOR.MINOR.PATCH] - YYYY-MM-DD`. Run `npm run pack:verify` and commit the refreshed `scripts/packaging/release-metadata.json` along with the version and changelog changes.
 3. From the release commit on `main`, create and push the matching tag, for example `git tag -a v0.1.0 -m "Release 0.1.0"` followed by `git push origin v0.1.0`.
 
-The release workflow checks the tag against the package versions and runs `npm run pack:verify`. It builds each image on native amd64 and arm64 runners, then tags one multi-arch image for each of `ghcr.io/anveld-dev/acclimate-service` and `ghcr.io/anveld-dev/acclimate-console` with the version (for example, `0.1.0`) and `latest`. Each platform image includes BuildKit provenance and SBOM attestations. The arm64 jobs use GitHub's `ubuntu-24.04-arm` hosted runners.
+The release workflow checks the tag against the package versions and runs `npm run pack:verify`. It builds each image on native amd64 and arm64 runners, then tags one multi-arch image for each of `ghcr.io/anveld-dev/acclimate-service`, `ghcr.io/anveld-dev/acclimate-console`, `ghcr.io/anveld-dev/acclimate-executor` and `ghcr.io/anveld-dev/acclimate-runner` with the version (for example, `0.1.0`) and `latest`. Each platform image includes BuildKit provenance and SBOM attestations. The arm64 jobs use GitHub's `ubuntu-24.04-arm` hosted runners.
 
 `compose.yaml` names these images with `${ACCLIMATE_VERSION:-local}`, so it needs no change for a release. Without a version, Compose builds and tags `local` images from the checkout, which can never be mistaken for a published release. A self-hoster pins a release with `deploy/init.sh --version 0.1.0` or `ACCLIMATE_VERSION=0.1.0` in `.env`.
 
@@ -24,7 +24,7 @@ For an existing release tag or a registry-only retry, dispatch the workflow on t
 gh workflow run release.yaml --ref v0.3.0 -f dry-run=false -f publish-registries=true
 ```
 
-The registry-only run rebuilds the package artifacts and checks them against `SHA256SUMS`. The `npm` job publishes `@anveld/acclimate-sdk` first and then the four plugins, each with an npm provenance statement. A retry skips npm versions whose recorded integrity matches the tarball and fails if the integrity differs. The `pypi` job uploads the `acclimate-sdk` wheel with PEP 740 attestations and skips an existing upload.
+The registry-only run rebuilds the package artifacts and checks them against `SHA256SUMS`. The `npm` job publishes `@anveld/acclimate-sdk` first and then the seven plugins, each with an npm provenance statement. A retry skips npm versions whose recorded integrity matches the tarball and fails if the integrity differs. The `pypi` job uploads the `acclimate-sdk` wheel with PEP 740 attestations and skips an existing upload.
 
 Nothing publishes without approval. Each job runs in a GitHub environment, `npm` or `pypi`. Before the first registry release, configure both:
 

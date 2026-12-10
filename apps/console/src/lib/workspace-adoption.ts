@@ -1,4 +1,5 @@
 import type { AccessIdentity } from '../server/access-core';
+import { isWorkspaceId } from './identifiers';
 
 export type AdoptionReview = {
   workspaceId: string;
@@ -13,8 +14,7 @@ export function reviewWorkspaceAdoption(
   identity: AccessIdentity,
 ): AdoptionReview | null {
   if (
-    !/^[a-zA-Z0-9_.-]{1,128}$/.test(workspaceId) ||
-    ['.', '..'].includes(workspaceId) ||
+    !isWorkspaceId(workspaceId) ||
     !reason.trim() ||
     reason.length > 2000
   )

@@ -4,7 +4,6 @@ export type FileTreeItem = {
   id: string;
   path: string;
   kind: FileKind;
-  changeDescription?: 'Added' | 'Changed';
 };
 export type FileTreeFolder = {
   type: 'folder';
@@ -104,15 +103,19 @@ export function flattenFileTree(
 }
 
 export function fileTreeAncestors(nodes: readonly FileTreeNode[], itemId: string): string[] {
-  for (const node of nodes) {
-    if (node.type === 'file' && node.item.id === itemId) return [];
-    if (node.type === 'folder') {
-      const descendants = flattenFileTree(node.children);
-      if (descendants.some((child) => child.type === 'file' && child.item.id === itemId))
-        return [node.id, ...fileTreeAncestors(node.children, itemId)];
+  const path: string[] = [];
+  function visit(siblings: readonly FileTreeNode[]): boolean {
+    for (const node of siblings) {
+      if (node.type === 'file' && node.item.id === itemId) return true;
+      if (node.type === 'folder') {
+        path.push(node.id);
+        if (visit(node.children)) return true;
+        path.pop();
+      }
     }
+    return false;
   }
-  return [];
+  return visit(nodes) ? path : [];
 }
 
 /** Retain focus on a collapsed ancestor rather than jumping to another selected file. */

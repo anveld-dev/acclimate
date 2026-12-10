@@ -90,9 +90,9 @@ def main():
         assert page.locator('main').evaluate('(el) => el === document.activeElement'), 'Skip link did not focus main'
         page.locator('.page-pagination a').last.click()
         assert page.url.endswith('/overview.html'), 'Reading order failed'
-        page.locator('.page-toc a').filter(has_text='One improvement').click()
-        assert '#one-improvement' in page.url
-        assert page.locator('#one-improvement').bounding_box()['y'] >= 65, 'Anchor is hidden behind the header'
+        page.locator('.page-toc a').filter(has_text='Self-improvement').click()
+        assert '#self-improvement' in page.url
+        assert page.locator('#self-improvement').bounding_box()['y'] >= 65, 'Anchor is hidden behind the header'
         if args.screenshots:
             args.screenshots.mkdir(parents=True, exist_ok=True)
             for item in pages:

@@ -1,0 +1,13 @@
+name: Install PostgreSQL 16 test binaries
+description: Install PostgreSQL 16 server binaries when not already present on the runner.
+runs:
+  using: composite
+  steps:
+    - name: Install PostgreSQL 16
+      shell: bash
+      run: |
+        if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16
+        fi
+        /usr/lib/postgresql/16/bin/initdb --version

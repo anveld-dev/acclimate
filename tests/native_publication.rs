@@ -36,18 +36,14 @@ fn payload(complete: bool) -> Value {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn native_version_upload_release_compatibility_and_rollback() {
-    let url = common::database_url();
-    let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool_with(5).await;
     let project = format!("native-{}", Uuid::new_v4());
     let state = AppState {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(vec![Grant {
             token: "native-fixture".into(),

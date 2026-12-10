@@ -169,7 +169,7 @@ pub(super) async fn schedule(
     } else {
         None
     };
-    if row.waiting.as_deref() != waiting {
+    if waiting.is_some() && row.waiting.as_deref() != waiting {
         sqlx::query("UPDATE learning_loops SET waiting=$3 WHERE (project_id,bundle_id)=($1,$2)")
             .bind(&row.project_id)
             .bind(row.bundle_id)

@@ -147,7 +147,45 @@ pub(super) async fn load_prior_rounds(
     let round_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let eval_rows: Vec<BatchEvaluationRow> = sqlx::query_as(
         "SELECT id, round_id, role, status, score, mean_task_tokens, version_id, evolve_revision,
-                report, learning_rollouts_per_task() AS rollouts_per_task
+                jsonb_build_object(
+                    'cases',
+                    coalesce(
+                        (
+                            SELECT jsonb_agg(
+                                jsonb_build_object(
+                                    'caseId', c.val->'caseId',
+                                    'rollouts', coalesce(
+                                        (
+                                            SELECT jsonb_agg(
+                                                jsonb_build_object(
+                                                    'score', ro.val->'score',
+                                                    'passed', ro.val->'passed'
+                                                )
+                                                ORDER BY ro.ord
+                                            )
+                                            FROM jsonb_array_elements(
+                                                CASE WHEN jsonb_typeof(c.val->'rollouts')='array'
+                                                     THEN c.val->'rollouts'
+                                                     ELSE '[]'::jsonb
+                                                END
+                                            ) WITH ORDINALITY ro(val, ord)
+                                        ),
+                                        '[]'::jsonb
+                                    )
+                                )
+                                ORDER BY c.ord
+                            )
+                            FROM jsonb_array_elements(
+                                CASE WHEN jsonb_typeof(report->'cases')='array'
+                                     THEN report->'cases'
+                                     ELSE '[]'::jsonb
+                                END
+                            ) WITH ORDINALITY c(val, ord)
+                        ),
+                        '[]'::jsonb
+                    )
+                ) AS report,
+                learning_rollouts_per_task() AS rollouts_per_task
          FROM learning_evaluations
          WHERE round_id = ANY($1) AND split = 'evolve' AND status = 'scored'",
     )
@@ -365,5 +403,85 @@ mod tests {
         let mut sorted = expected_keys.clone();
         sorted.sort_unstable();
         assert_eq!(expected_keys, sorted);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn load_prior_rounds_strips_gateway_log_and_reasons_in_sql(pool: sqlx::PgPool) {
+        let mut tx = pool.begin().await.unwrap();
+        let b = Uuid::new_v4();
+        let v = Uuid::new_v4();
+        let r1 = Uuid::new_v4();
+        let r2 = Uuid::new_v4();
+        sqlx::query("INSERT INTO projects(id,name) VALUES('p','p')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO bundles(id,project_id,name) VALUES($1,'p','b')")
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO versions(id,project_id,bundle_id,digest,payload,created_by) VALUES($1,'p',$2,$3,$4,'test')")
+            .bind(v)
+            .bind(b)
+            .bind(format!("sha256:{}", "a".repeat(64)))
+            .bind(&include_bytes!("../../../contracts/fixtures/bundle-v1.json")[..])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO channels(project_id,bundle_id,name,revision,version_id) VALUES('p',$1,'stable',1,$2)")
+            .bind(b)
+            .bind(v)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO learning_loops(project_id,bundle_id,channel,setting,enrolled_by) VALUES('p',$1,'stable','{}','test')")
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (id, num) in [(r1, 1), (r2, 2)] {
+            sqlx::query("INSERT INTO learning_rounds(id,project_id,bundle_id,number,state,decision,reason,parent_version_id,channel,channel_revision,task_revision,memory_revision,setting,incumbent_score,held_out_error,ended_at) VALUES($1,'p',$2,$3,$4,$5,$6,$7,'stable',1,1,0,'{}',0.75,CASE WHEN $3=1 THEN 'e' END,CASE WHEN $3=1 THEN now() END)")
+                .bind(id)
+                .bind(b)
+                .bind(num)
+                .bind(if num == 1 { "completed" } else { "proposing" })
+                .bind((num == 1).then_some("kept"))
+                .bind((num == 1).then_some("no-candidates"))
+                .bind(v)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let report = json!({
+            "cases": [{
+                "caseId": "case-1",
+                "rollouts": [
+                    {"score": 1.0, "passed": true, "gatewayLog": [{"secret": "huge-trace"}], "reasons": ["verbose reason"]},
+                    {"score": 0.5, "passed": false, "gatewayLog": [{"secret": "huge-trace-2"}], "reasons": ["missed criterion"]}
+                ]
+            }]
+        });
+        sqlx::query("INSERT INTO learning_evaluations(id,round_id,role,split,version_id,digest,evolve_revision,status,started_at,score,mean_task_tokens,report) VALUES($1,$2,'incumbent','evolve',$3,$4,1,'scored',now(),0.75,120.0,$5)")
+            .bind(Uuid::new_v4())
+            .bind(r1)
+            .bind(v)
+            .bind("d")
+            .bind(report)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        let pins = Pins::load(&mut tx, r2).await.unwrap();
+        let history = load_prior_rounds(&mut tx, &pins).await.unwrap();
+        assert_eq!(history.len(), 1);
+        let inc = history[0].incumbent.as_ref().unwrap();
+        assert_eq!(inc.score, Some(0.75));
+        assert_eq!(inc.summary["cases"][0]["caseId"], "case-1");
+        assert_eq!(inc.summary["cases"][0]["passedRollouts"], 1);
+        assert_eq!(inc.summary["cases"][0]["meanScore"], 0.75);
+        assert!(!inc.summary.to_string().contains("huge-trace"));
+        assert!(!inc.summary.to_string().contains("verbose reason"));
     }
 }

@@ -14,12 +14,14 @@ class World:
         self._tokens=dict(self.h.tokens, viewer=secrets.token_hex(32))
 
     def start(self):
+        self.h.identity()
+        self._base_env = dict(self.h.env)
         self.h.start()
 
     def fresh_scenario(self, scenario):
         self.close_scenario()
         for key in list(vars(self)):
-            if key not in {"h","_base_env","_tokens","dev_console"}: delattr(self,key)
+            if key not in {"h","_base_env","_tokens","dev_console","_playwright","_browser"}: delattr(self,key)
         self.h.env=dict(self._base_env)
         self.h.tokens=dict(self._tokens)
         self.actor="operator"
@@ -38,8 +40,22 @@ class World:
                 setattr(self,name,None)
 
     def close(self):
-        self.close_scenario()
-        self.h.close()
+        try:
+            self.close_scenario()
+        finally:
+            try:
+                browser = getattr(self, '_browser', None)
+                self._browser = None
+                if browser:
+                    browser.close()
+            finally:
+                try:
+                    playwright = getattr(self, '_playwright', None)
+                    self._playwright = None
+                    if playwright:
+                        playwright.stop()
+                finally:
+                    self.h.close()
 
     def publish_initial(self, text, origin='created', files=None):
         self.setup = self.call('POST', self.root + '/bundle-setups', dict(
@@ -133,12 +149,13 @@ class World:
         self.h.tokens['login-authority'] = self.login_token
         self.h.tokens['console-transport'] = self.console_token
 
-    def enable_email(self):
+    def enable_email(self, restart=True):
         if getattr(self, "mailpit", None): return
         from scripts.testing.mail import MailpitFixture
         self.mailpit = MailpitFixture(self.h.dir)
         self.h.env.update(ACCLIMATE_SMTP_HOST="127.0.0.1", ACCLIMATE_SMTP_PORT=str(self.mailpit.smtp_port), ACCLIMATE_SMTP_TLS="none", ACCLIMATE_SMTP_FROM="Acclimate <noreply@acclimate.local>", ACCLIMATE_CONSOLE_ORIGIN="https://console.fixture.invalid")
-        self.h.restart()
+        if restart:
+            self.h.restart()
 
     def sign_in(self, actor, subject):
         if not hasattr(self, 'issuer'):
@@ -181,6 +198,14 @@ class World:
         self.h.project = project
         self.root = '/v1/workspaces/' + project
         self.actor = 'admin'
+
+    def acquire_browser(self):
+        if getattr(self, '_browser', None) is None or not self._browser.is_connected():
+            from playwright.sync_api import sync_playwright
+            if getattr(self, '_playwright', None) is None:
+                self._playwright = sync_playwright().start()
+            self._browser = self._playwright.chromium.launch(headless=True)
+        return self._browser
 
     def browser(self):
         if not getattr(self, 'browser_fixture', None):

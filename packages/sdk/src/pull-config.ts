@@ -35,7 +35,7 @@ async function readPrivateText(filename: string, limit: number) {
   }
 }
 
-export async function readPullConfig(filename: string) {
+export async function readPullConfig(filename: string, env: Record<string, string | undefined> = process.env) {
   const text = await readPrivateText(filename, 65536).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT')
       throw new CliError('config.unreadable', `Cannot read ${filename}.`, { field: '--config' });
@@ -57,7 +57,7 @@ export async function readPullConfig(filename: string) {
     throw schema();
   const token = config.tokenFile
     ? (await readPrivateText(config.tokenFile, 8192)).replace(/\r?\n$/, '')
-    : (config.token ?? process.env.ACCLIMATE_TOKEN);
+    : (config.token ?? env.ACCLIMATE_TOKEN);
   if (
     config.schemaVersion !== 1 ||
     ![config.workspaceId, config.serviceUrl, config.scope, config.cacheDir, token].every(
@@ -66,7 +66,14 @@ export async function readPullConfig(filename: string) {
     !path.isAbsolute(config.cacheDir)
   )
     throw schema();
-  const url = new URL(config.serviceUrl);
+  let url: URL;
+  try {
+    url = new URL(config.serviceUrl);
+  } catch {
+    throw new CliError('config.url', 'serviceUrl must be an HTTPS origin, or HTTP on localhost.', {
+      field: '--config',
+    });
+  }
   if (
     url.username ||
     url.password ||

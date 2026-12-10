@@ -107,8 +107,8 @@ npm run test:native-starter   # after npm run build:packages
 npm run test:local
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 python3 scripts/check-python-package.py
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check
+scripts/cargo-agent clippy --workspace --locked --all-targets -- -D warnings
 python3 scripts/productization/rust_tests.py --pg-bin /path/to/postgresql/bin
 PG_BIN=/path/to/postgresql/bin python3 executor/tests/central_learning.py -v
 cargo build

@@ -1,10 +1,11 @@
+import { isUuid } from './identifiers';
+
 /** Metadata only: a credential secret must never enter browser storage. */
 export type CredentialRecovery = {
   key: string;
   kind: 'content-read' | 'receipt-write';
   credentialId?: string;
 };
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function credentialRecoveryKey(actor: string, project: string, integration: string) {
   return `acclimate.credential-recovery.v1:${JSON.stringify([actor, project, integration])}`;
 }
@@ -16,9 +17,9 @@ export function readCredentialRecovery(
     const value = JSON.parse(storage.getItem(key) ?? 'null');
     if (
       !value ||
-      !uuid.test(value.key) ||
+      !isUuid(value.key) ||
       !['content-read', 'receipt-write'].includes(value.kind) ||
-      (value.credentialId !== undefined && !uuid.test(value.credentialId))
+      (value.credentialId !== undefined && !isUuid(value.credentialId))
     )
       return;
     return {

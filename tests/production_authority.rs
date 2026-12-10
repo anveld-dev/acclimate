@@ -66,12 +66,12 @@ fn state(db: sqlx::PgPool, project: String) -> AppState {
         access: Arc::new(access),
         runtime: Arc::new(RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
     }
 }
 async fn fixture() -> (sqlx::PgPool, AppState, String) {
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let project = format!("production-{}", Uuid::new_v4());
     (db.clone(), state(db, project.clone()), project)
 }
@@ -224,6 +224,64 @@ async fn creating_a_registered_workspace_returns_conflict_without_granting_acces
     .unwrap();
     assert_eq!(name, project);
     assert_eq!(memberships, 0);
+
+    // Workspace creation trims the name and enforces JSON content-type envelope errors.
+    let trimmed_id = format!("trimmed-{}", Uuid::new_v4());
+    let (status, created) = call(
+        &app,
+        "POST",
+        "/v1/workspaces",
+        common::CONSOLE_TOKEN,
+        operator["secret"].as_str(),
+        json!({"id": trimmed_id, "name": "  Trimmed Workspace  "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["name"], "Trimmed Workspace");
+    let stored_name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id=$1")
+        .bind(&trimmed_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored_name, "Trimmed Workspace");
+
+    for (uri, bearer, session, payload) in [
+        (
+            "/v1/auth/sessions",
+            common::LOGIN_TOKEN,
+            None,
+            r#"{"issuer":"https://fixture.example","subject":"op"}"#,
+        ),
+        (
+            "/v1/workspaces",
+            common::CONSOLE_TOKEN,
+            operator["secret"].as_str(),
+            r#"{"id":"x","name":"x"}"#,
+        ),
+        (
+            "/v1/auth/workspace-adoptions",
+            common::CONSOLE_TOKEN,
+            operator["secret"].as_str(),
+            r#"{"workspaceId":"x","reason":"x"}"#,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"));
+        if let Some(sec) = session {
+            req = req.header("x-acclimate-session", sec);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+        let err_json: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(err_json["error"]["code"], "invalid_content");
+    }
 }
 
 #[tokio::test]

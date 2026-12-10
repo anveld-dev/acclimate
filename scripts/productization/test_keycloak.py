@@ -60,6 +60,16 @@ class KeycloakDeployment(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, r'Python 3\.12\+'):
                 runpy.run_path(str(ROOT/'scripts/testing/fetch_keycloak.py'), run_name='__main__')
 
+    def test_protocol_scripts_reject_old_virtualenv_without_reexecuting_themselves(self):
+        for script in ('scripts/testing/keycloak_protocol.py', 'scripts/testing/console_protocol.py'):
+            with self.subTest(script=script), \
+                 patch.object(sys, 'version_info', (3, 10)), \
+                 patch.object(sys, 'executable', str(ROOT/'.venv-bdd/bin/python')), \
+                 patch.object(Path, 'exists', return_value=True), \
+                 patch.object(os, 'execv', side_effect=AssertionError('recursive exec')):
+                with self.assertRaisesRegex(SystemExit, r'Python 3\.11\+'):
+                    runpy.run_path(str(ROOT/script), run_name='__main__')
+
     def resolve(self, directory, missing=None):
         # The file names deploy/init.sh writes in the private directory.
         for name in ('service.env', 'console.env', 'keycloak.env', 'postgres-password',
@@ -123,6 +133,9 @@ class KeycloakDeployment(unittest.TestCase):
         # An upgrade's plain up rebuilds Keycloak from the new checkout, and pull skips it.
         self.assertEqual(services['keycloak']['pull_policy'], 'build')
         self.assertIn('keycloak', services['proxy']['depends_on'])
+        for name in ('keycloak-db', 'keycloak'):
+            self.assertIn('no-new-privileges:true', services[name].get('security_opt', []), name)
+            self.assertNotIn('ALL', services[name].get('cap_drop', []), name)
         caddy = next(v for v in services['proxy']['volumes'] if v['target'] == '/etc/caddy/Caddyfile')
         self.assertEqual(Path(caddy['source']), ROOT/'deploy/keycloak/Caddyfile')
 
@@ -209,6 +222,8 @@ class KeycloakDeployment(unittest.TestCase):
                 CONSOLE_HOST='console.fixture.invalid', API_HOST='api.fixture.invalid',
                 KEYCLOAK_HOST='auth.fixture.invalid', ACME_EMAIL='owner@fixture.invalid',
                 ACCLIMATE_CONFIG_DIR=str(private), ACCLIMATE_VERSION='local'))
+            self.assertIn('docker compose up -d --build --wait', result.stdout)
+            self.assertNotIn('docker compose pull', result.stdout)
             # Compose reads .env itself: no other variable is needed.
             for profiles, expected in (('', set()), ('learning', {'acclimate-executor', 'acclimate-runner'})):
                 config = json.loads(subprocess.check_output(['docker', 'compose', 'config', '--format', 'json'],
@@ -221,6 +236,32 @@ class KeycloakDeployment(unittest.TestCase):
             self.assertNotEqual(again.returncode, 0)
             self.assertIn('already exists', again.stderr)
             self.assertEqual(values(private/'keycloak.env'), keycloak)
+
+    def test_init_with_version_pins_release_images_and_prints_pull_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout, home = Path(temporary)/'checkout', Path(temporary)/'home'
+            for name in ('compose.yaml', 'compose.keycloak.yaml'):
+                (checkout/name).parent.mkdir(parents=True, exist_ok=True)
+                (checkout/name).write_bytes((ROOT/name).read_bytes())
+            subprocess.run(['cp', '-R', str(ROOT/'deploy'), str(checkout/'deploy')], check=True)
+            env = dict(PATH=os.environ['PATH'], HOME=str(home))
+            init = ['sh', str(checkout/'deploy/init.sh'), '--domain', 'fixture.invalid',
+                    '--email', 'owner@fixture.invalid', '--version', 'v0.3.0']
+            result = subprocess.run(init, cwd=temporary, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            dotenv = dict(line.split('=', 1) for line in (checkout/'.env').read_text().splitlines()
+                          if line and not line.startswith('#'))
+            self.assertEqual(dotenv['ACCLIMATE_VERSION'], '0.3.0')
+            self.assertIn('docker compose pull', result.stdout)
+            self.assertIn('docker compose up -d --wait', result.stdout)
+            self.assertNotIn('--build', result.stdout)
+            config = json.loads(subprocess.check_output(['docker', 'compose', 'config', '--format', 'json'],
+                cwd=checkout, env=dict(env, COMPOSE_PROFILES='learning'), stderr=subprocess.PIPE, timeout=15))
+            for service, image in (('service', 'acclimate-service'),
+                                   ('console', 'acclimate-console'),
+                                   ('acclimate-executor', 'acclimate-executor'),
+                                   ('acclimate-runner', 'acclimate-runner')):
+                self.assertEqual(config['services'][service]['image'], f'ghcr.io/anveld-dev/{image}:0.3.0')
 
     def test_templates_pin_same_realm_issuer_and_separate_authority_credentials(self):
         def env(path):

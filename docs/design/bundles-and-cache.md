@@ -32,7 +32,7 @@ Channel reads support conditional requests with an ETag. A `304` confirms the ch
 
 ## Cache policy belongs to the caller
 
-New jobs resolve the channel online. To permit offline fallback for a previously prepared job, request the exact version ID and explicitly allow that same pinned version in the offline policy. The SDK can reuse the verified cache entry when the request fails with a transport error or HTTP 503.
+New jobs resolve the channel online. To permit offline fallback for a previously prepared job, request the exact version ID and explicitly allow that same pinned version in the offline policy. The SDK can reuse the verified cache entry when the request fails with a transport error or HTTP 502, 503 or 504.
 
 | Situation | Behavior |
 | --- | --- |

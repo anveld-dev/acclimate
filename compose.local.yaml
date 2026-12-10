@@ -2,9 +2,15 @@
 # local:up pulls the released service and console images for this checkout's version,
 # or builds them from source with npm run local:up -- --build.
 name: acclimate-local
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+    logging: *logging
     environment:
       POSTGRES_USER: acclimate
       POSTGRES_DB: acclimate
@@ -20,6 +26,7 @@ services:
 
   service:
     image: ${ACCLIMATE_LOCAL_SERVICE_IMAGE:-acclimate-local-service:source}
+    logging: *logging
     pull_policy: ${ACCLIMATE_LOCAL_PULL_POLICY:-build}
     build:
       context: .
@@ -53,11 +60,16 @@ services:
       start_period: 30s
 
   acclimate-runner:
-    image: ${ACCLIMATE_RUNNER_IMAGE:-acclimate-chat:1}
+    image: ${ACCLIMATE_RUNNER_IMAGE:-acclimate-local-runner:source}
+    logging: *logging
+    pull_policy: ${ACCLIMATE_LOCAL_PULL_POLICY:-build}
     build: executor/runner
     entrypoint: ["node", "-e", ""]
     network_mode: none
   acclimate-executor:
+    image: ${ACCLIMATE_LOCAL_EXECUTOR_IMAGE:-acclimate-local-executor:source}
+    logging: *logging
+    pull_policy: ${ACCLIMATE_LOCAL_PULL_POLICY:-build}
     init: true
     stop_grace_period: 1h
     depends_on:
@@ -73,7 +85,7 @@ services:
       ACCLIMATE_EXECUTOR_TOKEN_FILE: /run/secrets/executor_token
       ACCLIMATE_EXECUTOR_CONCURRENCY: ${ACCLIMATE_EXECUTOR_CONCURRENCY:-4}
       ACCLIMATE_SANDBOX_RUNTIME: ${ACCLIMATE_SANDBOX_RUNTIME:-docker}
-      ACCLIMATE_RUNNER_IMAGE: ${ACCLIMATE_RUNNER_IMAGE:-acclimate-chat:1}
+      ACCLIMATE_RUNNER_IMAGE: ${ACCLIMATE_RUNNER_IMAGE:-acclimate-local-runner:source}
       ACCLIMATE_SANDBOX_VOLUME: ${COMPOSE_PROJECT_NAME}_executor-data
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -92,6 +104,7 @@ services:
       start_interval: 2s
   console:
     image: ${ACCLIMATE_LOCAL_CONSOLE_IMAGE:-acclimate-local-console:source}
+    logging: *logging
     pull_policy: ${ACCLIMATE_LOCAL_PULL_POLICY:-build}
     build:
       context: .
@@ -124,7 +137,8 @@ services:
       start_period: 30s
 
   keycloak-db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+    logging: *logging
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_DB: keycloak
@@ -140,6 +154,7 @@ services:
 
   keycloak:
     # Not published as an image. Its theme build is cached after the first start.
+    logging: *logging
     pull_policy: build
     build:
       context: .
@@ -172,7 +187,8 @@ services:
       start_period: 90s
 
   mailpit:
-    image: axllent/mailpit:v1.33.1
+    image: axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce
+    logging: *logging
     environment:
       MP_DATABASE: /data/messages.db
       MP_MAX_MESSAGES: "1000"
@@ -191,7 +207,8 @@ services:
       retries: 10
 
   proxy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    logging: *logging
     environment:
       ACCLIMATE_LOCAL_CONSOLE_PORT: ${ACCLIMATE_LOCAL_CONSOLE_PORT:-3443}
       ACCLIMATE_LOCAL_API_PORT: ${ACCLIMATE_LOCAL_API_PORT:-3444}

@@ -24,6 +24,7 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -71,7 +72,8 @@ jobs:
               path: json.loads(Path(path).read_text())["version"]
               for path in ("package.json", "apps/console/package.json")
           }
-          versions["Cargo.toml"] = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          for cargo in ("Cargo.toml", "executor/Cargo.toml", "executor/provider-address/Cargo.toml", "executor/protocol/Cargo.toml"):
+              versions[cargo] = tomllib.loads(Path(cargo).read_text())["package"]["version"]
           for path, actual in versions.items():
               if actual != version:
                   raise SystemExit(f"{path} version {actual} does not match SDK version {version}")
@@ -95,6 +97,7 @@ jobs:
           PY
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run pack:verify
+      - run: ACCLIMATE_NATIVE_RELEASE_ROOT="artifacts/releases/$(node -p 'require("./packages/sdk/package.json").version')" node --test scripts/packaging/native-starter-install.test.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acclimate-release-${{ steps.version.outputs.version }}
@@ -126,6 +129,7 @@ jobs:
     needs: [package, images]
     if: needs.package.outputs.publish == 'true' && needs.package.outputs.registries != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -173,6 +177,7 @@ jobs:
     needs: [package, manifests]
     if: needs.package.outputs.publish == 'true' && needs.package.outputs.registries != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -226,6 +231,7 @@ jobs:
           (needs.release.result == 'success' ||
            (needs.package.outputs.registries == 'true' && needs.release.result == 'skipped')) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: npm
       url: https://www.npmjs.com/package/@anveld/acclimate-sdk
@@ -258,9 +264,7 @@ jobs:
             provenance=(--provenance)
           fi
           # Publish the SDK before the plugins that depend on it.
-          for package in sdk codex-plugin claude-plugin pi-plugin cursor-plugin ai-sdk-plugin openai-agents-plugin langchain-plugin; do
-            spec="@anveld/acclimate-$package@$VERSION"
-            tarball="./anveld-acclimate-$package-$VERSION.tgz"
+          while IFS=$'\t' read -r spec tarball; do
             if published=$(npm view "$spec" dist.integrity --json --prefer-online 2>/dev/null); then
               expected="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
               if ! jq -e --arg expected "$expected" '. == $expected or . == [$expected]' <<< "$published" >/dev/null; then
@@ -275,7 +279,7 @@ jobs:
               exit 1
             fi
             npm publish --access public "${provenance[@]}" "$tarball"
-          done
+          done < <(jq -r --arg version "$VERSION" '.artifacts[] | select(.kind == "npm") | if .version != $version then error("Version mismatch in release-metadata.json") else "\(.package)@\(.version)\t./\(.file)" end' release-metadata.json)
 
   pypi:
     needs: [package, release]
@@ -284,6 +288,7 @@ jobs:
           (needs.release.result == 'success' ||
            (needs.package.outputs.registries == 'true' && needs.release.result == 'skipped')) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/project/acclimate-sdk/

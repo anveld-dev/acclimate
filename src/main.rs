@@ -2,8 +2,19 @@ use acclimate_service::{
     AccessConfig, AppState, Grant, RuntimeStatus, backfill_projects, invitation_worker,
     learning_worker, recover_invitation_mail, router, runtime::SHUTDOWN_GRACE, validate_grants,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{env, io::Read, net::SocketAddr, process::ExitCode, sync::Arc, time::Duration};
+use sqlx::{
+    Connection,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::{
+    env,
+    ffi::OsString,
+    io::Read,
+    net::{Ipv6Addr, SocketAddr},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
 const REMOVED_SETTINGS: &[&str] = &[
     "ACCLIMATE_CRITIC_MODEL",
@@ -68,49 +79,7 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(async {
         if operator_command {
-            let pool = sqlx::PgPool::connect(&required("DATABASE_URL")?)
-                .await
-                .map_err(|_| std::io::Error::other("database connection failed"))?;
-            if args[0] == "--set-model-provider" {
-                #[derive(serde::Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Provider {
-                    base_url: String,
-                    allowed_models: Vec<String>,
-                    api_key: String,
-                }
-                let input: Provider =
-                    serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))
-                        .map_err(|_| std::io::Error::other("invalid model provider document"))?;
-                let key = acclimate_service::executor::ProviderKey::from_hex(&required(
-                    "ACCLIMATE_PROVIDER_ENCRYPTION_KEY",
-                )?)?;
-                key.verify_stored(&pool).await?;
-                key.store(
-                    &pool,
-                    &args[1].to_string_lossy(),
-                    &input.base_url,
-                    &input.allowed_models,
-                    &input.api_key,
-                )
-                .await?;
-            } else if args[0] == "--reset-provider-keys" {
-                let removed = acclimate_service::executor::reset_provider_keys(&pool).await?;
-                println!("{}", serde_json::json!({"removedProviders":removed}));
-            } else if args[0] == "--list-executor-tokens" {
-                let credentials = acclimate_service::executor::list_credentials(&pool).await?;
-                println!("{}", serde_json::Value::Array(credentials));
-            } else if let Some(id) = args.get(1) {
-                acclimate_service::executor::revoke_credential(
-                    &pool,
-                    id.to_string_lossy().parse()?,
-                )
-                .await?;
-            } else {
-                let (id, token) = acclimate_service::executor::create_credential(&pool).await?;
-                println!("{}", serde_json::json!({"id":id,"token":token}));
-            }
-            Ok(())
+            run_operator(&args).await
         } else {
             run().await
         }
@@ -168,6 +137,98 @@ fn parse_grants(bytes: &[u8]) -> Result<Vec<Grant>, &'static str> {
     validate_grants(&grants)?;
     Ok(grants)
 }
+async fn run_operator(args: &[OsString]) -> RunResult {
+    let connect = || async {
+        sqlx::PgPool::connect(&required("DATABASE_URL")?)
+            .await
+            .map_err(|_| std::io::Error::other("database connection failed"))
+    };
+    if args[0] == "--set-model-provider" {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Provider {
+            base_url: String,
+            allowed_models: Vec<String>,
+            api_key: String,
+        }
+        let input: Provider = serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))
+            .map_err(|_| std::io::Error::other("invalid model provider document"))?;
+        let key = acclimate_service::executor::ProviderKey::from_hex(&required(
+            "ACCLIMATE_PROVIDER_ENCRYPTION_KEY",
+        )?)?;
+        let pool = connect().await?;
+        key.verify_stored(&pool).await?;
+        key.store(
+            &pool,
+            &args[1].to_string_lossy(),
+            &input.base_url,
+            &input.allowed_models,
+            &input.api_key,
+        )
+        .await?;
+    } else if args[0] == "--reset-provider-keys" {
+        let pool = connect().await?;
+        let removed = acclimate_service::executor::reset_provider_keys(&pool).await?;
+        println!("{}", serde_json::json!({"removedProviders":removed}));
+    } else if args[0] == "--list-executor-tokens" {
+        let pool = connect().await?;
+        let credentials = acclimate_service::executor::list_credentials(&pool).await?;
+        println!("{}", serde_json::Value::Array(credentials));
+    } else if let Some(id) = args.get(1) {
+        let token_id: uuid::Uuid = id.to_string_lossy().parse()?;
+        let pool = connect().await?;
+        acclimate_service::executor::revoke_credential(&pool, token_id).await?;
+    } else {
+        let pool = connect().await?;
+        let (id, token) = acclimate_service::executor::create_credential(&pool).await?;
+        println!("{}", serde_json::json!({"id":id,"token":token}));
+    }
+    Ok(())
+}
+
+fn validate_internal_bind(value: &str) -> Result<(), std::io::Error> {
+    let invalid = || std::io::Error::other("ACCLIMATE_INTERNAL_BIND must be host:port");
+    let (host, port) = value.rsplit_once(':').ok_or_else(invalid)?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()
+    {
+        return Err(invalid());
+    }
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(invalid());
+    }
+    if host.contains(':') {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(invalid)?;
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+    } else if host.contains('[') || host.contains(']') {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn bind_or_abort(
+    addr: impl tokio::net::ToSocketAddrs,
+    runtime: &RuntimeStatus,
+    loop_worker: &mut tokio::task::JoinHandle<()>,
+    mail_worker: &mut tokio::task::JoinHandle<()>,
+) -> Result<tokio::net::TcpListener, std::io::Error> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Ok(listener),
+        Err(error) => {
+            runtime.begin_draining();
+            loop_worker.abort();
+            let _ = loop_worker.await;
+            mail_worker.abort();
+            let _ = mail_worker.await;
+            Err(error)
+        }
+    }
+}
+
 fn required(name: &str) -> Result<String, std::io::Error> {
     env::var(name)
         .ok()
@@ -224,23 +285,31 @@ async fn run() -> RunResult {
         .map_err(|_| std::io::Error::other("ACCLIMATE_BIND must be a socket address"))?;
     let internal_bind =
         env::var("ACCLIMATE_INTERNAL_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
+    validate_internal_bind(&internal_bind)?;
     let key = env::var("ACCLIMATE_PROVIDER_ENCRYPTION_KEY")
         .ok()
         .map(|value| acclimate_service::executor::ProviderKey::from_hex(&value))
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
+    let provider_http_hosts: Arc<str> = env::var("ACCLIMATE_PROVIDER_HTTP_HOSTS")
+        .unwrap_or_default()
+        .into();
+    let optimizer = acclimate_service::OpenAiModel::from_env()?;
     let db = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(32)
         .acquire_timeout(Duration::from_secs(5))
-        .connect_with(database_options)
+        .connect_with(database_options.clone())
         .await?;
-    let mut leader_guard = Some(db.acquire().await?);
-    leader_guard.as_mut().unwrap().close_on_drop();
+    let mut leader_guard = Some(sqlx::PgConnection::connect_with(&database_options).await?);
     let (leader_pid, leader): (i32, bool) =
         sqlx::query_as("SELECT pg_backend_pid(),pg_try_advisory_lock($1)")
             .bind(QUEUE_LOCK)
-            .fetch_one(&mut **leader_guard.as_mut().unwrap())
+            .fetch_one(leader_guard.as_mut().unwrap())
             .await?;
     if !leader {
+        if let Some(guard) = leader_guard.take() {
+            let _ = guard.close().await;
+        }
         return Err(std::io::Error::other(
             "another Acclimate service process owns the invitation queue",
         )
@@ -257,39 +326,39 @@ async fn run() -> RunResult {
     }
     let runtime = Arc::new(RuntimeStatus::new());
     runtime.ownership_acquired();
-    let optimizer = acclimate_service::OpenAiModel::from_env()?;
     let state = AppState {
         db: db.clone(),
         grants: Arc::new(grants),
         access,
         runtime: runtime.clone(),
         optimizer,
+        provider_key: key.clone(),
+        provider_http_hosts,
     };
     backfill_projects(&state).await?;
     recover_invitation_mail(&state).await?;
-    let internal_listener = tokio::net::TcpListener::bind(internal_bind).await?;
-    let internal_app = acclimate_service::executor::router(db.clone(), key, runtime.clone());
+    let internal_app = acclimate_service::executor::router(db, key, runtime.clone());
     let app = router(state.clone());
     let mut mail_worker = tokio::spawn(invitation_worker(state.clone()));
     let mut loop_worker = tokio::spawn(learning_worker(state));
     // No socket is opened until the worker has actually entered its task.
     tokio::select! {
         _ = runtime.wait_for_worker() => {},
-        result = &mut loop_worker => return Err(std::io::Error::other(format!("learning worker exited during startup: {result:?}")).into()),
-        result = &mut mail_worker => return Err(std::io::Error::other(format!("invitation worker exited during startup: {result:?}")).into()),
-    }
-    runtime.mark_initialized();
-    let listener = match tokio::net::TcpListener::bind(bind).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            runtime.begin_draining();
-            loop_worker.abort();
-            let _ = loop_worker.await;
+        result = &mut loop_worker => {
             mail_worker.abort();
             let _ = mail_worker.await;
-            return Err(error.into());
+            return Err(std::io::Error::other(format!("learning worker exited during startup: {result:?}")).into());
         }
-    };
+        result = &mut mail_worker => {
+            loop_worker.abort();
+            let _ = loop_worker.await;
+            return Err(std::io::Error::other(format!("invitation worker exited during startup: {result:?}")).into());
+        }
+    }
+    let listener = bind_or_abort(bind, &runtime, &mut loop_worker, &mut mail_worker).await?;
+    let internal_listener =
+        bind_or_abort(&internal_bind, &runtime, &mut loop_worker, &mut mail_worker).await?;
+    runtime.mark_initialized();
     let (stop_http, stopped) = tokio::sync::watch::channel(false);
     let mut internal_stop = stopped.clone();
     let mut public_stop = stopped;
@@ -327,7 +396,7 @@ async fn run() -> RunResult {
             mail_finished = true;
             Err(std::io::Error::other(format!("invitation mail worker exited unexpectedly: {result:?}")).into())
         },
-        reason = monitor_lock(&db, &mut leader_guard, &runtime, leader_pid) => {
+        reason = monitor_lock(&database_options, &mut leader_guard, &runtime, leader_pid) => {
             ownership_lost = true;
             Err(ServiceOwnershipLost(reason).into())
         },
@@ -368,17 +437,16 @@ async fn run() -> RunResult {
         server.abort();
         let _ = server.await;
     }
-    // Close, rather than pool, the lock session only after requests and worker
-    // have drained or been cancelled. Pool return would retain the session lock.
+    // Close the dedicated lock session only after requests and workers have drained or been cancelled.
     if let Some(mut guard) = leader_guard {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            sqlx::query("SELECT pg_advisory_unlock($1)")
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(QUEUE_LOCK)
-                .execute(&mut *guard),
-        )
+                .execute(&mut guard)
+                .await;
+            let _ = guard.close().await;
+        })
         .await;
-        guard.close_on_drop();
     }
     if !drained && result.is_ok() {
         return Err(std::io::Error::other(
@@ -390,8 +458,8 @@ async fn run() -> RunResult {
 }
 
 async fn monitor_lock(
-    db: &sqlx::PgPool,
-    connection: &mut Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    database_options: &PgConnectOptions,
+    connection: &mut Option<sqlx::PgConnection>,
     runtime: &RuntimeStatus,
     mut previous_pid: i32,
 ) -> &'static str {
@@ -406,29 +474,23 @@ async fn monitor_lock(
         let guard = connection.as_mut().expect("ownership connection assigned");
         let probe = sqlx::query_scalar::<_, bool>(&held_sql)
             .bind(QUEUE_LOCK)
-            .fetch_one(&mut **guard);
+            .fetch_one(guard);
         if !matches!(
             tokio::time::timeout(Duration::from_secs(2), probe).await,
             Ok(Ok(true))
         ) {
             runtime.ownership_uncertain();
             runtime.settle_claims().await;
-            // Disconnect the previous session so its lock cannot survive in the pool.
-            drop(
-                connection
-                    .take()
-                    .expect("ownership connection assigned")
-                    .detach(),
-            );
+            // Drop the previous dedicated connection immediately without waiting on a stalled backend.
+            drop(connection.take().expect("ownership connection assigned"));
             let mut delay = Duration::from_millis(250);
             loop {
                 let reacquire = async {
-                    let mut guard = db.acquire().await?;
-                    guard.close_on_drop();
+                    let mut guard = sqlx::PgConnection::connect_with(database_options).await?;
                     let (pid, acquired): (i32, bool) =
                         sqlx::query_as("SELECT pg_backend_pid(),pg_try_advisory_lock($1)")
                             .bind(QUEUE_LOCK)
-                            .fetch_one(&mut *guard)
+                            .fetch_one(&mut guard)
                             .await?;
                     if acquired {
                         return Ok::<_, sqlx::Error>((Some((guard, pid)), false));
@@ -437,8 +499,9 @@ async fn monitor_lock(
                     let competing: bool = sqlx::query_scalar(&competing_sql)
                         .bind(QUEUE_LOCK)
                         .bind(previous_pid)
-                        .fetch_one(&mut *guard)
+                        .fetch_one(&mut guard)
                         .await?;
+                    let _ = guard.close().await;
                     Ok((None, competing))
                 };
                 match tokio::time::timeout(Duration::from_secs(5), reacquire).await {
@@ -456,7 +519,7 @@ async fn monitor_lock(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 async fn shutdown_signal() {

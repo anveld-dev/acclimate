@@ -96,9 +96,7 @@ def _parse_frontmatter(text: str) -> tuple[str | None, str | None, str]:
     return read_scalar("name"), read_scalar("description"), body
 
 
-def extract_bundle_skills(payload: BundlePayload) -> list[BundleSkill]:
-    """Extract structured skills from a validated bundle payload."""
-    validate_payload(payload)
+def _extract_bundle_skills_validated(payload: BundlePayload) -> list[BundleSkill]:
     skill_files = [file for file in payload["files"] if file["kind"] == "skill"]
     grouped: dict[str, list[BundleFile]] = {}
     standalone: list[BundleFile] = []
@@ -165,16 +163,16 @@ def extract_bundle_skills(payload: BundlePayload) -> list[BundleSkill]:
     return skills
 
 
-def select_approved_memory(
+def extract_bundle_skills(payload: BundlePayload) -> list[BundleSkill]:
+    """Extract structured skills from a validated bundle payload."""
+    validate_payload(payload)
+    return _extract_bundle_skills_validated(payload)
+
+
+def _select_approved_memory_validated(
     payload: BundlePayload,
     approved_memory_paths: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Return memory files filtered by ``approved_memory_paths``.
-
-    When ``approved_memory_paths`` is ``None``, all memory files are returned.
-    Raises ``DeliveryError('invalid_payload', ...)`` if any requested path is missing.
-    """
-    validate_payload(payload)
     memory_files = [file for file in payload["files"] if file["kind"] == "memory"]
     if approved_memory_paths is None:
         return [{"path": file["path"], "text": file["text"]} for file in memory_files]
@@ -190,15 +188,31 @@ def select_approved_memory(
     ]
 
 
-def render_bundle_prompt(
+def select_approved_memory(
+    payload: BundlePayload,
+    approved_memory_paths: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Return memory files filtered by ``approved_memory_paths``.
+
+    When ``approved_memory_paths`` is ``None``, all memory files are returned.
+    Raises ``DeliveryError('invalid_payload', ...)`` if any requested path is missing.
+    """
+    validate_payload(payload)
+    return _select_approved_memory_validated(payload, approved_memory_paths)
+
+
+def _render_bundle_prompt_validated(
     payload: BundlePayload,
     *,
     include_skills: bool = True,
     approved_memory_paths: Sequence[str] | None = None,
+    approved_memory: list[dict[str, str]] | None = None,
 ) -> str:
-    """Render a bundle payload as a system prompt with optional skill/memory filtering."""
-    validate_payload(payload)
-    approved_memory = select_approved_memory(payload, approved_memory_paths)
+    resolved_memory = (
+        approved_memory
+        if approved_memory is not None
+        else _select_approved_memory_validated(payload, approved_memory_paths)
+    )
     sections: list[tuple[str, str]] = [
         (file["path"], file["text"])
         for file in payload["files"]
@@ -210,15 +224,37 @@ def render_bundle_prompt(
             for file in payload["files"]
             if file["kind"] == "skill"
         )
-    sections.extend((file["path"], file["text"]) for file in approved_memory)
+    sections.extend((file["path"], file["text"]) for file in resolved_memory)
     return "\n\n".join(f"# {path}\n{text}" for path, text in sections)
+
+
+def render_bundle_prompt(
+    payload: BundlePayload,
+    *,
+    include_skills: bool = True,
+    approved_memory_paths: Sequence[str] | None = None,
+) -> str:
+    """Render a bundle payload as a system prompt with optional skill/memory filtering."""
+    validate_payload(payload)
+    return _render_bundle_prompt_validated(
+        payload,
+        include_skills=include_skills,
+        approved_memory_paths=approved_memory_paths,
+    )
 
 
 class SkillLookup:
     """Progressive-disclosure skill lookup for application agent frameworks."""
 
-    def __init__(self, payload: BundlePayload):
-        self.skills: tuple[BundleSkill, ...] = tuple(extract_bundle_skills(payload))
+    def __init__(
+        self,
+        payload: BundlePayload,
+        *,
+        _skills: Sequence[BundleSkill] | None = None,
+    ):
+        self.skills: tuple[BundleSkill, ...] = tuple(
+            _skills if _skills is not None else extract_bundle_skills(payload)
+        )
         self._by_name: dict[str, BundleSkill] = {}
         for skill in self.skills:
             if skill.name in self._by_name:

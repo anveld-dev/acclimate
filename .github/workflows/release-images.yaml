@@ -14,6 +14,7 @@ jobs:
     # The caller grants packages: write only for publication.
     # Build each platform on a native runner. Rust under QEMU is slow and can crash rustc.
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

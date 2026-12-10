@@ -163,21 +163,56 @@ impl MailConfig {
         text: String,
         html: String,
     ) -> Result<(), ()> {
+        let to = recipient.parse().map_err(|_| {
+            eprintln!("mail send failed: invalid recipient address");
+        })?;
         let message = Message::builder()
             .from(self.sender.clone())
-            .to(recipient.parse().map_err(|_| ())?)
+            .to(to)
             .subject(subject)
             .multipart(
                 MultiPart::alternative()
                     .singlepart(SinglePart::plain(text))
                     .singlepart(SinglePart::html(html)),
             )
-            .map_err(|_| ())?;
-        tokio::time::timeout(Duration::from_secs(15), self.transport.send(message))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        Ok(())
+            .map_err(|_| {
+                eprintln!("mail send failed: message builder error");
+            })?;
+        match tokio::time::timeout(Duration::from_secs(15), self.transport.send(message)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => {
+                eprintln!("mail send failed: {}", smtp_failure_summary(&error));
+                Err(())
+            }
+            Err(_) => {
+                eprintln!("mail send failed: SMTP transport timed out");
+                Err(())
+            }
+        }
+    }
+}
+
+fn smtp_failure_summary(error: &lettre::transport::smtp::Error) -> String {
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_tls() {
+        "tls"
+    } else if error.is_permanent() {
+        "permanent"
+    } else if error.is_transient() {
+        "transient"
+    } else if error.is_response() {
+        "response"
+    } else if error.is_client() {
+        "client"
+    } else if error.is_transport_shutdown() {
+        "shutdown"
+    } else {
+        "connection_or_network"
+    };
+    match error.status() {
+        Some(code) => format!("SMTP {kind} failure (status {code})"),
+        None => format!("SMTP {kind} failure"),
     }
 }
 

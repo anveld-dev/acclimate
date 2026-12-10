@@ -1,6 +1,7 @@
-import { accessDenied, accessTransport } from './access-core';
+import { accessDenied, AccessServiceError, accessTransport } from './access-core';
 import type { Environment } from './selection';
 import { MACHINE_TOKEN_RIGHTS, type MachineTokenRight } from '../lib/machine-token-rights';
+import { isUuid, isWorkspaceId } from '../lib/identifiers';
 
 export type MachineToken = {
   id: string;
@@ -48,8 +49,12 @@ export type MachineTokenResult =
     }
   | { ok: false; message: string; denied?: boolean };
 
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const workspace = (id: string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(id) && !['.', '..'].includes(id);
+const MACHINE_TOKEN_ERROR_CODES = new Set([
+  'invalid_content',
+  'not_found',
+  'machine_token_limit',
+  'machine_token_inactive',
+]);
 
 export async function machineTokenCommand(
   env: Environment,
@@ -58,8 +63,8 @@ export async function machineTokenCommand(
 ): Promise<MachineTokenResult> {
   if (!input || !['list', 'issue', 'rotate', 'revoke'].includes(input.kind))
     return { ok: false, message: 'Invalid token action.' };
-  if (!workspace(input.workspaceId)) return { ok: false, message: 'Invalid workspace.' };
-  if ('id' in input && !uuid.test(input.id)) return { ok: false, message: 'Invalid token.' };
+  if (!isWorkspaceId(input.workspaceId)) return { ok: false, message: 'Invalid workspace.' };
+  if ('id' in input && !isUuid(input.id)) return { ok: false, message: 'Invalid token.' };
   if (
     input.kind === 'issue' &&
     (!Array.isArray(input.rights) ||
@@ -104,7 +109,11 @@ export async function machineTokenCommand(
     if (typeof value?.secret !== 'string' || !value.token) throw new Error();
     return { ok: true, secret: value.secret, token: value.token };
   } catch (error) {
-    if (error instanceof Error && error.name === 'MachineTokenError')
+    if (
+      error instanceof AccessServiceError &&
+      MACHINE_TOKEN_ERROR_CODES.has(error.code) &&
+      error.message
+    )
       return { ok: false, message: error.message };
     const denied = accessDenied(error);
     return {

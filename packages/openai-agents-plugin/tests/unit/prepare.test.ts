@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DeliveredVersion } from '../../../sdk/src/native-files.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { DeliveredVersion, VerifiedVersion } from '@anveld/acclimate-sdk';
 import { prepare } from '../../src/index.js';
 
 const verified: VerifiedVersion = {
@@ -78,4 +77,43 @@ test('openai-agents prepare exposes dynamic instructions, hooks, traceMetadata a
 
   await Promise.all([prepared.hooks.onAgentEnd(), prepared.cleanup()]);
   assert.equal(cleaned, 1);
+});
+
+test('openai-agents attach falls back to removeListener with emitter this binding', async () => {
+  let started = 0;
+  let cleaned = 0;
+  const prepared = prepare(
+    {
+      version: verified,
+      reportStarted() {
+        started += 1;
+        return null;
+      },
+      async cleanup() {
+        cleaned += 1;
+      },
+    },
+    { cleanupOnEnd: true },
+  );
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const emitter = {
+    listeners,
+    on(event: string, listener: (...args: unknown[]) => void) {
+      const set = this.listeners.get(event) ?? new Set();
+      set.add(listener);
+      this.listeners.set(event, set);
+    },
+    removeListener(event: string, listener: (...args: unknown[]) => void) {
+      this.listeners.get(event)?.delete(listener);
+    },
+  };
+  const detach = prepared.attach(emitter);
+  assert.equal(listeners.get('agent_start')?.size, 1);
+  assert.equal(listeners.get('agent_end')?.size, 1);
+  for (const fn of listeners.get('agent_start') ?? []) fn();
+  assert.equal(started, 1);
+  detach();
+  assert.equal(listeners.get('agent_start')?.size, 0);
+  assert.equal(listeners.get('agent_end')?.size, 0);
+  assert.equal(cleaned, 0);
 });

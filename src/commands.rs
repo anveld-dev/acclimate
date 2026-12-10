@@ -1,5 +1,8 @@
+mod durable;
+pub(crate) use durable::{DurableCommand, audit_mutation, write_audit};
+
 use crate::{
-    ApiResult, AppState,
+    ApiErr, ApiResult, AppState,
     auth::{Actor, RequestAuth},
     db, err,
 };
@@ -65,14 +68,18 @@ fn lock(principal: &str, project: &str, path: &str, key: &str) -> String {
         format!("{principal}:{project}:POST:{path}:{key}")
     }
 }
-fn validate_key(key: &str) -> ApiResult<()> {
-    if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid_content",
-            "Invalid operation ID",
-        ));
+pub(crate) fn validate_ascii_key<'a>(
+    raw: &'a str,
+    max_len: usize,
+    err_msg: &'static str,
+) -> Result<&'a str, ApiErr> {
+    if raw.is_empty() || raw.len() > max_len || !raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid_content", err_msg));
     }
+    Ok(raw)
+}
+fn validate_key(key: &str) -> ApiResult<()> {
+    validate_ascii_key(key, 128, "Invalid operation ID")?;
     Ok(())
 }
 async fn authorize(
@@ -83,11 +90,11 @@ async fn authorize(
     p: &str,
     path: &str,
 ) -> ApiResult<()> {
-    for right in rights(p, path).unwrap_or(&["write", "promote"]) {
+    let req_rights = rights(p, path).unwrap_or(&["write", "promote"]);
+    for right in req_rights {
         crate::auth::actor(h, s, p, right)?;
-        crate::auth::authorize_transaction(tx, a, p, right).await?;
     }
-    Ok(())
+    crate::auth::authorize_transaction(tx, a, p, req_rights[0]).await
 }
 fn response(row: &sqlx::postgres::PgRow) -> Response {
     (
@@ -143,11 +150,17 @@ async fn begin_mutation_inner<'a>(
     body: &[u8],
     require_admin: bool,
 ) -> ApiResult<MutationStart<'a>> {
-    let mut tx = s.db.begin().await.map_err(db)?;
-    crate::auth::authorize_transaction(&mut tx, a, project, &a.required_right).await?;
-    if rights(project, path).is_some() {
-        authorize(&mut tx, s, a, h, project, path).await?;
+    let req_rights = rights(project, path);
+    if let Some(req_rights) = req_rights {
+        for right in req_rights {
+            crate::auth::actor(h, s, project, right)?;
+        }
     }
+    let mut tx = s.db.begin().await.map_err(db)?;
+    let tx_right = req_rights
+        .and_then(|r| r.first().copied())
+        .unwrap_or(&a.required_right);
+    crate::auth::authorize_transaction(&mut tx, a, project, tx_right).await?;
     prepare_mutation(tx, a, project, path, h, body, require_admin).await
 }
 
@@ -302,42 +315,9 @@ pub(crate) async fn finish_mutation(
     c.tx.commit().await.map_err(db)?;
     Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
-pub(crate) async fn audit_mutation(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &Actor,
-    project: &str,
-    path: &str,
-    key: &str,
-) -> ApiResult<()> {
-    write_audit(
-        tx,
-        project,
-        actor.user_id,
-        &actor.service_principal,
-        &actor.principal,
-        path,
-        key,
-    )
-    .await
-}
-
-pub(crate) async fn write_audit(
-    tx: &mut Transaction<'_, Postgres>,
-    project: &str,
-    user: Option<uuid::Uuid>,
-    service: &str,
-    principal: &str,
-    path: &str,
-    key: &str,
-) -> ApiResult<()> {
-    sqlx::query("INSERT INTO mutation_audit(project_id,actor_user_id,service_principal,principal_id,path,operation_key) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(project).bind(user).bind(service).bind(principal).bind(path).bind(key)
-        .execute(&mut **tx).await.map_err(db)?;
-    Ok(())
-}
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OperationScope {
     operation_path: Option<String>,
 }
@@ -406,16 +386,24 @@ async fn outcome(
         .and_then(|r| r.first().copied())
         .unwrap_or(if closing { "write" } else { "read" });
     let actor = if path.is_empty() {
-        ["read", "write", "promote"]
-            .into_iter()
-            .find_map(|right| crate::auth::actor(&h, &s, &p, right).ok())
-            .ok_or_else(|| {
-                err(
-                    StatusCode::FORBIDDEN,
-                    "denied",
-                    "Current authority does not allow operation recovery",
-                )
-            })?
+        let mut found = None;
+        for right in ["read", "write", "promote"] {
+            match crate::auth::actor(&h, &s, &p, right) {
+                Ok(actor) => {
+                    found = Some(actor);
+                    break;
+                }
+                Err(e) if e.0 == StatusCode::UNAUTHORIZED => return Err(e),
+                Err(_) => {}
+            }
+        }
+        found.ok_or_else(|| {
+            err(
+                StatusCode::FORBIDDEN,
+                "denied",
+                "Current authority does not allow operation recovery",
+            )
+        })?
     } else {
         crate::auth::actor(&h, &s, &p, first)?
     };
@@ -470,138 +458,6 @@ async fn outcome(
     };
     tx.commit().await.map_err(db)?;
     Ok(Json(value))
-}
-/// A durable domain command. Callers hold the domain lock and use the same
-/// transaction for the mutation and receipt, including when adopting old data.
-pub(crate) struct DurableCommand {
-    project: String,
-    scope: String,
-    principal: String,
-    key: String,
-    request: Value,
-}
-
-#[derive(sqlx::FromRow)]
-struct DurableReceipt {
-    request: Value,
-    response: Value,
-}
-
-impl DurableCommand {
-    pub(crate) fn new(
-        project: &str,
-        scope_id: uuid::Uuid,
-        operation: &str,
-        principal: &str,
-        key: impl ToString,
-        request: Value,
-    ) -> Self {
-        Self {
-            project: project.into(),
-            scope: format!("learning/{scope_id}/{operation}"),
-            principal: principal.into(),
-            key: key.to_string(),
-            request,
-        }
-    }
-
-    pub(crate) fn optional(
-        headers: &HeaderMap,
-        project: &str,
-        scope_id: uuid::Uuid,
-        operation: &str,
-        principal: &str,
-        request: Value,
-    ) -> ApiResult<Option<Self>> {
-        headers
-            .get("idempotency-key")
-            .map(|header| {
-                let key = header
-                    .to_str()
-                    .ok()
-                    .filter(|key| !key.is_empty() && key.len() <= 256)
-                    .ok_or_else(|| {
-                        err(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_content",
-                            "Invalid idempotency key",
-                        )
-                    })?;
-                Ok(Self::new(
-                    project, scope_id, operation, principal, key, request,
-                ))
-            })
-            .transpose()
-    }
-
-    pub(crate) async fn finish_optional(
-        command: Option<Self>,
-        tx: Transaction<'_, Postgres>,
-        response: Value,
-    ) -> ApiResult<Json<Value>> {
-        if let Some(command) = command {
-            return command.finish(tx, response).await;
-        }
-        tx.commit().await.map_err(db)?;
-        Ok(Json(response))
-    }
-
-    pub(crate) async fn replay(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        conflict: impl FnOnce() -> crate::ApiErr,
-    ) -> ApiResult<Option<Value>> {
-        let stored: Option<DurableReceipt> = sqlx::query_as(
-            "SELECT request,response FROM durable_commands
-             WHERE (project_id,scope,principal_id,key)=($1,$2,$3,$4)",
-        )
-        .bind(&self.project)
-        .bind(&self.scope)
-        .bind(&self.principal)
-        .bind(&self.key)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-        let Some(stored) = stored else {
-            return Ok(None);
-        };
-        if stored.request == self.request {
-            Ok(Some(stored.response))
-        } else {
-            Err(conflict())
-        }
-    }
-
-    pub(crate) async fn finish(
-        self,
-        mut tx: Transaction<'_, Postgres>,
-        response: Value,
-    ) -> ApiResult<Json<Value>> {
-        self.record(&mut tx, &response).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(Json(response))
-    }
-
-    pub(crate) async fn record(
-        self,
-        tx: &mut Transaction<'_, Postgres>,
-        response: &Value,
-    ) -> ApiResult<()> {
-        sqlx::query(
-            "INSERT INTO durable_commands(project_id,scope,principal_id,key,request,response)
-             VALUES ($1,$2,$3,$4,$5,$6)",
-        )
-        .bind(self.project)
-        .bind(self.scope)
-        .bind(self.principal)
-        .bind(self.key)
-        .bind(self.request)
-        .bind(response)
-        .execute(&mut **tx)
-        .await
-        .map_err(db)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -691,5 +547,76 @@ mod tests {
         assert!(!global(
             "/v1/workspaces/p/bundles/11111111-1111-4111-8111-111111111111/channels/drafts/releases"
         ));
+    }
+    #[tokio::test]
+    async fn outcome_returns_401_for_unauthenticated_and_403_for_wrong_workspace() {
+        use std::sync::Arc;
+        let state = AppState {
+            db: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://127.0.0.1:1/unused")
+                .unwrap(),
+            grants: Arc::new(vec![crate::Grant {
+                token: "other-token".into(),
+                principal_id: "other".into(),
+                project_id: "other-workspace".into(),
+                rights: vec!["read".into()],
+            }]),
+            access: Arc::new(
+                crate::AccessConfig::new(
+                    "https://fixture.example".into(),
+                    "fixture-login".into(),
+                    "fixture-console".into(),
+                    vec![crate::OperatorIdentity {
+                        issuer: "https://fixture.example".into(),
+                        subject: "operator".into(),
+                    }],
+                    &[],
+                )
+                .unwrap(),
+            ),
+            runtime: Arc::new(crate::RuntimeStatus::new()),
+            optimizer: None,
+            provider_key: None,
+            provider_http_hosts: Arc::from(""),
+        };
+        let unauth = outcome(
+            state.clone(),
+            "p".into(),
+            "op-1".into(),
+            OperationScope::default(),
+            RequestAuth::from_headers(HeaderMap::new()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+
+        let mut bad_token = HeaderMap::new();
+        bad_token.insert(header::AUTHORIZATION, "Bearer unknown".parse().unwrap());
+        let unauth = outcome(
+            state.clone(),
+            "p".into(),
+            "op-1".into(),
+            OperationScope::default(),
+            RequestAuth::from_headers(bad_token),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unauth.0, StatusCode::UNAUTHORIZED);
+
+        let mut wrong_ws = HeaderMap::new();
+        wrong_ws.insert(header::AUTHORIZATION, "Bearer other-token".parse().unwrap());
+        let denied = outcome(
+            state,
+            "p".into(),
+            "op-1".into(),
+            OperationScope::default(),
+            RequestAuth::from_headers(wrong_ws),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
     }
 }

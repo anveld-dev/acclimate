@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DeliveredVersion } from '../../../sdk/src/native-files.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { DeliveredVersion, VerifiedVersion } from '@anveld/acclimate-sdk';
 import { prepare } from '../../src/index.js';
 
 const verified: VerifiedVersion = {

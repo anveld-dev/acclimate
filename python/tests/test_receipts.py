@@ -213,3 +213,77 @@ print("exited", flush=True)
             self.assertTrue(live_ids.isdisjoint(_BINDINGS.keys()))
         finally:
             reporter.close()
+
+    def test_bound_reporter_isolates_nested_version_and_resolution_dicts(self):
+        client = Client()
+        client.fail = False
+        reporter = DeliveryReporter(client, "p", "i")
+        try:
+            version = {
+                "version": {"id": "v1", "digest": "sha256:" + "a" * 64},
+                "resolution": {"channel": "stable", "revision": "7", "version": {"id": "v1"}},
+                "resolvedAt": 1_700_000_000_000,
+                "stale": False,
+            }
+            bound = reporter.bind("b", version, "network")
+            version["version"]["id"] = "mutated"
+            version["resolution"]["channel"] = "canary"
+            receipt = bound.report("verified")
+            self.assertIsNotNone(receipt)
+            self.assertEqual(receipt["versionId"], "v1")
+            self.assertEqual(receipt["channel"], "stable")
+            self.assertTrue(reporter.wait(2))
+            self.assertEqual(client.events[-1]["versionId"], "v1")
+            self.assertEqual(client.events[-1]["channel"], "stable")
+        finally:
+            reporter.close()
+
+    def test_enqueue_deduplicates_ready_failed_and_active_event_ids(self):
+        entered, release = Event(), Event()
+        client = Client()
+
+        def send(workspace, connection, receipt):
+            client.events.append(receipt.copy())
+            entered.set()
+            release.wait(2)
+            if client.fail:
+                raise OSError("offline")
+
+        client.report_delivery_receipt = send
+        reporter = DeliveryReporter(client, "p", "i", max_queue=10)
+        try:
+            sample = {
+                "eventId": "dup-1",
+                "connectionId": "i",
+                "workspaceId": "p",
+                "bundleId": "b",
+                "versionId": "v",
+                "digest": "sha256:" + "a" * 64,
+                "stage": "verified",
+                "occurredAt": "2026-01-01T00:00:00Z",
+                "source": "cache",
+            }
+            self.assertTrue(reporter._enqueue(sample))
+            self.assertTrue(entered.wait(1))
+            # Duplicate while active in-flight is rejected.
+            self.assertFalse(reporter._enqueue(sample))
+            release.set()
+            self.assertTrue(reporter.wait(2))
+            # Failed event remains retained and duplicate eventId is rejected.
+            self.assertEqual(reporter.pending_count, 1)
+            self.assertFalse(reporter._enqueue(sample))
+
+            # Duplicate in _ready queue is rejected before worker processes it.
+            entered.clear()
+            release.clear()
+            first = {**sample, "eventId": "queued-1"}
+            second = {**sample, "eventId": "queued-2"}
+            self.assertTrue(reporter._enqueue(first))
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(reporter._enqueue(second))
+            self.assertFalse(reporter._enqueue(second))
+            release.set()
+            self.assertTrue(reporter.wait(2))
+        finally:
+            release.set()
+            reporter.close()

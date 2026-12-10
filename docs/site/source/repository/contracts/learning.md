@@ -6,7 +6,7 @@ A round scores its incumbent on evolve cases, proposes five samples, screens gen
 
 ## Routes and authority
 
-All paths below are relative to `/v1/workspaces/{workspaceId}/bundles/{bundleId}/learning`. Successful requests return HTTP 200. The [OpenAPI contract](openapi.json) defines each document.
+All paths below are relative to `/v1/workspaces/{workspaceId}/bundles/{bundleId}/learning`. Successful requests return HTTP 200 (HTTP 204 for `DELETE /blocked-versions/{digest}`). The [OpenAPI contract](openapi.json) defines each document.
 
 | Method and path | Caller | Response |
 | --- | --- | --- |
@@ -28,6 +28,10 @@ All paths below are relative to `/v1/workspaces/{workspaceId}/bundles/{bundleId}
 | `GET /tasks/imports/{id}` | Read | Import status, counts (`rows`, `converted`, `pending`, `setAsideCount`), `message` on failure and `setAside: [{row, source, reason}]` for signed-in sessions. Machine callers receive an empty list |
 | `POST /tasks/import` | Write | Import ID, row counts and, for console sessions, drafted cards |
 | `GET /held-out-tasks/export` | Console session with read access | All live held-out cards |
+| `GET /usage` | Reader | `{items}`: daily UTC counts (`day`, `rounds`, `rollouts`, `optimizerTokens`, `taskTokens`, `judgeTokens`) |
+| `GET /blocked-versions` | Reader | Array of `{digest, removedBy, note, createdAt, roundId, roundNumber}` |
+| `DELETE /blocked-versions/{digest}` | Workspace administrator or machine principal with `promote` | HTTP 204 (no content) |
+| `POST /rollback` | Workspace administrator or machine principal with `promote` | `LearningLoop` |
 
 New task revisions and unconverted import rows wait for an executor poll. Dispatch requires a channel head and distinct task and judge models allowed by the workspace provider. The service pins the version, models, endpoint and executor identity for each trial. Try pins the version and models when requested and the executor on dispatch.
 
@@ -87,7 +91,7 @@ The worker pins both models and the task revision. A round records its trigger a
 
 Round detail includes candidate changes, diagnosis and evolve evaluations. Matching incumbent measurements are copied into the next round and marked by `incumbentReused`. The daily `GET /usage` entries use UTC dates and report rounds, rollouts and provider-reported optimizer, task and judge token totals. The flagged task filter selects evolve tasks with judge-vote disagreement, rollout errors, or no passing candidate in two or more measured rounds since their last edit.
 
-An incomplete regression check on an adoption sets the loop alert to `{kind: "regression-check-incomplete", roundId, versionId}` and queues an administrator email. A drop in the held-out score or pass rate raises an alert with `previousScore`, `score`, `previousPassRate`, `passRate`, `flippedTasks` and `reverted`. The pass rate is the share of held-out rollouts that pass. If an adoption's pass rate drops at least 0.10 with two or more pass-to-fail flips, the service measures the parent and adoption again and restores the parent if both thresholds hold again and the channel still points at that release. Operators can request a rollback with `POST /rollback` and `{roundId, note?}`. The removed digest is blocked for future candidates. Historical decisions and memory remain append-only.
+An incomplete regression check on an adoption sets the loop alert to `{kind: "regression-check-incomplete", roundId, versionId}` and queues an administrator email. A drop in the held-out score or pass rate raises an alert with `previousScore`, `score`, `previousPassRate`, `passRate`, `flippedTasks` and `reverted`. The pass rate is the share of held-out rollouts that pass. If an adoption's pass rate drops at least 0.10 or half the parent's pass rate, whichever is smaller, with two or more pass-to-fail flips, the service measures the parent and adoption again and restores the parent if both thresholds hold again and the channel still points at that release. Operators can request a rollback with `POST /rollback` and `{roundId, note?}`. The removed digest is blocked for future candidates. Historical decisions and memory remain append-only.
 
 Rollback requires the named adoption to be at the channel head. A stale request returns 409 with code `round-not-at-head`. Rollback accepts an optional `Idempotency-Key` and clears the alert. `GET /blocked-versions` returns an array of `{digest,removedBy,note,createdAt,roundId,roundNumber}`. The round is the latest one before the block that adopted a version with that digest, or null. `DELETE /blocked-versions/{digest}` requires promote, writes an audit entry and returns 204.
 

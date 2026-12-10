@@ -29,7 +29,7 @@ try {
   });
   const turn = await thread.runStreamed(prompt, { signal });
   for await (const event of turn.events) {
-    if (event.type === 'thread.started') prepared.reportStarted();
+    if (event.type === 'turn.started') prepared.reportStarted();
   }
 } finally {
   await prepared.cleanup();
@@ -38,4 +38,4 @@ try {
 
 `prepare` returns the workspace, version ID and digest, the mapped instruction and skill paths, memory files, `reportStarted()` (a no-op returning `null` for a plain verified version) and an idempotent `cleanup()`. Start a fresh thread for each version; a running or resumed thread does not pick up a new version. Codex also reads `CODEX_HOME` (global `config.toml`, MCP servers and `AGENTS.md`); the native repository starter gives each job an isolated `CODEX_HOME` that holds only authentication.
 
-See [QUALIFICATION.md](QUALIFICATION.md) for the recorded live check and the Codex guide (Integrations section of the Acclimate docs).
+See [QUALIFICATION.md](QUALIFICATION.md) for the recorded live check and the [Codex guide](https://acclimate.anveld.dev/docs/guides/coding-agents#codex).

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { AgentOptions } from '@cursor/sdk';
 import { prepare } from '../../src/index.js';
 import { cursorLocalOptions } from '../../src/native.js';
-import type { VerifiedVersion } from '../../../sdk/src/types.js';
+import type { VerifiedVersion } from '@anveld/acclimate-sdk';
 
 const bundle: VerifiedVersion = {
   version: { id: 'v1', bundleId: 'b', parentVersionId: null, digest: 'digest', createdAt: 'now' },

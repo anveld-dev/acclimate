@@ -36,7 +36,7 @@ export type OgCard = {
   eyebrow: string;
   title: string;
   description?: string;
-  /** An optional figure under the description, set in lichen. */
+  /** An optional figure under the description, set in signal orange. */
   highlight?: string;
 };
 

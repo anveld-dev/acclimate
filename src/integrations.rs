@@ -61,6 +61,14 @@ const NOT_PERMITTED: &str = "Integration credential does not permit this operati
 const NOT_RELEASED: &str = "This version was never released on the connection's channel";
 const NEVER_RELEASED: &str =
     "This version, revision and digest were never released together on the connection's channel";
+const CREDENTIALS_SUBQUERY: &str = "(SELECT COALESCE(jsonb_agg(jsonb_build_object('id',c.id,'kind',c.kind,'createdAt',c.created_at,'revokedAt',c.revoked_at) ORDER BY c.created_at DESC),'[]'::jsonb) FROM integration_credentials c WHERE c.project_id=i.project_id AND c.integration_id=i.id) AS credentials";
+fn audit_key(h: &auth::RequestAuth) -> String {
+    h.get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| crate::commands::validate_ascii_key(v, 256, "").ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
 fn integration(r: &sqlx::postgres::PgRow) -> Value {
     json!({"id":r.get::<Uuid,_>("id"),"workspaceId":r.get::<String,_>("project_id"),"bundleId":r.get::<Uuid,_>("bundle_id"),"channel":r.get::<String,_>("channel"),"displayName":r.get::<String,_>("display_name"),"enabled":r.get::<bool,_>("enabled"),"createdAt":r.get::<DateTime<Utc>,_>("created_at"),"credentials":r.try_get::<Value,_>("credentials").unwrap_or_else(|_|json!([]))})
 }
@@ -77,13 +85,7 @@ async fn create(
     h: auth::RequestAuth,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let b: NewIntegration = serde_json::from_slice(&body).map_err(|e| {
-        err(
-            StatusCode::BAD_REQUEST,
-            "invalid_content",
-            format!("Invalid request body: {e}"),
-        )
-    })?;
+    let b: NewIntegration = crate::json_bytes(&body)?;
     if b.display_name.trim().is_empty() || b.display_name.len() > 120 {
         return Err(invalid("displayName must be 1 to 120 characters"));
     }
@@ -194,7 +196,15 @@ async fn list(
     if !(1..=100).contains(&limit) {
         return Err(invalid(LIMIT));
     }
-    let rows=sqlx::query("SELECT i.*,(SELECT COALESCE(jsonb_agg(jsonb_build_object('id',c.id,'kind',c.kind,'createdAt',c.created_at,'revokedAt',c.revoked_at) ORDER BY c.created_at DESC),'[]'::jsonb) FROM integration_credentials c WHERE c.project_id=i.project_id AND c.integration_id=i.id) AS credentials FROM integrations i WHERE project_id=$1 AND ($2::uuid IS NULL OR id<$2) ORDER BY id DESC LIMIT $3").bind(p).bind(q.cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
+    let rows = sqlx::query(&format!(
+        "SELECT i.*,{CREDENTIALS_SUBQUERY} FROM integrations i WHERE i.project_id=$1 AND ($2::uuid IS NULL OR i.id<$2) ORDER BY i.id DESC LIMIT $3"
+    ))
+    .bind(p)
+    .bind(q.cursor)
+    .bind(limit + 1)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
     let next = if rows.len() > limit as usize {
         Some(rows[limit as usize - 1].get::<Uuid, _>("id"))
     } else {
@@ -209,22 +219,30 @@ async fn revoke(
     Path((p, i)): Path<(String, Uuid)>,
     h: auth::RequestAuth,
 ) -> ApiResult<Json<Value>> {
-    let (mut tx, _) = auth::open_transaction(
+    let (mut tx, a) = auth::open_transaction(
         &s,
         &h,
         &p,
         auth::Policy::WorkspaceAdminOrMachineWritePromote,
     )
     .await?;
-    let r = sqlx::query(
-        "UPDATE integrations SET enabled=false WHERE project_id=$1 AND id=$2 RETURNING *",
-    )
-    .bind(p)
+    let r = sqlx::query(&format!(
+        "UPDATE integrations i SET enabled=false WHERE i.project_id=$1 AND i.id=$2 RETURNING i.*,{CREDENTIALS_SUBQUERY}"
+    ))
+    .bind(&p)
     .bind(i)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "Integration not found"))?;
+    crate::commands::audit_mutation(
+        &mut tx,
+        &a,
+        &p,
+        &format!("/v1/workspaces/{p}/connections/{i}/revoke"),
+        &audit_key(&h),
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     Ok(Json(integration(&r)))
 }
@@ -250,13 +268,13 @@ async fn issue(
         auth::Policy::WorkspaceAdminOrMachineWritePromote,
     )
     .await?;
-    let key = h
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| {
-            !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        })
-        .ok_or_else(|| invalid("Idempotency-Key must be 1 to 128 printable ASCII characters"))?;
+    let key = crate::commands::validate_ascii_key(
+        h.get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        128,
+        "Idempotency-Key must be 1 to 128 printable ASCII characters",
+    )?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("credential-issue:{p}:{i}:{}:{key}", a.principal))
         .execute(&mut *tx)
@@ -280,6 +298,14 @@ async fn issue(
     let secret = format!("aci_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO integration_credentials(id,project_id,integration_id,kind,secret_hash,issued_by,operation_key) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(&p).bind(i).bind(&b.kind).bind(crate::digest(secret.as_bytes())).bind(&a.principal).bind(key).execute(&mut *tx).await.map_err(db)?;
+    crate::commands::audit_mutation(
+        &mut tx,
+        &a,
+        &p,
+        &format!("/v1/workspaces/{p}/connections/{i}/credentials"),
+        key,
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     Ok(Json(json!({"id":id,"kind":b.kind,"secret":secret})))
 }
@@ -288,14 +314,14 @@ async fn revoke_credential(
     Path((p, i, c)): Path<(String, Uuid, Uuid)>,
     h: auth::RequestAuth,
 ) -> ApiResult<Json<Value>> {
-    let (mut tx, _) = auth::open_transaction(
+    let (mut tx, a) = auth::open_transaction(
         &s,
         &h,
         &p,
         auth::Policy::WorkspaceAdminOrMachineWritePromote,
     )
     .await?;
-    let n=sqlx::query("UPDATE integration_credentials SET revoked_at=COALESCE(revoked_at,now()) WHERE project_id=$1 AND integration_id=$2 AND id=$3").bind(p).bind(i).bind(c).execute(&mut *tx).await.map_err(db)?.rows_affected();
+    let n=sqlx::query("UPDATE integration_credentials SET revoked_at=COALESCE(revoked_at,now()) WHERE project_id=$1 AND integration_id=$2 AND id=$3").bind(&p).bind(i).bind(c).execute(&mut *tx).await.map_err(db)?.rows_affected();
     if n == 0 {
         return Err(err(
             StatusCode::NOT_FOUND,
@@ -303,6 +329,14 @@ async fn revoke_credential(
             "Credential not found",
         ));
     }
+    crate::commands::audit_mutation(
+        &mut tx,
+        &a,
+        &p,
+        &format!("/v1/workspaces/{p}/connections/{i}/credentials/{c}/revoke"),
+        &audit_key(&h),
+    )
+    .await?;
     tx.commit().await.map_err(db)?;
     Ok(Json(json!({"revoked":true})))
 }
@@ -311,7 +345,8 @@ async fn credential(
     h: &auth::RequestAuth,
 ) -> ApiResult<Option<sqlx::postgres::PgRow>> {
     let token = h.bearer().unwrap_or("");
-    if (s.grants.iter().any(|g| g.token == token) || s.access.console_token() == token)
+    if s.grants.iter().any(|g| auth::secret_eq(&g.token, token))
+        || auth::secret_eq(s.access.console_token(), token)
         || !token.starts_with("aci_")
     {
         return Ok(None);
@@ -339,8 +374,8 @@ pub(crate) async fn content_transaction<'a>(
         .transpose()?;
     let token = h.bearer().unwrap_or("");
     let integration_token = token.starts_with("aci_")
-        && !s.grants.iter().any(|g| g.token == token)
-        && s.access.console_token() != token;
+        && !s.grants.iter().any(|g| auth::secret_eq(&g.token, token))
+        && !auth::secret_eq(s.access.console_token(), token);
     if !integration_token && connection.is_none() {
         return auth::read_transaction(s, h, p).await;
     }
@@ -603,11 +638,15 @@ async fn receive(
     {
         return Err(denied(NEVER_RELEASED));
     }
-    // Cooperative retention is applied on each receipt operation, including dedup keys.
-    sqlx::query("DELETE FROM integration_receipts WHERE received_at<now()-interval '30 days'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+    // Expire a matching dedup key older than 30 days via the primary key; global sweep runs in background.
+    sqlx::query(
+        "DELETE FROM integration_receipts WHERE integration_id=$1 AND event_id=$2 AND received_at<now()-interval '30 days'",
+    )
+    .bind(i)
+    .bind(b.event_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
     let row=sqlx::query("INSERT INTO integration_receipts(integration_id,event_id,project_id,bundle_id,version_id,body,fingerprint) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(integration_id,event_id) DO UPDATE SET event_id=integration_receipts.event_id RETURNING body,fingerprint,received_at").bind(i).bind(b.event_id).bind(p).bind(b.bundle_id).bind(b.version_id).bind(body).bind(&fingerprint).fetch_one(&mut *tx).await.map_err(db)?;
     if row.get::<String, _>("fingerprint") != fingerprint {
         return Err(err(
@@ -638,15 +677,42 @@ async fn receipts(
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = auth::read_transaction(&s, &h, &p).await?;
-    sqlx::query("DELETE FROM integration_receipts WHERE received_at<now()-interval '30 days'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
     let limit = q.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(invalid(LIMIT));
     }
-    let rows=sqlx::query("SELECT body,received_at,event_id FROM integration_receipts WHERE project_id=$1 AND integration_id=$2 AND received_at>=now()-interval '30 days' AND ($3::uuid IS NULL OR (received_at,event_id)<(SELECT received_at,event_id FROM integration_receipts WHERE project_id=$1 AND integration_id=$2 AND event_id=$3)) ORDER BY received_at DESC,event_id DESC LIMIT $4").bind(p).bind(i).bind(q.cursor).bind(limit+1).fetch_all(&mut *tx).await.map_err(db)?;
+    let cursor: Option<(DateTime<Utc>, Uuid)> = if let Some(cursor_id) = q.cursor {
+        let row = sqlx::query_as::<_, (DateTime<Utc>, Uuid)>(
+            "SELECT received_at,event_id FROM integration_receipts \
+             WHERE project_id=$1 AND integration_id=$2 AND event_id=$3 \
+               AND received_at>=now()-interval '30 days'",
+        )
+        .bind(&p)
+        .bind(i)
+        .bind(cursor_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| invalid("Invalid or expired cursor"))?;
+        Some(row)
+    } else {
+        None
+    };
+    let (cursor_received_at, cursor_event_id) = cursor.unzip();
+    let rows = sqlx::query(
+        "SELECT body,received_at,event_id FROM integration_receipts \
+         WHERE project_id=$1 AND integration_id=$2 AND received_at>=now()-interval '30 days' \
+           AND ($3::timestamptz IS NULL OR (received_at,event_id)<($3,$4)) \
+         ORDER BY received_at DESC,event_id DESC LIMIT $5",
+    )
+    .bind(p)
+    .bind(i)
+    .bind(cursor_received_at)
+    .bind(cursor_event_id)
+    .bind(limit + 1)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
     let next = if rows.len() > limit as usize {
         Some(rows[limit as usize - 1].get::<Uuid, _>("event_id"))
     } else {

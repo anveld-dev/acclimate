@@ -42,12 +42,11 @@ npm run build:console
 npm run test:bdd
 python3 scripts/productization/rust_tests.py --pg-bin /path/to/postgresql/bin
 python3 scripts/productization/qualify.py --pg-bin /path/to/postgresql/bin
-python3 scripts/productization/hosted_authority.py --pg-bin /path/to/postgresql/bin
 ```
 
-The runners own disposable databases and credentials. Browser QA uses the real Rust service and Chrome. Hosted-authority QA checks Rust sessions, bootstrap and revocation; it does not exercise a live OIDC provider. No model call is required. Any optional live model check must use Luna.
+The runners own disposable databases and credentials. Browser QA uses the real Rust service and Chrome. No model call is required. Any optional live model check must use Luna.
 
-UI uses shadcn’s compact **Mira** style (`radix-mira` in `components.json`), Tailwind and Lucide. Registry components use the Mira style, with readable task-control overrides in the console. Desktop controls are compact; body content stays at 14px, and touch devices keep 44px button/navigation targets and 16px form text. Shared layout spacing lives in `src/styles.css` and tokens in `src/theme/tokens.css`; feature stylesheets sit beside their components in `src/components` and load from `src/routes/__root.tsx` or `src/styles.css`. Avoid global control minimums that override component sizes.
+UI uses shadcn’s compact **Mira** style (`radix-mira` in `components.json`), Tailwind and Lucide. Registry components use the Mira style, with readable task-control overrides in the console. Desktop controls are compact; body content stays at 14px, and touch devices keep 44px button/navigation targets and 16px form text. Shared layout spacing lives in `src/styles.css` and tokens in `@acclimate/brand/tokens.css` (`apps/brand/tokens.css`); feature stylesheets sit beside their components in `src/components` and load from `src/routes/__root.tsx` or `src/styles.css`. Avoid global control minimums that override component sizes.
 
 Components live in `src/components/ui`; routes and server functions live under `src/routes` and `src/server`. Only the `radix-mira` registry components the console uses are installed. Add another with the shadcn CLI when a page needs it, and keep existing customizations.
 

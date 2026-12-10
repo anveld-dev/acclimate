@@ -8,7 +8,8 @@ from .types import VerifiedVersion
 
 
 class _HasVersion(Protocol):
-    version: VerifiedVersion
+    @property
+    def version(self) -> VerifiedVersion: ...
 
 
 def extract_verified_version(source: VerifiedVersion | _HasVersion) -> VerifiedVersion:

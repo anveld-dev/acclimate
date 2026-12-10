@@ -45,6 +45,9 @@ export function useOperationRecovery(
     } catch {
       onStorageUnavailableRef.current?.();
     }
+    return () => {
+      scopeVersionRef.current += 1;
+    };
   }, [stableScope]);
 
   async function submit<T, D = undefined>(args: {

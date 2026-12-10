@@ -51,14 +51,24 @@ class CentralLearning(unittest.TestCase):
             raise unittest.SkipTest(
                 "Private PostgreSQL cluster unavailable: " + error.stderr
             ) from error
-        subprocess.run(["scripts/cargo-agent", "build", "--bin", "acclimate-service"], check=True)
-        cls.runner = build_test_image(cls.addClassCleanup, "executor/runner")
-        cls.image = build_test_image(cls.addClassCleanup,
+        service = ROOT / "target/debug/acclimate-service"
+        skip_build = os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") == "1" or (
+            "--skip-build" in sys.argv and service.is_file()
+        )
+        if not skip_build:
+            subprocess.run(["scripts/cargo-agent", "build", "--bin", "acclimate-service"], check=True)
+        executor_build = os.environ.get("ACCLIMATE_TEST_EXECUTOR_BUILD") or "combined-test"
+        cls.runner = build_test_image(
+            cls.addClassCleanup, "executor/runner", env_var="ACCLIMATE_TEST_RUNNER_IMAGE"
+        )
+        cls.image = build_test_image(
+            cls.addClassCleanup,
             "-f",
             "executor/Dockerfile",
             "--build-arg",
-            "ACCLIMATE_EXECUTOR_BUILD=combined-test",
+            f"ACCLIMATE_EXECUTOR_BUILD={executor_build}",
             ".",
+            env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE",
         )
         cls.database = cls.h.env["DATABASE_URL"]
 
@@ -174,7 +184,7 @@ class CentralLearning(unittest.TestCase):
         url = f"http://host.docker.internal:{server.server_port}/v1"
         runtime = os.environ.get("ACCLIMATE_SANDBOX_RUNTIME", "docker")
         identity = dict(
-            build="combined-test",
+            build=os.environ.get("ACCLIMATE_TEST_EXECUTOR_BUILD") or "combined-test",
             harnesses={"chat": "1"},
             sandboxRuntime=runtime,
             runnerImage=self.runner,
@@ -359,36 +369,35 @@ class CentralLearning(unittest.TestCase):
             time.sleep(0.5)
         rows = json.loads(h.sql("SELECT json_agg(l) FROM learning_rollouts l"))
         if failure:
-            self.assertTrue(any(r["status"] == "failed" and r["attempts"] == 2 for r in rows))
-            self.assertTrue(all(r["status"] in ("scored","failed","cancelled") for r in rows))
-            return
-        self.assertEqual(len(calls), 10, Counter(r["status"] for r in rows))
-        for row in rows:
-            entries = calls[row["id"]]
-            index = list(calls).index(row["id"])
-            self.assertEqual(row["attempts"], 2 if index == 0 else 1)
-            self.assertEqual(len(entries), 2 if index < 2 else 1)
-            if failure and index < 2:
-                self.assertEqual(
-                    (row["status"], row["error_code"], row["score"]),
-                    ("failed", "gateway-upstream" if index == 0 else "provider-rejected", None),
-                )
-                continue
-            # One criterion, and the middle judgment dissents: two thirds or one third.
-            self.assertEqual(row["status"], "scored")
-            self.assertAlmostEqual(row["score"], 2 / 3 if row["task_id"] == "a" else 1 / 3)
-            self.assertEqual(row["passed"], row["task_id"] == "a")
-            body, status, reply = entries[-1]
-            (log,) = row["gateway_log"]
+            failed = [r for r in rows if r["status"] == "failed" and r["attempts"] == 2]
+            self.assertEqual(len(failed), 1, rows)
+            self.assertEqual(failed[0]["error_code"], "gateway-upstream")
+            self.assertIsNone(failed[0]["score"])
+            self.assertTrue(all(r["status"] in ("scored", "failed", "cancelled") for r in rows))
             self.assertEqual(
-                (log["request"], log["status"], log["response"], log["usage"]),
-                (body, status, reply, reply["usage"]),
+                h.sql(f"SELECT status FROM learning_evaluations WHERE id='{data['evaluation']}'"),
+                "failed",
             )
-        result = h.sql(f"SELECT status FROM learning_evaluations WHERE id='{data['evaluation']}'")
-        self.assertEqual(result, "failed" if failure else "scored")
-        if not failure:
+        else:
+            self.assertEqual(len(calls), 10, Counter(r["status"] for r in rows))
+            for row in rows:
+                entries = calls[row["id"]]
+                index = list(calls).index(row["id"])
+                self.assertEqual(row["attempts"], 2 if index == 0 else 1)
+                self.assertEqual(len(entries), 2 if index < 2 else 1)
+                # One criterion, and the middle judgment dissents: two thirds or one third.
+                self.assertEqual(row["status"], "scored")
+                self.assertAlmostEqual(row["score"], 2 / 3 if row["task_id"] == "a" else 1 / 3)
+                self.assertEqual(row["passed"], row["task_id"] == "a")
+                body, status, reply = entries[-1]
+                (log,) = row["gateway_log"]
+                self.assertEqual(
+                    (log["request"], log["status"], log["response"], log["usage"]),
+                    (body, status, reply, reply["usage"]),
+                )
+            result = h.sql(f"SELECT status FROM learning_evaluations WHERE id='{data['evaluation']}'")
+            self.assertEqual(result, "scored")
             self.assertEqual(float(h.sql(f"SELECT score FROM learning_evaluations WHERE id='{data['evaluation']}'")), .5)
-        if not failure:
             for row in rows:
                 self.assertEqual(len(row["judge_log"]), 3)
                 self.assertEqual(row["tokens"]["judge"], {"input": 15, "output": 6})
@@ -666,4 +675,8 @@ class CentralLearning(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if "--skip-build" in sys.argv:
+        sys.argv.remove("--skip-build")
+        if (ROOT / "target/debug/acclimate-service").is_file():
+            os.environ["ACCLIMATE_TEST_SKIP_SERVICE_BUILD"] = "1"
     unittest.main(defaultTest="CentralLearning")

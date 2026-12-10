@@ -67,9 +67,7 @@ async fn user(db: &sqlx::PgPool, project: &str, role: Option<&str>) -> (Uuid, St
     (id, secret)
 }
 async fn fixture() -> (sqlx::PgPool, axum::Router, String) {
-    let url = common::database_url();
-    let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::migrate!("./migrations").run(&db).await.unwrap();
+    let db = common::pool().await;
     let project = format!("access-remediation-{}", Uuid::new_v4());
     sqlx::query("INSERT INTO projects(id,name) VALUES($1,$1)")
         .bind(&project)
@@ -80,6 +78,8 @@ async fn fixture() -> (sqlx::PgPool, axum::Router, String) {
         access: common::access(),
         runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
         optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
         db: db.clone(),
         grants: Arc::new(vec![Grant {
             token: "access-fixture".into(),
@@ -398,5 +398,43 @@ async fn lost_issuance_returns_only_typed_original_metadata_and_revocation_state
         .0,
         StatusCode::OK
     );
+
+    // Switched Json<T> handlers (invitations::create, workspaces::membership) return structured JSON errors.
+    let (_admin_id, sa) = user(&db, &p, Some("admin")).await;
+    let missing_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/workspaces/{p}/invitations"))
+                .header("authorization", format!("Bearer {}", common::CONSOLE_TOKEN))
+                .header("x-acclimate-session", &sa)
+                .body(Body::from(r#"{"email":"a@example.com","role":"viewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let err_json: Value =
+        serde_json::from_slice(&to_bytes(missing_ct.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(err_json["error"]["code"], "invalid_content");
+
+    let bad_membership = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/workspaces/{p}/memberships/{}", Uuid::new_v4()))
+                .header("authorization", format!("Bearer {}", common::CONSOLE_TOKEN))
+                .header("x-acclimate-session", &sa)
+                .header("content-type", "application/json")
+                .body(Body::from("{bad-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_membership.status(), StatusCode::BAD_REQUEST);
+    let err_json: Value =
+        serde_json::from_slice(&to_bytes(bad_membership.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(err_json["error"]["code"], "invalid_content");
     db.close().await;
 }

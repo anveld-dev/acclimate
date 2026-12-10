@@ -5,14 +5,28 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
+from typing import Any, Self, cast
 from uuid import uuid4
 
-from .client import AcclimateClient, _default_cache_dir, _token_scope
+from .client import AcclimateClient, HttpTransport, _default_cache_dir, _token_scope
 from .delivery import (
-    PreparedDelivery, _instructions, _stage_delivery, resolve_and_cache, system_prompt, validate_payload,
+    PreparedDelivery,
+    _instructions,
+    _resolve_and_cache_with_binding,
+    _stage_delivery,
+    system_prompt,
+    validate_payload,
 )
 from .errors import UsageError
-from .types import BundlePayload, ReleaseResult, VerifiedVersion
+from .receipts import BoundDeliveryReporter, DeliveryReporter, lookup_delivery_binding
+from .types import (
+    BundlePayload,
+    DeliveryReceiptRequest,
+    OfflinePolicy,
+    ReleaseResult,
+    VerifiedVersion,
+)
 
 
 def payload_digest(payload: BundlePayload) -> str:
@@ -65,20 +79,48 @@ def _setting(value: str | None, name: str) -> str:
 
 class Acclimate:
     def __init__(
-        self, url: str | None = None, workspace: str | None = None, token: str | None = None,
-        *, cache_dir: str | Path | None = None,
+        self,
+        url: str | None = None,
+        workspace: str | None = None,
+        token: str | None = None,
+        *,
+        cache_dir: str | Path | None = None,
+        scope: str | None = None,
+        connection_id: str | None = None,
+        transport: HttpTransport | None = None,
     ):
         url = _setting(url, "ACCLIMATE_URL")
         workspace = _setting(workspace, "ACCLIMATE_WORKSPACE")
         token = _setting(token, "ACCLIMATE_TOKEN")
-        self.client = AcclimateClient(url, token, _token_scope(token))
+        resolved_scope = (
+            scope if scope is not None else (None if connection_id is not None else _token_scope(token))
+        )
+        self.client = AcclimateClient(
+            url,
+            token,
+            resolved_scope,
+            connection_id=connection_id,
+            transport=transport,
+        )
         self.workspace = workspace
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
 
     @classmethod
-    def from_env(cls, *, cache_dir: str | Path | None = None) -> "Acclimate":
+    def from_env(
+        cls,
+        *,
+        cache_dir: str | Path | None = None,
+        scope: str | None = None,
+        connection_id: str | None = None,
+        transport: HttpTransport | None = None,
+    ) -> "Acclimate":
         """Read ACCLIMATE_URL, ACCLIMATE_WORKSPACE and ACCLIMATE_TOKEN."""
-        return cls(cache_dir=cache_dir)
+        return cls(
+            cache_dir=cache_dir,
+            scope=scope,
+            connection_id=connection_id,
+            transport=transport,
+        )
 
     def _bundle_id(self, name: str) -> str:
         return find_bundle_id(self.client, self.workspace, name)
@@ -116,30 +158,57 @@ class Acclimate:
         _reason(reason)
         bundle_id = self._bundle_id(bundle)
         items = self.client.list_releases(self.workspace, bundle_id, channel, limit=1)["items"]
-        if not items or not items[0]["previousVersionId"]:
+        if not items:
             raise UsageError("The channel has no earlier version to roll back to.", "channel")
         latest = items[0]
+        previous_version_id = latest["previousVersionId"]
+        if not previous_version_id:
+            raise UsageError("The channel has no earlier version to roll back to.", "channel")
         release = self.client.create_release(
             self.workspace, bundle_id, channel,
-            {"versionId": latest["previousVersionId"], "expectedRevision": latest["revision"],
+            {"versionId": previous_version_id, "expectedRevision": latest["revision"],
              "unevaluatedReason": reason},
             str(uuid4()),
         )
         return {"bundleId": bundle_id, "channel": channel, "revision": release["revision"],
                 "version": release["version"], "changed": True}
 
-    def job(self, bundle: str, *, channel: str = "stable") -> "Job":
-        """Pin a verified channel version for one production job."""
+    def job(
+        self,
+        bundle: str,
+        *,
+        channel: str | None = None,
+        version_id: str | None = None,
+        reporter: DeliveryReporter | None = None,
+        offline: OfflinePolicy | None = None,
+        max_cache_bytes: int = 20 * 1024 * 1024,
+    ) -> "Job":
+        """Pin a verified channel version or exact version for one production job."""
+        if channel is not None and version_id is not None:
+            raise UsageError("Select exactly one channel or version_id", "selection")
+        selected_channel = "stable" if channel is None and version_id is None else channel
         bundle_id = self._bundle_id(bundle)
-        version = resolve_and_cache(
-            self.client, self.workspace, bundle_id, channel=channel, cache_dir=str(self.cache_dir)
+        version, bound = _resolve_and_cache_with_binding(
+            self.client,
+            self.workspace,
+            bundle_id,
+            channel=selected_channel,
+            version_id=version_id,
+            cache_dir=str(self.cache_dir),
+            offline=offline,
+            max_cache_bytes=max_cache_bytes,
+            reporter=reporter,
         )
-        return Job(version)
+        return Job(version, binding=bound)
 
 
 class Job:
-    def __init__(self, version: VerifiedVersion):
+    def __init__(self, version: VerifiedVersion, *, binding: Any = None):
+        self._binding = binding if binding is not None else lookup_delivery_binding(version)
         self._version = deepcopy(version)
+        self._started = False
+        self._started_receipt: DeliveryReceiptRequest | None = None
+        self._start_lock = threading.Lock()
 
     @property
     def version(self) -> VerifiedVersion:
@@ -155,6 +224,37 @@ class Job:
         """The full bundle rendered as the system prompt the learning loop scores."""
         return system_prompt(self._version["payload"])
 
+    def report_started(self) -> DeliveryReceiptRequest | None:
+        """Queue this job's start once and return a copy of its exact audit receipt."""
+        binding = self._binding
+        if binding is None:
+            return None
+        if isinstance(binding, BoundDeliveryReporter):
+            return binding.report_started_once()
+        with self._start_lock:
+            if not self._started:
+                self._started = True
+                try:
+                    receipt = binding.report_started()
+                    if isinstance(receipt, dict):
+                        self._started_receipt = cast(DeliveryReceiptRequest, dict(receipt))
+                except Exception:
+                    pass
+            return (
+                cast(DeliveryReceiptRequest, dict(self._started_receipt))
+                if self._started_receipt is not None
+                else None
+            )
+
+    def cleanup(self) -> None:
+        return None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.cleanup()
+
     def prepare(self, destination: str | Path | None = None) -> PreparedDelivery:
         """Stage the pinned payload using the SDK's delivery context manager."""
-        return _stage_delivery(self.version, destination)
+        return _stage_delivery(self.version, destination, binding=self._binding)

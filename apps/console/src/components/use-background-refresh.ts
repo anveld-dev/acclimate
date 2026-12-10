@@ -17,43 +17,58 @@ export function useBackgroundRefresh(
 ) {
   const latest = useRef(refresh);
   latest.current = refresh;
+  const allowButtonFocusRef = useRef(allowButtonFocus);
+  allowButtonFocusRef.current = allowButtonFocus;
+  const allowScrollRef = useRef(allowScroll);
+  allowScrollRef.current = allowScroll;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
   const running = useRef(false);
+  const runRefreshRef = useRef<() => Promise<void>>(undefined);
+  runRefreshRef.current = async () => {
+    if (
+      !enabledRef.current ||
+      running.current ||
+      document.hidden ||
+      (!allowScrollRef.current && window.scrollY > 0)
+    )
+      return;
+    if (
+      document.querySelector(
+        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+      )
+    )
+      return;
+    if (
+      document.activeElement?.closest(
+        `input, textarea, select, ${allowButtonFocusRef.current ? '' : 'button,'} [contenteditable="true"], [role="combobox"]`,
+      )
+    )
+      return;
+    running.current = true;
+    try {
+      await latest.current();
+    } catch {
+      // Keep the current screen; the next interval or focus retries the read.
+    } finally {
+      running.current = false;
+    }
+  };
+
   useEffect(() => {
     if (!enabled) return;
-    let active = true;
-    async function update() {
-      if (!active || running.current || document.hidden || (!allowScroll && window.scrollY > 0))
-        return;
-      if (
-        document.querySelector(
-          '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
-        )
-      )
-        return;
-      if (
-        document.activeElement?.closest(
-          `input, textarea, select, ${allowButtonFocus ? '' : 'button,'} [contenteditable="true"], [role="combobox"]`,
-        )
-      )
-        return;
-      running.current = true;
-      try {
-        await latest.current();
-      } catch {
-        // Keep the current screen; the next interval or focus retries the read.
-      } finally {
-        running.current = false;
-      }
-    }
-    const timer = setInterval(() => void update(), interval);
-    const onFocus = () => void update();
+    const onFocus = () => void runRefreshRef.current?.();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
-      active = false;
-      clearInterval(timer);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [enabled, interval, allowButtonFocus, allowScroll]);
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setInterval(() => void runRefreshRef.current?.(), interval);
+    return () => clearInterval(timer);
+  }, [enabled, interval]);
 }

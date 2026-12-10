@@ -1,5 +1,5 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
-import { prepareNativeFiles, type NativeInput } from '../../sdk/src/native-files.js';
+import type { DeliveryReceiptRequest } from '@anveld/acclimate-sdk';
+import { prepareNativeFiles, type NativeInput } from '@anveld/acclimate-sdk/native-files';
 
 export interface PreparedCursorVersion {
   cwd: string;

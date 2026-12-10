@@ -1,12 +1,10 @@
 """Real isolated console/browser fixture; all assertions live in readable step files."""
-import subprocess
 import time
-import ssl
-from urllib.request import urlopen
 from urllib.parse import quote, urlencode
 from playwright.sync_api import Error as PlaywrightError, sync_playwright, expect
 from scripts.productization.qualify import ROOT, port
 from scripts.testing.identity import TLSProxy
+from scripts.testing.runtime import ConsoleProcess
 
 
 def goto(page, url):
@@ -37,7 +35,6 @@ class BrowserFixture:
         self.identity.register_client(self.origin)
         self.ca_path = world.h.dir / ('console-ca-' + str(self.console_port) + '.pem')
         self.ca_path.write_bytes(self.identity.ca_path.read_bytes() + self.proxy.ca_path.read_bytes())
-        self.log = open(world.h.dir / ('console-' + str(self.console_port) + '.log'), 'w+')
         env = {key: value for key,value in world.h.env.items() if not key.startswith('CONSOLE_')}
         env.update(PORT=str(self.console_port),HOST='127.0.0.1',CONSOLE_SERVICE_URL=getattr(world,"console_service_base",world.h.base),
                    CONSOLE_SERVICE_TOKEN=world.console_token, CONSOLE_LOGIN_TOKEN=world.login_token,
@@ -47,24 +44,27 @@ class BrowserFixture:
                    NODE_EXTRA_CA_CERTS=str(self.ca_path),CONSOLE_WORKSPACE=world.h.project,CONSOLE_ALLOW_EDITS='true')
         self.env = env
         dev = getattr(world, 'dev_console', False)
-        command = (['node', str(ROOT/'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1',
-                    '--port', str(self.console_port), '--strictPort'] if dev
-                   else ['node','.output/server/index.mjs'])
-        self.process = subprocess.Popen(command,cwd=ROOT/'apps/console',env=env,stdout=self.log,stderr=self.log)
+        self.console = None
         try:
-            for _ in range(150):
-                try:
-                    urlopen(self.base,timeout=1,context=ssl.create_default_context(cafile=str(self.ca_path)))
-                    break
-                except OSError:
-                    if self.process.poll() is not None:
-                        self.log.seek(0)
-                        raise AssertionError('Console stopped before readiness; inspect private console fixture log.')
-                    time.sleep(.1)
+            self.console = ConsoleProcess(
+                ROOT,
+                env,
+                self.base,
+                runtime='vite' if dev else 'built',
+                port=self.console_port,
+                log_path=world.h.dir / ('console-' + str(self.console_port) + '.log'),
+                ca=self.ca_path,
+                timeout=30,
+                stop_timeout=15,
+            ).start()
+            if callable(getattr(world, 'acquire_browser', None)):
+                self._owns_browser = False
+                self.playwright = None
+                self.browser = world.acquire_browser()
             else:
-                raise AssertionError('Console startup timed out')
-            self.playwright = sync_playwright().start()
-            self.browser = self.playwright.chromium.launch(headless=True)
+                self._owns_browser = True
+                self.playwright = sync_playwright().start()
+                self.browser = self.playwright.chromium.launch(headless=True)
             self.context = self.browser.new_context(ignore_https_errors=True,viewport={'width':1440,'height':1000},accept_downloads=True,permissions=['clipboard-read','clipboard-write'])
             self.trace_enabled = not getattr(world, 'sensitive_fixture', False)
             if self.trace_enabled:
@@ -139,8 +139,15 @@ class BrowserFixture:
 
     def restart_browser(self):
         state=self.context.storage_state()
-        self.browser.close()
-        self.browser=self.playwright.chromium.launch(headless=True)
+        self.context.close()
+        if getattr(self, '_owns_browser', True):
+            self.browser.close()
+            self.browser=self.playwright.chromium.launch(headless=True)
+        else:
+            if getattr(self.world, '_browser', None) is self.browser:
+                self.world._browser = None
+            self.browser.close()
+            self.browser = self.world.acquire_browser()
         self.context=self.browser.new_context(ignore_https_errors=True,storage_state=state,viewport={'width':1440,'height':1000},accept_downloads=True,permissions=['clipboard-read','clipboard-write'])
         if self.trace_enabled:
             self.context.tracing.start(screenshots=True, snapshots=True, sources=True)
@@ -148,25 +155,31 @@ class BrowserFixture:
 
     def close(self):
         try:
-            browser=getattr(self,'browser',None)
-            if browser: browser.close()
+            context = getattr(self, 'context', None)
+            self.context = None
+            if context:
+                context.close()
         finally:
             try:
-                driver=getattr(self,'playwright',None)
-                if driver: driver.stop()
+                if getattr(self, '_owns_browser', False):
+                    browser = getattr(self, 'browser', None)
+                    self.browser = None
+                    if browser:
+                        browser.close()
             finally:
                 try:
-                    process=getattr(self,'process',None)
-                    if process and process.poll() is None:
-                        process.terminate()
-                        try: process.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait(timeout=5)
+                    if getattr(self, '_owns_browser', False):
+                        driver = getattr(self, 'playwright', None)
+                        self.playwright = None
+                        if driver:
+                            driver.stop()
                 finally:
                     try:
-                        log=getattr(self,'log',None)
-                        if log: log.close()
+                        console = getattr(self, 'console', None)
+                        self.console = None
+                        if console:
+                            console.close()
                     finally:
-                        proxy=getattr(self,'proxy',None)
-                        if proxy: proxy.close()
+                        proxy = getattr(self, 'proxy', None)
+                        if proxy:
+                            proxy.close()

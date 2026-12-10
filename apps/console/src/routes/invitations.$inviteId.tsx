@@ -5,16 +5,19 @@ import { Button } from '../components/ui/button';
 import { PageTitle } from '../components/shared';
 
 export const Route = createFileRoute('/invitations/$inviteId')({
-  loader: ({ params }) => runInvitationCommand({ data: { kind: 'preview', id: params.inviteId } }),
+  loader: async ({ params }) => ({
+    result: await runInvitationCommand({ data: { kind: 'preview', id: params.inviteId } }),
+    loadedAt: Date.now(),
+  }),
   component: JoinWorkspace,
 });
 function JoinWorkspace() {
-  const result = Route.useLoaderData();
+  const { result, loadedAt } = Route.useLoaderData();
   const { inviteId } = Route.useParams();
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const invitation = result.ok ? result.invitation : undefined;
-  const active = invitation?.status === 'pending' && Date.parse(invitation.expiresAt) > Date.now();
+  const active = invitation?.status === 'pending' && Date.parse(invitation.expiresAt) > loadedAt;
   const closed =
     invitation?.status === 'accepted'
       ? 'This invitation has already been accepted.'

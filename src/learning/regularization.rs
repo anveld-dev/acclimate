@@ -1,10 +1,10 @@
 use super::{
     evaluations::{Report, case_passes},
-    optimizer::context::{HistoryRound, lineage_rounds},
+    optimizer::context::HistoryRound,
 };
 use crate::{BundleFile, proposal_edits::file_kind_for_path};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 /// Relative task-token increase allowed at zero score gain (RRSI beta_0).
@@ -31,7 +31,7 @@ pub(super) struct Admissibility {
     pub guardrail_reason: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub(super) struct LineageRound {
     pub parent_version_id: Uuid,
     pub adopted_version_id: Option<Uuid>,
@@ -249,6 +249,70 @@ fn candidate_kinds(
     kinds
 }
 
+struct LineageBestTracker<'a> {
+    best: HashMap<(i64, String, &'a str, Uuid, i64), f64>,
+}
+
+impl<'a> LineageBestTracker<'a> {
+    fn new() -> Self {
+        Self {
+            best: HashMap::new(),
+        }
+    }
+
+    fn step(&mut self, round: &'a HistoryRound) -> Option<f64> {
+        let inc_score = round.incumbent.as_ref().and_then(|e| e.score);
+        let key = (
+            round.evolve_revision,
+            round
+                .runtime
+                .as_ref()
+                .map_or_else(String::new, Value::to_string),
+            round.channel.as_str(),
+            round.parent_version_id,
+            round.channel_revision,
+        );
+        let round_best =
+            inc_score.map(|is| self.best.get(&key).copied().map_or(is, |prev| is.max(prev)));
+        if let Some(is) = inc_score {
+            self.best
+                .entry(key.clone())
+                .and_modify(|best| *best = best.max(is))
+                .or_insert(is);
+        }
+        if round.decision.as_deref() == Some("adopted")
+            && !round.reverted
+            && let Some(adopted_version_id) = round.adopted_version_id
+        {
+            let adopted_score = round.adopted_sample.and_then(|sample| {
+                round
+                    .candidates
+                    .iter()
+                    .find(|c| c.sample == sample)
+                    .and_then(|c| c.evolve.as_ref())
+                    .and_then(|e| e.score)
+            });
+            let lineage_best = [self.best.get(&key).copied(), adopted_score]
+                .into_iter()
+                .flatten()
+                .reduce(f64::max);
+            let adopted_key = (
+                key.0,
+                key.1,
+                key.2,
+                adopted_version_id,
+                round.channel_revision + 1,
+            );
+            if let Some(best) = lineage_best {
+                self.best.insert(adopted_key, best);
+            } else {
+                self.best.remove(&adopted_key);
+            }
+        }
+        round_best
+    }
+}
+
 /// Compute RRSI-inspired search regularization signals from typed same-setting history, lineage
 /// baseline and current incumbent evaluation.
 pub(super) fn compute_signals(
@@ -293,6 +357,7 @@ pub(super) fn compute_signals(
     let mut adopted_rounds_by_kind: BTreeMap<&'static str, Vec<i64>> = BTreeMap::new();
     let mut recent_yield_by_kind: BTreeMap<&'static str, f64> = BTreeMap::new();
     let mut rejected: Vec<Value> = Vec::new();
+    let mut lineage_dp = LineageBestTracker::new();
 
     for (idx, round) in rounds.iter().enumerate() {
         let round_num = i64::from(round.number);
@@ -303,20 +368,7 @@ pub(super) fn compute_signals(
         let round_reason = round.reason.as_deref();
         // The schema pairs adopted_sample with decision='adopted' and the selection's sample.
         let adopted_sample = round.adopted_sample.map(i64::from);
-        let round_best = inc_score.map(|is| {
-            let prefix_lineage = lineage_rounds(
-                &rounds[..idx],
-                round.evolve_revision,
-                &round.runtime,
-                &round.channel,
-            );
-            retained_best_score(
-                &prefix_lineage,
-                round.parent_version_id,
-                round.channel_revision,
-                is,
-            )
-        });
+        let round_best = lineage_dp.step(round);
 
         for cand in &round.candidates {
             let sample = i64::from(cand.sample);
@@ -765,5 +817,273 @@ mod tests {
             "token-cost-exceeded"
         );
         assert_eq!(signals.rejected_directions[3]["status"], "screened_out");
+    }
+
+    #[test]
+    fn dp_lineage_tracker_matches_retained_best_score_across_chains_reverts_keeps_and_rereleases() {
+        use crate::learning::optimizer::context::lineage_rounds;
+
+        let v0 = Uuid::from_u128(1);
+        let v1 = Uuid::from_u128(2);
+        let v2 = Uuid::from_u128(3);
+        let v3 = Uuid::from_u128(4);
+        let rt_a = Some(json!({"taskModel": "a", "judgeModel": "j"}));
+        let rt_b = Some(json!({"taskModel": "b", "judgeModel": "j"}));
+        let eval = |score: Option<f64>| HistoryEvaluation {
+            score,
+            mean_task_tokens: Some(1000.0),
+            noise_band: 0.0,
+            summary: json!({"cases": [], "score": score}),
+        };
+        let cand = |sample: i16, score: Option<f64>| HistoryCandidate {
+            sample,
+            status: "evaluated".into(),
+            drop_reason: None,
+            rationale: Some("r".into()),
+            diagnosis: None,
+            changes: Some(
+                json!({"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "x"}]}),
+            ),
+            screen: None,
+            evolve: Some(eval(score)),
+        };
+        #[allow(clippy::too_many_arguments)]
+        let round = |number,
+                     channel: &str,
+                     rev: i64,
+                     evolve_rev: i64,
+                     runtime: Option<Value>,
+                     parent: Uuid,
+                     decision: Option<&str>,
+                     adopted: Option<Uuid>,
+                     reverted: bool,
+                     inc: Option<f64>,
+                     cand_score: Option<f64>| HistoryRound {
+            number,
+            state: "completed".into(),
+            decision: decision.map(str::to_owned),
+            reason: None,
+            parent_version_id: parent,
+            adopted_version_id: adopted,
+            adopted_sample: adopted.map(|_| 1),
+            channel: channel.to_owned(),
+            channel_revision: rev,
+            reverted,
+            setting: json!({}),
+            evolve_revision: evolve_rev,
+            runtime,
+            optimizer_model: None,
+            optimizer_reasoning_effort: None,
+            selection: None,
+            incumbent: inc.map(|s| eval(Some(s))),
+            candidates: vec![cand(1, cand_score)],
+        };
+
+        let rounds = vec![
+            // 1: keep at (v0, rev 1)
+            round(
+                1,
+                "stable",
+                1,
+                1,
+                rt_a.clone(),
+                v0,
+                Some("kept"),
+                None,
+                false,
+                Some(0.55),
+                Some(0.40),
+            ),
+            // 2: adopt v0 -> v1 at rev 1->2 (0.85)
+            round(
+                2,
+                "stable",
+                1,
+                1,
+                rt_a.clone(),
+                v0,
+                Some("adopted"),
+                Some(v1),
+                false,
+                Some(0.50),
+                Some(0.85),
+            ),
+            // 3: keep at (v1, rev 2), noisy incumbent 0.70 (must retain 0.85)
+            round(
+                3,
+                "stable",
+                2,
+                1,
+                rt_a.clone(),
+                v1,
+                Some("kept"),
+                None,
+                false,
+                Some(0.70),
+                Some(0.80),
+            ),
+            // 4: adopt v1 -> v2 at rev 2->3, then reverted (0.95 must NOT stick after revert)
+            round(
+                4,
+                "stable",
+                2,
+                1,
+                rt_a.clone(),
+                v1,
+                Some("adopted"),
+                Some(v2),
+                true,
+                Some(0.72),
+                Some(0.95),
+            ),
+            // 5: after revert back to v1 at rev 4 (new rev 4 ignores reverted round 4 and earlier rev 2)
+            round(
+                5,
+                "stable",
+                4,
+                1,
+                rt_a.clone(),
+                v1,
+                Some("kept"),
+                None,
+                false,
+                Some(0.60),
+                Some(0.75),
+            ),
+            // 6: adopt v1 -> v2 at rev 4->5 (0.78)
+            round(
+                6,
+                "stable",
+                4,
+                1,
+                rt_a.clone(),
+                v1,
+                Some("adopted"),
+                Some(v2),
+                false,
+                Some(0.60),
+                Some(0.78),
+            ),
+            // 7: different channel ("beta") at (v2, rev 5) stays isolated
+            round(
+                7,
+                "beta",
+                5,
+                1,
+                rt_a.clone(),
+                v2,
+                Some("kept"),
+                None,
+                false,
+                Some(0.40),
+                Some(0.45),
+            ),
+            // 8: different runtime at (v2, rev 5) stays isolated
+            round(
+                8,
+                "stable",
+                5,
+                1,
+                rt_b,
+                v2,
+                Some("kept"),
+                None,
+                false,
+                Some(0.30),
+                Some(0.35),
+            ),
+            // 9: different evolve_revision stays isolated
+            round(
+                9,
+                "stable",
+                5,
+                2,
+                rt_a.clone(),
+                v2,
+                Some("kept"),
+                None,
+                false,
+                Some(0.20),
+                Some(0.25),
+            ),
+            // 10: manual re-release of v1 at rev 6 must NOT resurrect rev 2's 0.85
+            round(
+                10,
+                "stable",
+                6,
+                1,
+                rt_a.clone(),
+                v1,
+                Some("kept"),
+                None,
+                false,
+                Some(0.50),
+                Some(0.82),
+            ),
+            // 11: adopt v2 -> v3 on unbroken rev 5->6 (wait, rev 5 branch) with None incumbent on adopt
+            round(
+                11,
+                "stable",
+                5,
+                1,
+                rt_a.clone(),
+                v2,
+                Some("adopted"),
+                Some(v3),
+                false,
+                None,
+                Some(0.81),
+            ),
+            // 12: continuation on (v3, rev 6) picks up 0.81 (not rev 2's 0.85)
+            round(
+                12,
+                "stable",
+                6,
+                1,
+                rt_a,
+                v3,
+                Some("kept"),
+                None,
+                false,
+                Some(0.65),
+                Some(0.80),
+            ),
+        ];
+
+        let mut tracker = LineageBestTracker::new();
+        for (idx, r) in rounds.iter().enumerate() {
+            let dp_best = tracker.step(r);
+            let ref_best = r.incumbent.as_ref().and_then(|e| e.score).map(|is| {
+                let prefix =
+                    lineage_rounds(&rounds[..idx], r.evolve_revision, &r.runtime, &r.channel);
+                retained_best_score(&prefix, r.parent_version_id, r.channel_revision, is)
+            });
+            assert_eq!(dp_best, ref_best, "round {} mismatch", r.number);
+        }
+
+        // Verify compute_signals uses the same retained best scores to flag below-noise-floor.
+        let report = report_from(&[("a", &[1.0; 5])]);
+        let signals = compute_signals(&rounds, &[], 1, 0.65, 0.81, &report, Some(1000.0));
+        // Round 3 has incumbent 0.70, retained best 0.85, cand 0.80 -> below-noise-floor.
+        let r3 = signals
+            .rejected_directions
+            .iter()
+            .find(|d| d["round"] == 3)
+            .unwrap();
+        assert_eq!(r3["reason"], "below-noise-floor");
+        // Round 10 re-release of v1 at rev 6 has incumbent 0.50, retained best 0.50, cand 0.82 -> admissible!
+        let r10 = signals
+            .rejected_directions
+            .iter()
+            .find(|d| d["round"] == 10)
+            .unwrap();
+        assert_eq!(r10["reason"], Value::Null);
+        // Round 12 on (v3, rev 6) has incumbent 0.65, retained best 0.81, cand 0.80 -> below-noise-floor.
+        let r12 = signals
+            .rejected_directions
+            .iter()
+            .find(|d| d["round"] == 12)
+            .unwrap();
+        assert_eq!(r12["reason"], "below-noise-floor");
     }
 }

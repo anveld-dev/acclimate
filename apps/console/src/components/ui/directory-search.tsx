@@ -1,6 +1,7 @@
 import { Search, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { cn } from 'cn';
+import { useHydrated } from '../use-hydrated';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from './input-group';
 import { Label } from './label';
 
@@ -18,12 +19,11 @@ export function DirectorySearch({
   id, label, placeholder, value, onValueChange, disabled, className,
 }: DirectorySearchProps) {
   const input = useRef<HTMLInputElement>(null);
-  const [ready, setReady] = useState(false);
-  useEffect(() => setReady(true), []);
+  const ready = useHydrated();
   return (
     <InputGroup className={cn('h-9 pointer-coarse:h-11', className)}>
       <Label className="sr-only" htmlFor={id}>{label}</Label>
-      <InputGroupAddon aria-hidden="true"><Search /></InputGroupAddon>
+      <InputGroupAddon aria-hidden="true"><Search aria-hidden="true" /></InputGroupAddon>
       <InputGroupInput
         ref={input}
         id={id}

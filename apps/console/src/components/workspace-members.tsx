@@ -1,10 +1,14 @@
-import { ReceiptTime } from './receipt-time';
 import { ListToolbar } from './list-toolbar';
 import { StatusBadge } from './status-badge';
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
-import { ChevronDown, MailOpen, MoreHorizontal, UserRoundPlus, ShieldCheck } from 'lucide-react';
+import { ChevronDown, MoreHorizontal, UserRoundPlus, ShieldCheck } from 'lucide-react';
 import { PageTitle } from './shared';
+import { isUuid } from '../lib/identifiers';
+import { shortId } from '../lib/format';
+import { WorkspaceInvitationsPanel } from './workspace-invitations-panel';
+
+export { WorkspaceInvitationsPanel };
 import { Panel } from './panel';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { Button } from './ui/button';
@@ -254,25 +258,28 @@ export function WorkspaceMembers({
         scope === currentProject.current &&
         version === generation.current &&
         epoch === readEpoch.current;
+      const [memberOutcome, inviteOutcome] = await Promise.allSettled([
+        readMemberWindow(scope),
+        runInvitationCommand({ data: { kind: 'list', workspaceId: scope } }),
+      ]);
+      if (!current()) return;
       let accessLost = false;
-      await Promise.allSettled([
-        readMemberWindow(scope).then(async (next) => {
-          if (!current()) return;
-          if (!next.ok) {
-            // Outages retain rows. Denied access clears them independently of invitations.
-            if (next.denied) {
-              accessLost = true;
-              setAccess(next);
-              setInvitations([]);
-              await router.invalidate();
-            }
-            return;
-          }
-          if (next.identity.userId !== feedbackScope.current.identityId) {
+      if (memberOutcome.status === 'fulfilled') {
+        const next = memberOutcome.value;
+        if (!next.ok) {
+          // Outages retain rows. Denied access clears them independently of invitations.
+          if (next.denied) {
             accessLost = true;
+            setAccess(next);
+            setInvitations([]);
+            setMailAvailable(undefined);
+            setInvitationError('');
             await router.invalidate();
-            return;
           }
+        } else if (next.identity.userId !== feedbackScope.current.identityId) {
+          accessLost = true;
+          await router.invalidate();
+        } else {
           setAccess(next);
           if (!next.projects.some((project) => project.id === scope && project.role === 'admin')) {
             accessLost = true;
@@ -281,28 +288,26 @@ export function WorkspaceMembers({
             setInvitationError('');
             await router.invalidate();
           }
-        }),
-        runInvitationCommand({ data: { kind: 'list', workspaceId: scope } })
-          .then((invites) => {
-            if (!current() || accessLost) return;
-            if (invites.ok) {
-              setInvitations(invites.items ?? []);
-              setMailAvailable(invites.available === true);
-              setInvitationError('');
-              setMessage((value) => (value === INVITATION_QUEUED ? '' : value));
-            } else {
-              setInvitationError(
-                'Could not refresh invitations. Showing the last known list; retrying automatically.',
-              );
-            }
-          })
-          .catch(() => {
-            if (current() && !accessLost)
-              setInvitationError(
-                'Could not refresh invitations. Showing the last known list; retrying automatically.',
-              );
-          }),
-      ]);
+        }
+      }
+      if (accessLost || !current()) return;
+      if (inviteOutcome.status === 'fulfilled') {
+        const invites = inviteOutcome.value;
+        if (invites.ok) {
+          setInvitations(invites.items ?? []);
+          setMailAvailable(invites.available === true);
+          setInvitationError('');
+          setMessage((value) => (value === INVITATION_QUEUED ? '' : value));
+        } else {
+          setInvitationError(
+            'Could not refresh invitations. Showing the last known list; retrying automatically.',
+          );
+        }
+      } else {
+        setInvitationError(
+          'Could not refresh invitations. Showing the last known list; retrying automatically.',
+        );
+      }
     },
     {
       enabled: Boolean(allowed) && !pending,
@@ -686,15 +691,7 @@ export function WorkspaceMembers({
         open={Boolean(identityMember)}
         onOpenChange={(open) => !open && setIdentityMember(undefined)}
       >
-        <DialogContent
-          onCloseAutoFocus={(event) => {
-            const trigger = identityTrigger.current;
-            if (trigger) {
-              event.preventDefault();
-              trigger.focus();
-            }
-          }}
-        >
+        <DialogContent returnFocusRef={identityTrigger}>
           <DialogHeader>
             <DialogTitle>Identity details</DialogTitle>
             {identityMember && <DialogDescription>{memberName(identityMember)}</DialogDescription>}
@@ -719,124 +716,16 @@ export function WorkspaceMembers({
           )}
         </DialogContent>
       </Dialog>
-      {allowed && invitationError && <p role="alert">{invitationError}</p>}
       {allowed && (
-        <Panel
-          className="members-invitations"
-          title={
-            <>
-              Pending invitations
-              {mailAvailable !== undefined && !invitationError && (
-                <span className="settings-count">{invitations.length}</span>
-              )}
-            </>
-          }
-          description="People invited by email who have not joined yet."
-          flush
-        >
-          {mailAvailable !== undefined && !invitationError && invitations.length === 0 && (
-            <div className="settings-empty">
-              <MailOpen aria-hidden="true" />
-              <p>No pending invitations.</p>
-            </div>
-          )}
-          {invitations.length > 0 && (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Email</TableHead>
-                  <TableHead>Role</TableHead>
-                  <TableHead>Delivery</TableHead>
-                  <TableHead>
-                    <span className="sr-only">Invitation actions</span>
-                  </TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {invitations.map((invitation) => (
-                  <TableRow key={invitation.id} className="workspace-invitation-row">
-                    <TableCell className="break-all">
-                      <span className="members-cell-label">Email</span>
-                      {invitation.email}
-                    </TableCell>
-                    <TableCell>
-                      <span className="members-cell-label">Role</span>
-                      {roleName(invitation.role)}
-                    </TableCell>
-                    <TableCell>
-                      <span className="members-cell-label">Delivery</span>
-                      <div className="grid min-w-max justify-items-start gap-1">
-                        {Date.parse(invitation.expiresAt) <= Date.now() ? (
-                          <StatusBadge tone="warning">Expired</StatusBadge>
-                        ) : (
-                          <StatusBadge
-                            tone={
-                              invitation.deliveryStatus === 'sent'
-                                ? 'success'
-                                : invitation.deliveryStatus === 'failed'
-                                  ? 'danger'
-                                  : 'info'
-                            }
-                          >
-                            {
-                              {
-                                queued: 'Queued',
-                                sending: 'Sending…',
-                                sent: 'Sent',
-                                failed: 'Could not send',
-                              }[invitation.deliveryStatus]
-                            }
-                          </StatusBadge>
-                        )}
-                        <span className="text-xs whitespace-nowrap text-muted-foreground">
-                          Expires <ReceiptTime value={invitation.expiresAt} relative />
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <span className="members-cell-label">Actions</span>
-                      <DropdownMenu modal={false}>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            disabled={pending}
-                            aria-label={`Invitation actions for ${invitation.email}`}
-                          >
-                            <MoreHorizontal aria-hidden="true" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem
-                            disabled={
-                              !mailAvailable ||
-                              pending ||
-                              ['queued', 'sending'].includes(invitation.deliveryStatus)
-                            }
-                            onSelect={() =>
-                              void invite({ kind: 'resend', workspaceId, id: invitation.id })
-                            }
-                          >
-                            Resend invitation
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            className="text-destructive"
-                            disabled={pending}
-                            onSelect={() =>
-                              void invite({ kind: 'revoke', workspaceId, id: invitation.id })
-                            }
-                          >
-                            Revoke invitation
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </Panel>
+        <WorkspaceInvitationsPanel
+          workspaceId={workspaceId}
+          invitations={invitations}
+          mailAvailable={mailAvailable}
+          invitationError={invitationError}
+          pending={pending}
+          roleName={roleName}
+          onInvite={(command) => void invite(command)}
+        />
       )}
       {message && !adding && !removing && (
         <p role="status" className="member-feedback">
@@ -980,8 +869,6 @@ function roleName(role: string | null) {
 function memberName(member: VerifiedUser) {
   return (
     member.displayName ||
-    (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(member.subject)
-      ? `Account ${member.subject.slice(0, 8)}`
-      : member.subject)
+    (isUuid(member.subject) ? `Account ${shortId(member.subject)}` : member.subject)
   );
 }

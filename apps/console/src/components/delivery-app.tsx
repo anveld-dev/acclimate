@@ -11,6 +11,8 @@ import { VersionInspector } from './version-inspector';
 import { ReceiptTime } from './receipt-time';
 import { bundleHref } from '../navigation';
 import { connectionHref } from '../lib/connection-navigation';
+import { ConsoleLink } from './console-link';
+import { shortId } from '../lib/format';
 
 export function DeliveryApp({
   workspaceId,
@@ -27,11 +29,14 @@ export function DeliveryApp({
   const [busy, setBusy] = useState(false);
   const [event, setEvent] = useState('');
   const [initialError, setInitialError] = useState(false);
+  const mounted = useRef(true);
+  const loadSequence = useRef(0);
   useEffect(() => {
-    let active = true;
+    mounted.current = true;
+    const sequence = ++loadSequence.current;
     readDeliveryDetail({ data: { workspaceId, connectionId: app.id } })
       .then((result) => {
-        if (!active) return;
+        if (!mounted.current || sequence !== loadSequence.current) return;
         if (result.ok) setDetail(result.detail);
         else {
           setInitialError(true);
@@ -39,24 +44,27 @@ export function DeliveryApp({
         }
       })
       .catch(() => {
-        if (active) {
+        if (mounted.current && sequence === loadSequence.current) {
           setInitialError(true);
           setError('Report history is unavailable. Refresh to retry.');
         }
       });
     return () => {
-      active = false;
+      mounted.current = false;
+      loadSequence.current += 1;
     };
   }, [workspaceId, app.id]);
   async function more() {
     const cursor = detail?.receipts.nextCursor;
     if (!cursor || busy) return;
+    const sequence = ++loadSequence.current;
     setBusy(true);
     setError('');
     try {
       const response = await readDeliveryDetail({
         data: { workspaceId, connectionId: app.id, cursor },
       });
+      if (!mounted.current || sequence !== loadSequence.current) return;
       if (!response.ok) {
         setError(response.message);
         return;
@@ -71,9 +79,13 @@ export function DeliveryApp({
         };
       });
     } catch {
-      setError('Older receipts could not be loaded. Retry the history request.');
+      if (mounted.current && sequence === loadSequence.current) {
+        setError('Older receipts could not be loaded. Retry the history request.');
+      }
     } finally {
-      setBusy(false);
+      if (mounted.current && sequence === loadSequence.current) {
+        setBusy(false);
+      }
     }
   }
   const receipts: Report[] =
@@ -102,19 +114,19 @@ export function DeliveryApp({
           </span>
         </div>
         <div className="delivery-app-links">
-          <a
+          <ConsoleLink
             href={bundleHref(scope, 'releases')}
             aria-label={`View releases for ${app.displayName}`}
           >
-            Bundle releases <ArrowUpRight />
-          </a>
+            Bundle releases <ArrowUpRight aria-hidden="true" />
+          </ConsoleLink>
           {canManage && (
-            <a
+            <ConsoleLink
               href={connectionHref(workspaceId, {}, app.id)}
               aria-label={'Open connection settings for ' + app.displayName}
             >
-              Connection settings <ArrowUpRight />
-            </a>
+              Connection settings <ArrowUpRight aria-hidden="true" />
+            </ConsoleLink>
           )}
         </div>
       </header>
@@ -134,7 +146,7 @@ export function DeliveryApp({
           </div>
           {report ? (
             <>
-              <h3 title={report.versionId}>{report.versionId.slice(0, 8)}</h3>
+              <h3 title={report.versionId}>{shortId(report.versionId)}</h3>
               <dl>
                 <div>
                   <dt>App observation time</dt>
@@ -166,7 +178,7 @@ export function DeliveryApp({
           </div>
           {current ? (
             <>
-              <h3 title={current.versionId}>{current.versionId.slice(0, 8)}</h3>
+              <h3 title={current.versionId}>{shortId(current.versionId)}</h3>
               <dl>
                 <div>
                   <dt>Channel revision</dt>
@@ -233,8 +245,8 @@ export function DeliveryApp({
                   >
                     <strong>{item.stage}</strong>
                     <ReceiptTime value={item.receivedAt} />
-                    <code title={item.versionId}>{item.versionId.slice(0, 8)}</code>
-                    <code title={item.eventId}>{item.eventId.slice(0, 8)}</code>
+                    <code title={item.versionId}>{shortId(item.versionId)}</code>
+                    <code title={item.eventId}>{shortId(item.eventId)}</code>
                   </button>
                 </li>
               ))}

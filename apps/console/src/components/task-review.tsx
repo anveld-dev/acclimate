@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronRight, Copy } from 'lucide-react';
-import { Button } from './ui/button';
+import { ChevronRight } from 'lucide-react';
+import { CopyButton } from './copy-button';
 import { Panel } from './panel';
 import { ReceiptTime } from './receipt-time';
 import { StatusBadge, type StatusTone } from './status-badge';
@@ -12,7 +12,6 @@ import {
 } from '../lib/task-review';
 
 export function TaskId({ id }: { id: string }) {
-  const [copied, setCopied] = useState('');
   const short = shortTaskId(id);
   return (
     <span className="inline-flex min-w-0 flex-wrap items-center gap-1 text-sm">
@@ -22,32 +21,14 @@ export function TaskId({ id }: { id: string }) {
           {short}
         </code>
       </span>
-      <Button
-        type="button"
+      <CopyButton
+        value={id}
+        label={`Copy ID of task ${short}`}
         variant="ghost"
-        size="icon-sm"
+        iconOnly
+        tooltip={false}
         title="Copy the full task ID"
-        aria-label={`Copy ID of task ${short}`}
-        onClick={() => {
-          Promise.resolve()
-            .then(() => navigator.clipboard.writeText(id))
-            .then(
-              () => setCopied('Copied the task ID.'),
-              () => setCopied('Could not copy. Select the ID and copy it: ' + id),
-            );
-        }}
-      >
-        {copied === 'Copied the task ID.' ? (
-          <Check aria-hidden="true" />
-        ) : (
-          <Copy aria-hidden="true" />
-        )}
-      </Button>
-      {copied && (
-        <span role="status" className="text-xs text-muted-foreground">
-          {copied}
-        </span>
-      )}
+      />
     </span>
   );
 }

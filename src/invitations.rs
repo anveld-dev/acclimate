@@ -2,6 +2,7 @@
 use crate::{ApiResult, AppState, auth, db, err, workspaces::audit};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
@@ -72,8 +73,9 @@ async fn create(
     State(s): State<AppState>,
     h: auth::RequestAuth,
     Path(project): Path<String>,
-    Json(v): Json<Invite>,
+    body: Bytes,
 ) -> ApiResult<Json<Value>> {
+    let v: Invite = crate::json_body(&h, &body)?;
     let email = crate::mail::normalize_email(&v.email).ok_or_else(|| {
         err(
             StatusCode::BAD_REQUEST,
@@ -278,43 +280,92 @@ pub async fn recover_invitation_mail(s: &AppState) -> Result<(), sqlx::Error> {
     Ok(())
 }
 /// At-least-once SMTP: a crash after acceptance can duplicate the same harmless link.
-pub async fn invitation_worker(s: AppState) -> Result<(), sqlx::Error> {
+pub async fn invitation_worker(s: AppState) {
     let Some(mail) = &s.access.mail else {
         s.runtime.wait_for_drain().await;
-        return Ok(());
+        return;
     };
-    loop {
-        if s.runtime.is_draining() {
-            return Ok(());
+    let mut error_backoff = std::time::Duration::from_millis(500);
+    while !s.runtime.is_draining() {
+        let invite_result = deliver_next_invitation(&s, mail).await;
+        if let Err(error) = &invite_result {
+            eprintln!("invitation delivery failed: {error}");
         }
-        let Some(permit) = s.runtime.claim_permit().await else {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            continue;
-        };
-        let row=sqlx::query("UPDATE workspace_invitations SET delivery_status='sending',attempts=attempts+1 WHERE id=(SELECT id FROM workspace_invitations WHERE status='pending' AND expires_at>now() AND delivery_status='queued' AND next_attempt_at<=now() ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *").fetch_optional(&s.db).await?;
-        let alert = mail.claim_learning_alert(&s.db).await?;
-        drop(permit);
-        if let Some(alert) = alert {
-            mail.deliver_learning_alert(&s.db, alert).await?;
+        let alert_result = deliver_next_alert(&s, mail).await;
+        if let Err(error) = &alert_result {
+            eprintln!("learning alert delivery failed: {error}");
         }
-        if let Some(row) = row {
-            let id = row.get::<Uuid, _>("id");
-            let workspace: String = sqlx::query_scalar("SELECT name FROM projects WHERE id=$1")
-                .bind(row.get::<String, _>("project_id"))
-                .fetch_one(&s.db)
-                .await?;
-            let sent = mail
-                .invite(
-                    &row.get::<String, _>("email"),
-                    &workspace,
-                    &row.get::<String, _>("role"),
-                    id,
-                )
-                .await
-                .is_ok();
-            sqlx::query("UPDATE workspace_invitations SET delivery_status=CASE WHEN $2 THEN 'sent' WHEN attempts>=5 THEN 'failed' ELSE 'queued' END,sent_at=CASE WHEN $2 THEN now() ELSE sent_at END,next_attempt_at=now()+interval '1 minute' WHERE id=$1").bind(id).bind(sent).execute(&s.db).await?;
+        let delay = if invite_result.is_err() || alert_result.is_err() {
+            let current = error_backoff;
+            error_backoff = (error_backoff * 2).min(std::time::Duration::from_secs(10));
+            current
         } else {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            error_backoff = std::time::Duration::from_millis(500);
+            if matches!(invite_result, Ok(true)) || matches!(alert_result, Ok(true)) {
+                continue;
+            }
+            std::time::Duration::from_millis(500)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = s.runtime.wait_for_drain() => return,
         }
     }
+}
+
+async fn deliver_next_invitation(
+    s: &AppState,
+    mail: &crate::mail::MailConfig,
+) -> Result<bool, sqlx::Error> {
+    let Some(permit) = s.runtime.claim_permit().await else {
+        return Ok(false);
+    };
+    let row = sqlx::query(
+        "UPDATE workspace_invitations w SET delivery_status='sending',attempts=attempts+1 \
+         FROM projects p WHERE w.project_id=p.id AND w.id=(\
+         SELECT id FROM workspace_invitations \
+         WHERE status='pending' AND expires_at>now() AND delivery_status='queued' AND next_attempt_at<=now() \
+         ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         RETURNING w.*, p.name AS project_name",
+    )
+    .fetch_optional(&s.db)
+    .await?;
+    drop(permit);
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let id = row.get::<Uuid, _>("id");
+    let sent = mail
+        .invite(
+            &row.get::<String, _>("email"),
+            &row.get::<String, _>("project_name"),
+            &row.get::<String, _>("role"),
+            id,
+        )
+        .await
+        .is_ok();
+    sqlx::query(
+        "UPDATE workspace_invitations SET delivery_status=CASE WHEN $2 THEN 'sent' WHEN attempts>=5 THEN 'failed' ELSE 'queued' END,sent_at=CASE WHEN $2 THEN now() ELSE sent_at END,next_attempt_at=now()+interval '1 minute' WHERE id=$1",
+    )
+    .bind(id)
+    .bind(sent)
+    .execute(&s.db)
+    .await?;
+    Ok(true)
+}
+
+async fn deliver_next_alert(
+    s: &AppState,
+    mail: &crate::mail::MailConfig,
+) -> Result<bool, sqlx::Error> {
+    let Some(permit) = s.runtime.claim_permit().await else {
+        return Ok(false);
+    };
+    let alert = mail.claim_learning_alert(&s.db).await?;
+    drop(permit);
+    let Some(alert) = alert else {
+        return Ok(false);
+    };
+    mail.deliver_learning_alert(&s.db, alert).await?;
+    Ok(true)
 }

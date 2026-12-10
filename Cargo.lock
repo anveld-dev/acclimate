@@ -6,6 +6,7 @@ version = 4
 name = "acclimate-executor"
 version = "0.3.0"
 dependencies = [
+ "acclimate-executor-protocol",
  "acclimate-provider-address",
  "axum",
  "chrono",
@@ -14,6 +15,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "acclimate-executor-protocol"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -28,6 +39,7 @@ dependencies = [
 name = "acclimate-service"
 version = "0.3.0"
 dependencies = [
+ "acclimate-executor-protocol",
  "acclimate-provider-address",
  "axum",
  "calamine",

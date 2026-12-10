@@ -2,6 +2,15 @@
   "name": "@anveld/acclimate-langchain-plugin",
   "version": "0.3.0",
   "description": "Acclimate integration for LangChain.js and LangGraph.js.",
+  "keywords": [
+    "acclimate",
+    "agents",
+    "langchain",
+    "langgraph",
+    "skills"
+  ],
+  "homepage": "https://acclimate.anveld.dev/docs/reference/typescript-sdk#framework-adapters",
+  "bugs": "https://github.com/anveld-dev/acclimate/issues",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

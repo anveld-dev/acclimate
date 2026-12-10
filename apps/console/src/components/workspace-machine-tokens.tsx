@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { History, KeyRound, MoreHorizontal, RotateCw, ShieldOff } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -80,10 +80,17 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
   const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
   const scope = useRef(workspaceId);
   scope.current = workspaceId;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  async function refresh(target = workspaceId) {
+  const refresh = useCallback(async (target: string) => {
     const value = await runMachineTokenCommand({ data: { kind: 'list', workspaceId: target } });
-    if (target !== scope.current) return;
+    if (!mounted.current || target !== scope.current) return;
     if (!value.ok) {
       if (value.denied) setHidden(true);
       else setMessage(value.message);
@@ -91,7 +98,7 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
     }
     setTokens(value.items ?? []);
     setEvents(value.events ?? []);
-  }
+  }, []);
 
   useEffect(() => {
     setTokens(undefined);
@@ -99,10 +106,10 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
     setIssued(undefined);
     setMessage('');
     void refresh(workspaceId).catch(() => {
-      if (scope.current === workspaceId) setMessage('Could not load machine tokens.');
+      if (mounted.current && scope.current === workspaceId)
+        setMessage('Could not load machine tokens.');
     });
-    // refresh reads the current project from its argument.
-  }, [workspaceId]);
+  }, [workspaceId, refresh]);
 
   async function run(command: MachineTokenCommand) {
     if (pending) return;
@@ -110,7 +117,7 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
     setMessage('');
     try {
       const result = await runMachineTokenCommand({ data: command });
-      if (command.workspaceId !== scope.current) return;
+      if (!mounted.current || command.workspaceId !== scope.current) return;
       if (!result.ok) {
         setMessage(result.message);
         return;
@@ -125,9 +132,10 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
       }
       await refresh(command.workspaceId);
     } catch {
-      setMessage('Could not confirm the token change. Refresh the token list before trying again.');
+      if (mounted.current && command.workspaceId === scope.current)
+        setMessage('Could not confirm the token change. Refresh the token list before trying again.');
     } finally {
-      setPending(false);
+      if (mounted.current) setPending(false);
     }
   }
 

@@ -1,15 +1,13 @@
 import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
-import type { ConsoleState } from '../server/channel';
 import { useEffect, useState } from 'react';
-import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
 import { ConsoleLink } from './console-link';
 import { CopyButton } from './copy-button';
 import { Button } from './ui/button';
-import { Code, Download, FileCode2, GitBranch } from 'lucide-react';
+import { Download, FileCode2, GitBranch } from 'lucide-react';
 import { SetupReceipt } from './setup-receipt';
 import { SyntaxCode } from './syntax-code';
 import { connectionHref } from '../lib/connection-navigation';
-import { bundleHref, workspaceHref } from '../navigation';
+import { workspaceHref } from '../navigation';
 import {
   basicDeliveryRecipes,
   deliveryRecipes,
@@ -17,16 +15,18 @@ import {
   agentConnectionRecipes,
   applicationModuleRecipes,
 } from './sdk-setup-recipes';
-import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { NativeSelect } from './ui/native-select';
 import releaseMetadata from '../../../../scripts/packaging/release-metadata.json';
+import {
+  EnvironmentSnippet,
+  InstallSnippet,
+  SdkLanguage,
+  sdkInstallCommand,
+  type Language,
+  type SetupScope,
+} from './sdk-setup-snippets';
 
-type Ready = Extract<ConsoleState, { status: 'ready' }>;
-type SetupScope = Pick<
-  Ready,
-  'workspaceId' | 'bundleId' | 'bundleName' | 'channel' | 'publicApiUrl'
->;
-type Language = 'typescript' | 'python';
+export { UseInAnApp } from './use-in-an-app';
 
 /** A visible step marker; the accessible heading still reads "1. Install the SDK". */
 function StepNumber({ value }: { value: number }) {
@@ -40,112 +40,6 @@ function StepNumber({ value }: { value: number }) {
   );
 }
 
-function SdkLanguage({
-  language,
-  onChange,
-}: {
-  language: Language;
-  onChange: (language: Language) => void;
-}) {
-  return (
-    <ToggleGroup
-      type="single"
-      variant="outline"
-      value={language}
-      aria-label="Recipe language"
-      onValueChange={(value) => {
-        if (value === 'typescript' || value === 'python') onChange(value);
-      }}
-    >
-      <ToggleGroupItem className="min-h-9" value="typescript">
-        TypeScript
-      </ToggleGroupItem>
-      <ToggleGroupItem className="min-h-9" value="python">
-        Python
-      </ToggleGroupItem>
-    </ToggleGroup>
-  );
-}
-
-function sdkArtifact(language: Language) {
-  return releaseMetadata.artifacts.find(
-    (item) => item.package === (language === 'typescript' ? '@anveld/acclimate-sdk' : 'acclimate-sdk'),
-  )!;
-}
-
-function sdkInstallCommand(language: Language, pluginFile?: string) {
-  const path = '/absolute/path/to/release/';
-  const artifact = path + sdkArtifact(language).file;
-  return language === 'typescript'
-    ? `npm install ${artifact}${pluginFile ? ' ' + path + pluginFile : ''}`
-    : `python3 -m pip install ${artifact}`;
-}
-
-function InstallSnippet({ command }: { command: string }) {
-  return (
-    <div className="sdk-install-command">
-      <SyntaxCode
-        code={command}
-        language="bash"
-        aria-label="SDK package install command"
-        className="sdk-command-code select-text"
-      />
-      <CopyButton value={command} label="Copy install command" iconOnly />
-    </div>
-  );
-}
-
-function EnvironmentSnippet({ apiUrl }: { apiUrl: string }) {
-  return (
-    <pre className="sdk-environment-snippet">
-      {`ACCLIMATE_URL=${apiUrl}\nACCLIMATE_TOKEN=<connection credential>\nACCLIMATE_CONNECTION=<connection ID>`}
-    </pre>
-  );
-}
-
-export function UseInAnApp({ state }: { state: SetupScope }) {
-  const [language, setLanguage] = useState<Language>('typescript');
-  const [open, setOpen] = useState(false);
-  const install = sdkInstallCommand(language);
-  const ids = `Workspace: ${state.workspaceId}\nBundle: ${state.bundleId}\nChannel: ${state.channel}`;
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" className="use-in-app-trigger min-h-9">
-          <Code aria-hidden="true" /> <span className="use-in-app-label">Use in an app</span>
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-[26rem] p-4" aria-label="Use this bundle in an app">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-semibold text-sm">Use this bundle in an app</h2>
-          <SdkLanguage language={language} onChange={setLanguage} />
-        </div>
-        <InstallSnippet command={install} />
-        <EnvironmentSnippet apiUrl={state.publicApiUrl} />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <pre className="min-w-0 whitespace-pre-wrap break-all">{ids}</pre>
-          <CopyButton value={ids} label="Copy IDs" />
-        </div>
-        <div className="flex flex-wrap gap-2 border-t pt-3">
-          <Button asChild>
-            <ConsoleLink
-              href={connectionHref(state.workspaceId, state)}
-              onClick={() => setOpen(false)}
-            >
-              Connect an app
-            </ConsoleLink>
-          </Button>
-          <Button asChild variant="outline">
-            <ConsoleLink href={bundleHref(state, 'connect')} onClick={() => setOpen(false)}>
-              Full setup guide
-            </ConsoleLink>
-          </Button>
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-}
-
 export function SdkSetup({
   state,
   role,
@@ -153,7 +47,7 @@ export function SdkSetup({
 }: {
   state: SetupScope;
   role?: string;
-  step?: 'delivery' | 'agent';
+  step?: 'delivery';
 }) {
   const [language, setLanguage] = useState<Language>('typescript');
   const [runtime, setRuntime] = useState<'custom' | 'codex' | 'claude' | 'pi' | 'cursor'>('custom');
@@ -307,262 +201,248 @@ export function SdkSetup({
         )}
       </section>
       <div className={step ? 'sdk-setup-layout sdk-connection-recipe' : 'sdk-setup-layout'}>
-        {step !== 'agent' && (
-          <>
-            <section className="sdk-step sdk-install-step" aria-labelledby="sdk-install-heading">
-              <h3 id="sdk-install-heading">
-                <StepNumber value={1} />
-                Install the SDK
-              </h3>
-              {!step && (
-                <p>
-                  {isTypeScript ? (
-                    <>
-                      Node.js 22.22+ on POSIX and an <code>@anveld/acclimate-sdk</code> tarball.
-                    </>
-                  ) : (
-                    <>
-                      Python 3.11+ on POSIX and an <code>acclimate-sdk</code> wheel.
-                    </>
-                  )}{' '}
-                  Use your operator’s release package.
-                </p>
-              )}
-              <InstallSnippet command={installCommand} />
-              <p className="sdk-install-help">
-                {step
-                  ? 'Use the absolute path to your release package.'
-                  : 'In your app’s directory, replace the absolute path with your actual package file.'}
-              </p>
-              <Disclosure
-                id="sdk-local-install"
-                className="sdk-disclosure scroll-mt-4"
-                open={installOpen}
-                onOpenChange={setInstallOpen}
-              >
-                <DisclosureTrigger>Install from this checkout</DisclosureTrigger>
-                <DisclosureContent className="sdk-detail-content">
-                  <p>
-                    Verify release {releaseMetadata.version} against SHA256SUMS and the release
-                    manifest.
-                  </p>
-                  <p>
-                    Run from the Acclimate repository root.
-                    {isTypeScript
-                      ? ' Install its dependencies with npm ci first if needed.'
-                      : ' Use a Python environment with pip installed.'}
-                  </p>
-                  <SyntaxCode
-                    code={buildCommands}
-                    language="bash"
-                    aria-label="SDK build commands"
-                    className="sdk-command-code select-text"
-                  />
-                  <CopyButton value={buildCommands} label="Copy build commands" iconOnly />
-                  <p>
-                    {isTypeScript
-                      ? 'npm writes the generated .tgz packages to the repository root.'
-                      : 'The generated .whl file is in the artifacts directory.'}{' '}
-                    Use its absolute path above.
-                  </p>
-                </DisclosureContent>
-              </Disclosure>
-            </section>
-            <section className="sdk-step sdk-access-step" aria-labelledby="sdk-access-heading">
-              <h3 id="sdk-access-heading">
-                <StepNumber value={2} />
-                Configure access
-              </h3>
-              {!step &&
-                (canManage ? (
-                  <p>
-                    <ConsoleLink href={credentialsHref} className="underline underline-offset-4">
-                      Manage app credentials
-                    </ConsoleLink>{' '}
-                    in Connections: create a connection credential for this bundle and channel.
-                  </p>
-                ) : (
-                  <p>
-                    Ask a workspace administrator for a connection credential for this bundle and
-                    channel.
-                  </p>
-                ))}
-              {step ? (
+        <section className="sdk-step sdk-install-step" aria-labelledby="sdk-install-heading">
+          <h3 id="sdk-install-heading">
+            <StepNumber value={1} />
+            Install the SDK
+          </h3>
+          {!step && (
+            <p>
+              {isTypeScript ? (
                 <>
-                  <EnvironmentSnippet apiUrl={state.publicApiUrl} />
-                  {runtime !== 'custom' && (
-                    <p>
-                      Optional <code>ACCLIMATE_CACHE</code> selects the private cache directory. It
-                      defaults to <code>~/.cache/acclimate/typescript</code>.
-                    </p>
-                  )}
+                  Node.js 22.22+ on POSIX and an <code>@anveld/acclimate-sdk</code> tarball.
                 </>
               ) : (
                 <>
-                  <p>
-                    Set these required delivery variables in your app’s private environment. Keep
-                    credentials out of browser code and source control.
-                  </p>
-                  <dl
-                    aria-label="Required environment variables"
-                    className="sdk-required-environment"
-                  >
-                    <div>
-                      <dt>ACCLIMATE_URL</dt>
-                      <dd className="sdk-api-url">
-                        <code>{state.publicApiUrl}</code>
-                        <CopyButton value={state.publicApiUrl} label="Copy API URL" iconOnly />
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>ACCLIMATE_TOKEN</dt>
-                      <dd>The connection credential. Keep it private.</dd>
-                    </div>
-                    <div>
-                      <dt>ACCLIMATE_CONNECTION</dt>
-                      <dd>The ID of the connection configured for the bundle.</dd>
-                    </div>
-                    {runtime !== 'custom' && (
-                      <div>
-                        <dt>ACCLIMATE_CACHE</dt>
-                        <dd>
-                          Optional private cache directory. Defaults to{' '}
-                          <code>~/.cache/acclimate/typescript</code>.
-                        </dd>
-                      </div>
-                    )}
-                  </dl>
+                  Python 3.11+ on POSIX and an <code>acclimate-sdk</code> wheel.
                 </>
+              )}{' '}
+              Use your operator’s release package.
+            </p>
+          )}
+          <InstallSnippet command={installCommand} />
+          <p className="sdk-install-help">
+            {step
+              ? 'Use the absolute path to your release package.'
+              : 'In your app’s directory, replace the absolute path with your actual package file.'}
+          </p>
+          <Disclosure
+            id="sdk-local-install"
+            className="sdk-disclosure scroll-mt-4"
+            open={installOpen}
+            onOpenChange={setInstallOpen}
+          >
+            <DisclosureTrigger>Install from this checkout</DisclosureTrigger>
+            <DisclosureContent className="sdk-detail-content">
+              <p>
+                Verify release {releaseMetadata.version} against SHA256SUMS and the release
+                manifest.
+              </p>
+              <p>
+                Run from the Acclimate repository root.
+                {isTypeScript
+                  ? ' Install its dependencies with npm ci first if needed.'
+                  : ' Use a Python environment with pip installed.'}
+              </p>
+              <SyntaxCode
+                code={buildCommands}
+                language="bash"
+                aria-label="SDK build commands"
+                className="sdk-command-code select-text"
+              />
+              <CopyButton value={buildCommands} label="Copy build commands" iconOnly />
+              <p>
+                {isTypeScript
+                  ? 'npm writes the generated .tgz packages to the repository root.'
+                  : 'The generated .whl file is in the artifacts directory.'}{' '}
+                Use its absolute path above.
+              </p>
+            </DisclosureContent>
+          </Disclosure>
+        </section>
+        <section className="sdk-step sdk-access-step" aria-labelledby="sdk-access-heading">
+          <h3 id="sdk-access-heading">
+            <StepNumber value={2} />
+            Configure access
+          </h3>
+          {!step &&
+            (canManage ? (
+              <p>
+                <ConsoleLink href={credentialsHref} className="underline underline-offset-4">
+                  Manage app credentials
+                </ConsoleLink>{' '}
+                in Connections: create a connection credential for this bundle and channel.
+              </p>
+            ) : (
+              <p>
+                Ask a workspace administrator for a connection credential for this bundle and
+                channel.
+              </p>
+            ))}
+          {step ? (
+            <>
+              <EnvironmentSnippet apiUrl={state.publicApiUrl} />
+              {runtime !== 'custom' && (
+                <p>
+                  Optional <code>ACCLIMATE_CACHE</code> selects the private cache directory. It
+                  defaults to <code>~/.cache/acclimate/typescript</code>.
+                </p>
               )}
-              <Disclosure className="sdk-disclosure">
-                <DisclosureTrigger>Environment variables and private directories</DisclosureTrigger>
-                <DisclosureContent className="sdk-detail-content">
-                  <p>Give each identity its own scope; never use a token.</p>
-                  <p>
-                    The delivery check uses a private cache and a new job directory by default. To
-                    choose their locations, set <code>ACCLIMATE_CACHE</code> and{' '}
-                    <code>ACCLIMATE_JOB_DIR</code> to absolute paths. Keep each job directory
-                    separate from the cache and empty before preparation.
-                  </p>
-                  <p>
-                    Existing directories must be owned by the current user and private (mode 0700),
-                    with no symlink ancestors. The SDK rejects unsafe directories.
-                  </p>
-
-                  <p>
-                    <strong>Delivery:</strong> a workspace administrator issues a connection
-                    credential in Connections; optional observations use a separate receipt
-                    credential.
-                  </p>
-                  <ConsoleLink
-                    href={workspaceHref(state.workspaceId, 'delivery')}
-                    className="underline"
-                  >
-                    View reported delivery observations
-                  </ConsoleLink>
-                </DisclosureContent>
-              </Disclosure>
-            </section>
-            <section className="sdk-step sdk-run-step">
-              <div className="sdk-recipe-heading">
-                <div>
-                  <h3 id="sdk-check-heading">
-                    <StepNumber value={3} />
-                    Run the delivery check
-                  </h3>
-                  <p>
-                    This check makes no model calls. Run it from the folder containing the
-                    downloaded file.
-                  </p>
-                </div>
-              </div>
-              <div className="sdk-run-command-line">
-                <SyntaxCode
-                  code={runCommand}
-                  language="bash"
-                  aria-label="Run delivery check command"
-                  className="sdk-command-code select-text"
-                />
-                <CopyButton value={runCommand} label="Copy run command" iconOnly />
-              </div>
-              <section
-                id="sdk-generated-file"
-                tabIndex={-1}
-                className="sdk-step sdk-check-step"
-                aria-label="SDK delivery recipe"
+            </>
+          ) : (
+            <>
+              <p>
+                Set these required delivery variables in your app’s private environment. Keep
+                credentials out of browser code and source control.
+              </p>
+              <dl
+                aria-label="Required environment variables"
+                className="sdk-required-environment"
               >
-                <div className="sdk-recipe-file">
-                  <div className="sdk-recipe-toolbar">
-                    <div className="sdk-file-name">
-                      <FileCode2 aria-hidden="true" />
-                      <h3>{filename}</h3>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <CopyButton value={recipe} label="Copy recipe" iconOnly />
-                      <Button asChild variant="outline" size="sm">
-                        <a
-                          href={`data:text/plain;charset=utf-8,${encodeURIComponent(recipe)}`}
-                          download={filename}
-                          aria-label={`Download ${filename}`}
-                        >
-                          <Download aria-hidden="true" /> Download
-                        </a>
-                      </Button>
-                    </div>
-                  </div>
-                  <SyntaxCode
-                    code={recipe}
-                    language={language}
-                    path={filename}
-                    wrap={false}
-                    aria-label={`${languageLabel} delivery recipe`}
-                    className="sdk-recipe-code select-text"
-                    lineNumbers
-                  />
+                <div>
+                  <dt>ACCLIMATE_URL</dt>
+                  <dd className="sdk-api-url">
+                    <code>{state.publicApiUrl}</code>
+                    <CopyButton value={state.publicApiUrl} label="Copy API URL" iconOnly />
+                  </dd>
                 </div>
-                {runtime === 'custom' ? (
-                  <p className="sdk-expected-output">
-                    On success, the resolved version stays pinned for this job. The check reads
-                    every prepared file, prints the version, digest and checked file count, then
-                    cleans up its prepared files.
-                  </p>
-                ) : (
-                  <p className="sdk-expected-output">
-                    The {runtimeLabel} plugin prepares the pinned bundle, prints its version, digest
-                    and staged resource counts, then cleans up its private workspace.
-                  </p>
+                <div>
+                  <dt>ACCLIMATE_TOKEN</dt>
+                  <dd>The connection credential. Keep it private.</dd>
+                </div>
+                <div>
+                  <dt>ACCLIMATE_CONNECTION</dt>
+                  <dd>The ID of the connection configured for the bundle.</dd>
+                </div>
+                {runtime !== 'custom' && (
+                  <div>
+                    <dt>ACCLIMATE_CACHE</dt>
+                    <dd>
+                      Optional private cache directory. Defaults to{' '}
+                      <code>~/.cache/acclimate/typescript</code>.
+                    </dd>
+                  </div>
                 )}
-              </section>
-              {!step && (
-                <aside className="sdk-receipt-panel">
-                  <SetupReceipt {...selection} />
-                </aside>
-              )}
-            </section>
-          </>
-        )}
+              </dl>
+            </>
+          )}
+          <Disclosure className="sdk-disclosure">
+            <DisclosureTrigger>Environment variables and private directories</DisclosureTrigger>
+            <DisclosureContent className="sdk-detail-content">
+              <p>Give each identity its own scope; never use a token.</p>
+              <p>
+                The delivery check uses a private cache and a new job directory by default. To
+                choose their locations, set <code>ACCLIMATE_CACHE</code> and{' '}
+                <code>ACCLIMATE_JOB_DIR</code> to absolute paths. Keep each job directory
+                separate from the cache and empty before preparation.
+              </p>
+              <p>
+                Existing directories must be owned by the current user and private (mode 0700),
+                with no symlink ancestors. The SDK rejects unsafe directories.
+              </p>
+
+              <p>
+                <strong>Delivery:</strong> a workspace administrator issues a connection
+                credential in Connections; optional observations use a separate receipt
+                credential.
+              </p>
+              <ConsoleLink
+                href={workspaceHref(state.workspaceId, 'delivery')}
+                className="underline"
+              >
+                View reported delivery observations
+              </ConsoleLink>
+            </DisclosureContent>
+          </Disclosure>
+        </section>
+        <section className="sdk-step sdk-run-step">
+          <div className="sdk-recipe-heading">
+            <div>
+              <h3 id="sdk-check-heading">
+                <StepNumber value={3} />
+                Run the delivery check
+              </h3>
+              <p>
+                This check makes no model calls. Run it from the folder containing the
+                downloaded file.
+              </p>
+            </div>
+          </div>
+          <div className="sdk-run-command-line">
+            <SyntaxCode
+              code={runCommand}
+              language="bash"
+              aria-label="Run delivery check command"
+              className="sdk-command-code select-text"
+            />
+            <CopyButton value={runCommand} label="Copy run command" iconOnly />
+          </div>
+          <section
+            id="sdk-generated-file"
+            tabIndex={-1}
+            className="sdk-step sdk-check-step"
+            aria-label="SDK delivery recipe"
+          >
+            <div className="sdk-recipe-file">
+              <div className="sdk-recipe-toolbar">
+                <div className="sdk-file-name">
+                  <FileCode2 aria-hidden="true" />
+                  <h3>{filename}</h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CopyButton value={recipe} label="Copy recipe" iconOnly />
+                  <Button asChild variant="outline" size="sm">
+                    <a
+                      href={`data:text/plain;charset=utf-8,${encodeURIComponent(recipe)}`}
+                      download={filename}
+                      aria-label={`Download ${filename}`}
+                    >
+                      <Download aria-hidden="true" /> Download
+                    </a>
+                  </Button>
+                </div>
+              </div>
+              <SyntaxCode
+                code={recipe}
+                language={language}
+                path={filename}
+                wrap={false}
+                aria-label={`${languageLabel} delivery recipe`}
+                className="sdk-recipe-code select-text"
+                lineNumbers
+              />
+            </div>
+            {runtime === 'custom' ? (
+              <p className="sdk-expected-output">
+                On success, the resolved version stays pinned for this job. The check reads
+                every prepared file, prints the version, digest and checked file count, then
+                cleans up its prepared files.
+              </p>
+            ) : (
+              <p className="sdk-expected-output">
+                The {runtimeLabel} plugin prepares the pinned bundle, prints its version, digest
+                and staged resource counts, then cleans up its private workspace.
+              </p>
+            )}
+          </section>
+          {!step && (
+            <aside className="sdk-receipt-panel">
+              <SetupReceipt {...selection} />
+            </aside>
+          )}
+        </section>
         {step !== 'delivery' && (
           <section
             className="sdk-step sdk-agent-step space-y-3"
             aria-labelledby="sdk-agent-heading"
           >
-            {/* On a connection page the surrounding step panel already names this step. */}
-            <h3 id="sdk-agent-heading" className={step ? 'sr-only' : undefined}>
-              {!step && <StepNumber value={4} />}
+            <h3 id="sdk-agent-heading">
+              <StepNumber value={4} />
               Connect your agent
             </h3>
             {runtime === 'custom' ? (
               <>
-                {step ? (
-                  <Disclosure className="sdk-disclosure">
-                    <DisclosureTrigger>Agent integration instructions</DisclosureTrigger>
-                    <DisclosureContent className="sdk-detail-content">
-                      {agentInstructions}
-                    </DisclosureContent>
-                  </Disclosure>
-                ) : (
-                  agentInstructions
-                )}
+                {agentInstructions}
                 <div className="sdk-recipe-file">
                   <div className="sdk-recipe-toolbar">
                     <code>{isTypeScript ? 'agent-connection.mjs' : 'agent_connection.py'}</code>

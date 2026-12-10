@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.local import stack
+from scripts.local import bootstrap, ports, provider as local_provider, stack, state as local_state
 
 
 SUBJECT = 'cd97b433-08d2-460d-ba9b-0a6d063be018'
@@ -497,10 +497,22 @@ class StackTests(unittest.TestCase):
         release = stack.image_environment(ROOT, 'release')
         self.assertEqual(release['ACCLIMATE_LOCAL_SERVICE_IMAGE'],
                          f'ghcr.io/anveld-dev/acclimate-service:{version}')
+        self.assertEqual(release['ACCLIMATE_LOCAL_CONSOLE_IMAGE'],
+                         f'ghcr.io/anveld-dev/acclimate-console:{version}')
+        self.assertEqual(release['ACCLIMATE_LOCAL_EXECUTOR_IMAGE'],
+                         f'ghcr.io/anveld-dev/acclimate-executor:{version}')
+        self.assertEqual(release['ACCLIMATE_RUNNER_IMAGE'],
+                         f'ghcr.io/anveld-dev/acclimate-runner:{version}')
         self.assertEqual(release['ACCLIMATE_LOCAL_PULL_POLICY'], 'missing')
         build = stack.image_environment(ROOT, 'build')
         self.assertEqual(build['ACCLIMATE_LOCAL_PULL_POLICY'], 'build')
-        self.assertIn(stack.project_suffix(ROOT), build['ACCLIMATE_LOCAL_CONSOLE_IMAGE'])
+        suffix = stack.project_suffix(ROOT)
+        self.assertEqual(build['ACCLIMATE_LOCAL_CONSOLE_IMAGE'], f'acclimate-local-{suffix}-console:source')
+        self.assertEqual(build['ACCLIMATE_LOCAL_EXECUTOR_IMAGE'], f'acclimate-local-{suffix}-executor:source')
+        self.assertEqual(build['ACCLIMATE_RUNNER_IMAGE'], f'acclimate-local-{suffix}-runner:source')
+        other = stack.image_environment(Path('/work/other-checkout'), 'build')
+        self.assertNotEqual(other['ACCLIMATE_RUNNER_IMAGE'], build['ACCLIMATE_RUNNER_IMAGE'])
+        self.assertNotEqual(other['ACCLIMATE_LOCAL_EXECUTOR_IMAGE'], build['ACCLIMATE_LOCAL_EXECUTOR_IMAGE'])
         self.assertEqual(stack.choose_source(None, None), 'release')
         self.assertEqual(stack.choose_source(None, 'build'), 'build')
         self.assertEqual(stack.choose_source('release', 'build'), 'release')
@@ -508,7 +520,8 @@ class StackTests(unittest.TestCase):
         with patch.object(stack, 'compose', side_effect=stack.subprocess.CalledProcessError(1, 'pull')) as pull, \
                 redirect_stdout(output):
             self.assertEqual(stack.prepare_images(ROOT, stack.DEFAULT, 'release', None), 'build')
-        self.assertEqual(pull.call_args.args[1:], ('pull', 'service', 'console'))
+        self.assertEqual(pull.call_args.args[1:],
+                         ('pull', 'service', 'console', 'acclimate-executor', 'acclimate-runner'))
         self.assertEqual(pull.call_args.kwargs['source'], 'release')
         self.assertIn('Building from source instead', output.getvalue())
         with patch.object(stack, 'compose') as pull, redirect_stdout(io.StringIO()):
@@ -623,6 +636,44 @@ class StackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'operator subject changed'):
             stack.keycloak_operator(opener, {'keycloak_admin': 'admin-password'},
                                     '43078181-f680-45bf-900e-2bd49ddb3a95')
+
+    def test_submodules_accept_injected_dependencies_and_preserve_stack_patches(self):
+        self.assertIs(stack.Endpoints, ports.Endpoints)
+        self.assertIs(stack.locked_state, local_state.locked_state)
+        self.assertIs(stack.Provider, local_provider.Provider)
+        self.assertIs(stack.keycloak_operator, bootstrap.keycloak_operator)
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            configured = local_provider.provider_settings(state, PROVIDER)
+            local_provider.save_provider(state, configured)
+            calls = []
+
+            def fake_compose(root, *args, **options):
+                calls.append((args, options.get('input')))
+
+            verified = {
+                'baseUrl': 'http://host.docker.internal:8317/v1',
+                'allowedModels': ['task-model', 'judge-model'],
+                'hasKey': True,
+                'verification': {'status': 'verified', 'models': []},
+            }
+            opener = Mock()
+            opener.open.return_value = Response(verified)
+            with redirect_stdout(io.StringIO()):
+                result = local_provider.apply_provider(
+                    ROOT, state, ports.DEFAULT, 'build', opener, 'runtime', configured, compose=fake_compose,
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertIn('Verified at', result)
+
+            ca = state / 'custom.pem'
+            ca.write_bytes(b'-----BEGIN CERTIFICATE-----\ncustom\n-----END CERTIFICATE-----\n')
+            text, source = bootstrap.write_client_files(
+                state, ports.DEFAULT, b'local', None, ca_bundle=lambda: (ca, ca.read_bytes()),
+            )
+            self.assertEqual(source, ca)
+            self.assertIn('custom', (state / 'ca-bundle.pem').read_text())
+            self.assertIn("export ACCLIMATE_WORKSPACE='local-demo'", text)
 
 
 if __name__ == '__main__':

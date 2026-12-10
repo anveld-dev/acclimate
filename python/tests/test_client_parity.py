@@ -1,15 +1,18 @@
 """Client parity with the TypeScript SDK, public namespace hygiene and the interpreter guard."""
 
-import http.server
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-import threading
+from typing import Literal, get_args, get_origin
 import unittest
 
+try:
+    from _fake_service import FakeHttpServer
+except ImportError:
+    from tests._fake_service import FakeHttpServer
 import acclimate
 from acclimate import AcclimateClient, ApiError, resolve_and_cache, types
 from acclimate._python_version import require_supported_python
@@ -33,55 +36,43 @@ def typescript_client_methods() -> set[str]:
     }
 
 
-class Recorder(http.server.BaseHTTPRequestHandler):
-    calls: list = []
-    response: object = {}
+class Recorder:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.response: dict[str, object] = {}
 
-    def log_message(self, *args):
-        pass
-
-    def _record(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
-        Recorder.calls.append({
-            "method": self.command,
-            "path": self.path,
-            "key": self.headers.get("Idempotency-Key"),
-            "connection": self.headers.get("X-Acclimate-Connection-Id"),
-            "body": json.loads(body) if body and self.headers.get_content_type() == "application/json" else body or None,
-            "media": self.headers.get_content_type(),
-            "session": self.headers.get("X-Acclimate-Session"),
+    def handle(self, method: str, raw_path: str, headers: dict[str, str], body: bytes):
+        media = headers.get("content-type", "").split(";", 1)[0].strip().lower() or None
+        self.calls.append({
+            "method": method,
+            "path": raw_path,
+            "key": headers.get("idempotency-key"),
+            "connection": headers.get("x-acclimate-connection-id"),
+            "body": json.loads(body) if body and media == "application/json" else body or None,
+            "media": media,
+            "session": headers.get("x-acclimate-session"),
         })
-        data = json.dumps(Recorder.response).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _record
+        return 200, self.response
 
 
 class ParityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-        cls.url = "http://127.0.0.1:%d" % cls.server.server_port
+        cls.recorder = Recorder()
+        cls.server = FakeHttpServer(cls.recorder.handle)
+        cls.url = cls.server.url
 
     @classmethod
     def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.thread.join()
+        cls.server.close()
 
     def setUp(self):
-        Recorder.calls = []
-        Recorder.response = {"items": [], "nextCursor": None}
+        self.recorder.calls = []
+        self.recorder.response = {"items": [], "nextCursor": None}
         self.client = AcclimateClient(self.url, "token", "scope")
 
     def last(self):
-        return Recorder.calls[-1]
+        return self.recorder.calls[-1]
 
     def test_scope_defaults_to_the_connection_id(self):
         connection = "A7100000-0000-4000-8000-000000000001"
@@ -125,8 +116,21 @@ class ParityTest(unittest.TestCase):
         self.assertEqual((self.last()["method"], self.last()["path"]), ("POST", prefix + "/tasks/a%2Fb/recheck"))
         client.recheck_learning_tasks("w", "b")
         self.assertEqual((self.last()["path"], self.last()["body"]), (prefix + "/tasks/recheck", {}))
+        client.recheck_learning_tasks("w", "b", [])
+        self.assertEqual((self.last()["path"], self.last()["body"]), (prefix + "/tasks/recheck", {"taskIds": []}))
         client.recheck_learning_tasks("w", "b", ["a"])
         self.assertEqual(self.last()["body"], {"taskIds": ["a"]})
+        client.start_learning_loop("w", "b", key="start-1")
+        self.assertEqual((self.last()["method"], self.last()["path"], self.last()["key"]),
+                         ("POST", prefix + "/start", "start-1"))
+        client.rollback_learning_round("w", "b", {"roundId": "r1"}, key="rb-1")
+        self.assertEqual((self.last()["method"], self.last()["path"], self.last()["key"]),
+                         ("POST", prefix + "/rollback", "rb-1"))
+        client.close_operation("w", "op-1")
+        self.assertEqual((self.last()["method"], self.last()["path"], self.last()["body"]),
+                         ("POST", "/v1/workspaces/w/operations/op-1/close", {}))
+        client.close_operation("w", "op-1", operation_path="/v1/workspaces/w/bundles")
+        self.assertEqual(self.last()["body"], {"operationPath": "/v1/workspaces/w/bundles"})
         client.list_learning_imports("w", "b")
         self.assertEqual((self.last()["method"], self.last()["path"]), ("GET", prefix + "/tasks/imports"))
         client.export_held_out_tasks("w", "b")
@@ -163,7 +167,7 @@ class ParityTest(unittest.TestCase):
     def test_connection_id_marks_delivery_reads_only(self):
         connection = "0D6B1E8C-0000-4000-8000-000000000001"
         client = AcclimateClient(self.url, "token", "scope", connection_id=connection)
-        Recorder.response = json.loads((FIXTURES / "version-v1.json").read_text())
+        self.recorder.response = json.loads((FIXTURES / "version-v1.json").read_text())
         client.get_version("w", "b", "v")
         self.assertEqual(self.last()["connection"], connection.lower())
         client.list_bundles("w")
@@ -183,7 +187,7 @@ class ParityTest(unittest.TestCase):
             "decision": "keep", "sample": None, "versionId": None, "digest": None,
             "reason": "Keep the incumbent", "model": "optimizer", "inputDigest": "sha256:input",
         }
-        Recorder.response = {"candidates": [candidate], "selection": selection}
+        self.recorder.response = {"candidates": [candidate], "selection": selection}
         actual = self.client.get_learning_round("w", "b", "r")
         self.assertEqual(actual["candidates"], [candidate])
         self.assertEqual(actual["selection"], selection)
@@ -208,7 +212,7 @@ class ParityTest(unittest.TestCase):
                                "optimizerModel": "optimizer"},
             }],
         }
-        Recorder.response = memory
+        self.recorder.response = memory
         self.assertEqual(self.client.get_learning_memory("w", "b", revision=1), memory)
 
     def test_offline_policy_matches_the_typescript_shape(self):
@@ -227,7 +231,7 @@ class ParityTest(unittest.TestCase):
                         self.client, "w", "b", channel="stable", cache_dir=tmp + "/cache",
                         offline=offline,  # type: ignore[arg-type]
                     )
-            self.assertEqual(Recorder.calls, [], "invalid policies must fail before any request")
+            self.assertEqual(self.recorder.calls, [], "invalid policies must fail before any request")
 
 
 class ReferenceDocsTest(unittest.TestCase):
@@ -250,6 +254,12 @@ class ReferenceDocsTest(unittest.TestCase):
         self.assertEqual(sorted(public - documented), [])
         self.assertEqual(sorted(aliases), [], "the deprecated method aliases are gone")
 
+    def test_python_reference_documents_every_non_wire_public_export(self):
+        python_ref = (ROOT / "apps" / "docs" / "content" / "docs" / "reference" / "python-sdk.mdx").read_text()
+        documented = set(re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", python_ref))
+        non_wire = set(acclimate.__all__) - set(types.__all__)
+        self.assertEqual(sorted(non_wire - documented), [])
+
 
 class NamespaceTest(unittest.TestCase):
     def test_removed_workflow_exports_are_absent(self):
@@ -270,9 +280,13 @@ class NamespaceTest(unittest.TestCase):
         self.assertLessEqual(set(types.__all__), set(acclimate.__all__))
 
     def test_every_public_wire_type_is_listed(self):
+        typing_helpers = {"Any", "Generic", "Literal", "NotRequired", "TypedDict", "TypeVar"}
         defined = {
             name for name, value in vars(types).items()
-            if not name.startswith("_") and getattr(value, "__module__", None) == "acclimate.types"
+            if not name.startswith("_") and name not in typing_helpers and (
+                getattr(value, "__module__", None) == "acclimate.types"
+                or get_origin(value) is Literal
+            )
         }
         self.assertLessEqual(defined, set(types.__all__))
 
@@ -292,6 +306,136 @@ class OpenApiContractTest(unittest.TestCase):
         ts_types = (ROOT / "packages" / "sdk" / "src" / "types.ts").read_text()
         body = re.search(r"export interface CreateReleaseRequest \{(.*?)\n\}", ts_types, re.S).group(1)
         self.assertEqual(set(re.findall(r"^\s+(\w+):", body, re.M)), fields)
+
+    def test_core_sdk_schemas_match_openapi_contract(self):
+        schemas = json.loads((ROOT / "contracts" / "openapi.json").read_text())["components"]["schemas"]
+        ts_types = (ROOT / "packages" / "sdk" / "src" / "types.ts").read_text()
+        mappings = [
+            ("BundlePayload", types.BundlePayload, "BundlePayload"),
+            ("CreateBundleRequest", types.CreateBundleRequest, None),
+            ("Bundle", types.Bundle, "Bundle"),
+            ("VersionMetadata", types.VersionMetadata, "VersionMetadata"),
+            ("ChannelResolution", types.ChannelResolution, "ChannelResolution"),
+            ("CreateVersionRequest", types.CreateVersionRequest, "CreateVersionRequest"),
+            ("Promotion", types.Release, "Release"),
+            ("PromotionPage", types.ReleasePage, "ReleasePage"),
+            ("Workspace", types.Workspace, "Workspace"),
+            ("Channel", types.Channel, "Channel"),
+            ("BundleSetupRequest", types.BundleSetupRequest, "BundleSetupRequest"),
+            ("BundleSetup", types.BundleSetup, "BundleSetup"),
+            ("CreateConnectionRequest", types.CreateConnectionRequest, "CreateConnectionRequest"),
+            ("Connection", types.Connection, "Connection"),
+            ("ConnectionObservation", types.ConnectionObservation, "ConnectionObservation"),
+            ("DeliveryReceiptRequest", types.DeliveryReceiptRequest, "DeliveryReceiptRequest"),
+            ("DeliveryReceipt", types.DeliveryReceipt, "DeliveryReceipt"),
+            ("LearningSetting", types.LearningSetting, "LearningSetting"),
+            ("LearningLoopRequest", types.LearningLoopRequest, "LearningLoopRequest"),
+            ("LearningRoundSummary", types.LearningRoundSummary, "LearningRoundSummary"),
+            ("LearningLoop", types.LearningLoop, "LearningLoop"),
+            ("LearningRound", types.LearningRound, "LearningRound"),
+            ("LearningDiagnosis", types.LearningDiagnosis, "LearningDiagnosis"),
+            ("LearningSelection", types.LearningSelection, "LearningSelection"),
+            ("LearningCandidate", types.LearningCandidate, "LearningCandidate"),
+            ("LearningMemory", types.LearningMemory, "LearningMemory"),
+            ("LearningEvaluation", types.LearningEvaluation, "LearningEvaluation"),
+            ("LearningRollout", types.LearningRollout, "LearningRollout"),
+            ("LearningTask", types.LearningTask, "LearningTask"),
+        ]
+        for oa_name, py_td, ts_name in mappings:
+            with self.subTest(schema=oa_name):
+                oa_fields = set(schemas[oa_name]["properties"])
+                py_fields = set(py_td.__annotations__)
+                self.assertEqual(oa_fields, py_fields)
+                if ts_name is not None:
+                    match = re.search(
+                        rf"export interface {ts_name}(?: extends [^\{{]+)? \{{(.*?)\n\}}",
+                        ts_types,
+                        re.S,
+                    )
+                    self.assertIsNotNone(match, ts_name)
+                    ts_fields = set(re.findall(r"^  (\w+)\??:", match.group(1), re.M))
+                    if ts_name == "DeliveryReceipt":
+                        ts_fields |= set(schemas["DeliveryReceiptRequest"]["properties"])
+                    elif ts_name == "LearningRound":
+                        ts_fields |= set(schemas["LearningRoundSummary"]["properties"])
+                    elif ts_name == "LearningLoop":
+                        ts_fields |= set(schemas["LearningLoopRequest"]["properties"]) - {
+                            "taskModel",
+                            "judgeModel",
+                        }
+                    elif ts_name == "LearningRollout":
+                        ts_fields |= {"score", "passed"}
+                    self.assertEqual(oa_fields, ts_fields)
+
+    def test_key_enums_and_metadata_match_openapi_contract(self):
+        spec = json.loads((ROOT / "contracts" / "openapi.json").read_text())
+        schemas = spec["components"]["schemas"]
+        ts_types = (ROOT / "packages" / "sdk" / "src" / "types.ts").read_text()
+        sdk_version = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text())["version"]
+        self.assertEqual(spec["info"]["version"], sdk_version)
+        for path, methods in spec["paths"].items():
+            for method, operation in methods.items():
+                if method.lower() in {"get", "post", "put", "patch", "delete"}:
+                    with self.subTest(route=f"{method.upper()} {path}"):
+                        self.assertTrue(operation.get("operationId"))
+                        self.assertNotEqual(set(operation.get("responses", {})), {"default"})
+
+        def ts_union(name: str) -> set[str]:
+            match = re.search(rf"export type {name} =\s*(.*?);", ts_types, re.S)
+            self.assertIsNotNone(match, name)
+            return set(re.findall(r"'([^']+)'", match.group(1)))
+
+        def py_enum(annotation: object) -> set[str]:
+            values: set[str] = set()
+            for arg in get_args(annotation):
+                if get_args(arg):
+                    values |= py_enum(arg)
+                else:
+                    values.add(arg)
+            return values
+
+        enum_checks = [
+            (
+                "CompatibilityTarget",
+                set(schemas["CompatibilityTarget"]["enum"]),
+                py_enum(types.CompatibilityTarget),
+                ts_union("CompatibilityTarget"),
+            ),
+            (
+                "FileKind",
+                set(schemas["BundlePayload"]["properties"]["files"]["items"]["properties"]["kind"]["enum"]),
+                py_enum(types.FileKind),
+                ts_union("FileKind"),
+            ),
+            (
+                "BundleOrigin",
+                set(schemas["Bundle"]["properties"]["origin"]["enum"]),
+                py_enum(types.BundleOrigin),
+                ts_union("BundleOrigin"),
+            ),
+            (
+                "ConnectionCredentialKind",
+                set(schemas["IssueConnectionCredentialRequest"]["properties"]["kind"]["enum"]),
+                py_enum(types.ConnectionCredentialKind),
+                ts_union("ConnectionCredentialKind"),
+            ),
+            (
+                "LearningLoopStatus",
+                set(schemas["LearningLoop"]["properties"]["status"]["enum"]),
+                py_enum(types.LearningLoopStatus),
+                ts_union("LearningLoopStatus"),
+            ),
+            (
+                "LearningEvaluationStatus",
+                set(schemas["LearningEvaluation"]["properties"]["status"]["enum"]),
+                py_enum(types.LearningEvaluationStatus),
+                ts_union("LearningEvaluationStatus"),
+            ),
+        ]
+        for label, oa_values, py_values, ts_values in enum_checks:
+            with self.subTest(enum=label):
+                self.assertEqual(oa_values, py_values)
+                self.assertEqual(oa_values, ts_values)
 
 
 class PythonVersionGuardTest(unittest.TestCase):

@@ -1,15 +1,23 @@
-import hashlib
-import http.server
-import json
 import os
 from pathlib import Path
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
 from uuid import uuid4
-from acclimate import Acclimate, UsageError
+
+try:
+    from _fake_service import path_only, payload_sha256, serve_fake_http
+except ImportError:
+    from tests._fake_service import path_only, payload_sha256, serve_fake_http
+from acclimate import (
+    Acclimate,
+    DeliveryReporter,
+    HttpRequest,
+    HttpResponse,
+    Job,
+    UsageError,
+    resolve_and_cache,
+)
 
 
 class DeliveryService:
@@ -22,60 +30,38 @@ class DeliveryService:
             "id": str(uuid4()),
             "bundleId": self.bundle,
             "parentVersionId": None,
-            "digest": "sha256:" + hashlib.sha256(self.payload).hexdigest(),
+            "digest": payload_sha256(self.payload),
             "createdAt": "2026-11-20T00:00:00Z",
         }
+        self.receipts: list[dict] = []
 
-    def respond(self, path, method, body, key, authorization):
+    def respond(self, method: str, raw_path: str, headers: dict[str, str], body: bytes):
+        path = path_only(raw_path)
+        if path.endswith("/receipts") and method == "POST":
+            import json
+            self.receipts.append(json.loads(body))
+            return 200, {}
         if path.endswith("/bundles"):
-            return {
+            return 200, {
                 "items": [{"id": self.bundle, "name": "support"}],
                 "nextCursor": None,
             }
         if path.endswith("/channels/stable"):
-            return {"channel": "stable", "revision": "1", "version": self.version}
+            return 200, {"channel": "stable", "revision": "1", "version": self.version}
         if path.endswith("/payload"):
-            return self.payload
+            return 200, self.payload
         if path.endswith(self.version["id"]):
-            return self.version
-        return {"error": {"code": "not_found"}}, 404
+            return 200, self.version
+        return 404, {"error": {"code": "not_found"}}
 
 
 class JobDeliveryTest(unittest.TestCase):
     def setUp(self):
-        self.service = service = DeliveryService()
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def handle_request(self):
-                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                result = service.respond(
-                    urlsplit(self.path).path,
-                    self.command,
-                    json.loads(raw) if raw else None,
-                    self.headers.get("Idempotency-Key"),
-                    self.headers.get("Authorization"),
-                )
-                result, status = result if isinstance(result, tuple) else (result, 200)
-                data = (
-                    result if isinstance(result, bytes) else json.dumps(result).encode()
-                )
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            do_GET = do_POST = handle_request
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        self.url = f"http://127.0.0.1:{server.server_port}"
+        self.service = DeliveryService()
+        server_ctx = serve_fake_http(self.service.respond)
+        server = server_ctx.__enter__()
+        self.addCleanup(server_ctx.__exit__, None, None, None)
+        self.url = server.url
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def test_job_pins_version_and_stages_isolated_copy(self):
@@ -100,6 +86,71 @@ class JobDeliveryTest(unittest.TestCase):
                 prepared.version["version"]["digest"],
                 job.version["version"]["digest"],
             )
+
+    def test_acclimate_options_selection_and_receipt_retention(self):
+        conn = "a7100000-0000-4000-8000-000000000001"
+        sdk = Acclimate(
+            self.url,
+            "w",
+            "token",
+            cache_dir=self.tmp / "cache",
+            scope="custom-scope",
+            connection_id=conn,
+        )
+        self.assertEqual(sdk.client.scope, "custom-scope")
+        self.assertEqual(sdk.client.connection_id, conn)
+
+        with self.assertRaises(UsageError) as err:
+            sdk.job("support", channel="stable", version_id=self.service.version["id"])
+        self.assertEqual(err.exception.field, "selection")
+
+        reporter = DeliveryReporter(sdk.client, "w", conn)
+        try:
+            # Defaults to channel="stable" when both channel and version_id are omitted.
+            job = sdk.job("support", reporter=reporter)
+            with job.prepare() as prepared:
+                receipt = prepared.report_started()
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt["stage"], "started")
+                # Job.report_started() shares the bound start receipt without duplicating it.
+                self.assertEqual(job.report_started(), receipt)
+            job.cleanup()
+            self.assertTrue(reporter.wait(2))
+            self.assertEqual(
+                [e["stage"] for e in self.service.receipts],
+                ["resolved", "downloaded", "verified", "prepared", "started"],
+            )
+
+            # Offline pinned version via Acclimate.job(version_id=..., offline=...)
+            pinned_id = self.service.version["id"]
+            self.service.receipts.clear()
+            direct_version = resolve_and_cache(
+                sdk.client,
+                "w",
+                self.service.bundle,
+                cache_dir=str(self.tmp / "cache"),
+                version_id=pinned_id,
+                reporter=reporter,
+            )
+            direct_job = Job(direct_version)
+            with direct_job.prepare() as prepared_direct:
+                self.assertIsNotNone(prepared_direct.report_started())
+            self.assertTrue(reporter.wait(2))
+            self.assertIn("prepared", [e["stage"] for e in self.service.receipts])
+            self.assertIn("started", [e["stage"] for e in self.service.receipts])
+        finally:
+            reporter.close()
+
+        # Custom transport is forwarded by Acclimate.
+        seen: list[HttpRequest] = []
+
+        def transport(req: HttpRequest) -> HttpResponse:
+            seen.append(req)
+            return HttpResponse(200, {}, b"ok")
+
+        custom_sdk = Acclimate("https://service.example", "w", "token", transport=transport)
+        self.assertEqual(custom_sdk.client.health(), "ok")
+        self.assertEqual(len(seen), 1)
 
 
 class PagedBundles:
@@ -141,3 +192,7 @@ class BundleLookupTest(unittest.TestCase):
         with self.assertRaises(UsageError) as raised:
             self.acclimate(PagedBundles([("a", "other")]))._bundle_id("support")
         self.assertEqual(raised.exception.field, "bundle")
+
+
+if __name__ == "__main__":
+    unittest.main()

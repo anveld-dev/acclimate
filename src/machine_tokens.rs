@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
 };
@@ -148,13 +148,16 @@ fn view(r: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
-fn private(value: Value, status: StatusCode) -> axum::response::Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(value),
-    )
-        .into_response()
+async fn lock_workspace_tokens(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project: &str,
+) -> ApiResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("machine-tokens:{project}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -264,6 +267,7 @@ async fn issue(
         return Err(invalid("Reason must be nonempty and at most 1024 bytes"));
     }
     let (mut tx, a) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
+    lock_workspace_tokens(&mut tx, &p).await?;
     let (row, secret) = insert(&mut tx, &p, &q.name, &rights, days, &a.principal, None).await?;
     let id: Uuid = row.get("id");
     event(
@@ -277,10 +281,11 @@ async fn issue(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok(private(
-        json!({"token": view(&row), "secret": secret}),
+    Ok((
         StatusCode::CREATED,
-    ))
+        Json(json!({"token": view(&row), "secret": secret})),
+    )
+        .into_response())
 }
 
 async fn list(
@@ -297,10 +302,11 @@ async fn list(
     .await
     .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(private(
-        json!({"items": rows.iter().map(view).collect::<Vec<_>>()}),
+    Ok((
         StatusCode::OK,
-    ))
+        Json(json!({"items": rows.iter().map(view).collect::<Vec<_>>()})),
+    )
+        .into_response())
 }
 
 async fn events(
@@ -332,7 +338,7 @@ async fn events(
             })
         })
         .collect();
-    Ok(private(json!({ "items": items }), StatusCode::OK))
+    Ok((StatusCode::OK, Json(json!({ "items": items }))).into_response())
 }
 
 async fn locked(
@@ -378,7 +384,7 @@ async fn revoke(
     // Revocation is idempotent; the first reason is retained.
     if row.get::<Option<DateTime<Utc>>, _>("revoked_at").is_some() {
         tx.commit().await.map_err(db)?;
-        return Ok(private(json!({"token": view(&row)}), StatusCode::OK));
+        return Ok((StatusCode::OK, Json(json!({"token": view(&row)}))).into_response());
     }
     let row = sqlx::query("UPDATE machine_tokens SET revoked_at=now(),revoked_by=$3,revoke_reason=$4 WHERE project_id=$1 AND id=$2 RETURNING *")
         .bind(&p).bind(row.get::<Uuid, _>("id")).bind(&a.principal).bind(&q.reason)
@@ -394,7 +400,7 @@ async fn revoke(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok(private(json!({"token": view(&row)}), StatusCode::OK))
+    Ok((StatusCode::OK, Json(json!({"token": view(&row)}))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -437,6 +443,7 @@ async fn rotate(
         return Err(invalid("Reason must be nonempty and at most 1024 bytes"));
     }
     let (mut tx, a) = auth::open_transaction(&s, &h, &p, ADMIN_POLICY).await?;
+    lock_workspace_tokens(&mut tx, &p).await?;
     let previous = locked(&mut tx, &p, &id).await?;
     let previous_id: Uuid = previous.get("id");
     let active: bool = sqlx::query_scalar(
@@ -453,22 +460,36 @@ async fn rotate(
             "Only an active token can be rotated; issue a new token instead",
         ));
     }
-    let (row, secret) = insert(
-        &mut tx,
-        &p,
-        &previous.get::<String, _>("name"),
-        &previous.get::<Vec<String>, _>("rights"),
-        days,
-        &a.principal,
-        Some(previous_id),
-    )
-    .await?;
-    let previous = if overlap == 0 {
-        sqlx::query("UPDATE machine_tokens SET revoked_at=now(),revoked_by=$2,revoke_reason='Rotated' WHERE id=$1 RETURNING *")
-            .bind(previous_id).bind(&a.principal).fetch_one(&mut *tx).await.map_err(db)?
+    let name = previous.get::<String, _>("name");
+    let rights = previous.get::<Vec<String>, _>("rights");
+    let (row, secret, previous) = if overlap == 0 {
+        let previous = sqlx::query("UPDATE machine_tokens SET revoked_at=now(),revoked_by=$2,revoke_reason='Rotated' WHERE id=$1 RETURNING *")
+            .bind(previous_id).bind(&a.principal).fetch_one(&mut *tx).await.map_err(db)?;
+        let (row, secret) = insert(
+            &mut tx,
+            &p,
+            &name,
+            &rights,
+            days,
+            &a.principal,
+            Some(previous_id),
+        )
+        .await?;
+        (row, secret, previous)
     } else {
-        sqlx::query("UPDATE machine_tokens SET expires_at=LEAST(expires_at,now()+make_interval(secs=>$2)) WHERE id=$1 RETURNING *")
-            .bind(previous_id).bind(overlap as f64).fetch_one(&mut *tx).await.map_err(db)?
+        let (row, secret) = insert(
+            &mut tx,
+            &p,
+            &name,
+            &rights,
+            days,
+            &a.principal,
+            Some(previous_id),
+        )
+        .await?;
+        let previous = sqlx::query("UPDATE machine_tokens SET expires_at=LEAST(expires_at,now()+make_interval(secs=>$2)) WHERE id=$1 RETURNING *")
+            .bind(previous_id).bind(overlap as f64).fetch_one(&mut *tx).await.map_err(db)?;
+        (row, secret, previous)
     };
     let successor: Uuid = row.get("id");
     event(
@@ -492,10 +513,11 @@ async fn rotate(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok(private(
-        json!({"token": view(&row), "secret": secret, "previous": view(&previous)}),
+    Ok((
         StatusCode::CREATED,
-    ))
+        Json(json!({"token": view(&row), "secret": secret, "previous": view(&previous)})),
+    )
+        .into_response())
 }
 
 #[cfg(test)]

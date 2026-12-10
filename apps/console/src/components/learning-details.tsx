@@ -66,9 +66,9 @@ export function VersionId({
   return (
     <span className="inline-flex items-center gap-1.5 align-middle">
       {href ? (
-        <a className="underline" href={href}>
+        <ConsoleLink className="underline" href={href}>
           {short}
-        </a>
+        </ConsoleLink>
       ) : (
         short
       )}
@@ -167,8 +167,8 @@ function CandidateChanges({
             <DisclosureContent>
               {changes.edits
                 .filter((edit) => edit.path === path)
-                .map(({ oldText, newText }) => (
-                  <Diff key={oldText} before={oldText} after={newText} />
+                .map(({ oldText, newText }, index) => (
+                  <Diff key={`${index}:${oldText}`} before={oldText} after={newText} />
                 ))}
             </DisclosureContent>
           </Disclosure>
@@ -447,11 +447,11 @@ export function ImprovementMemory({ memory }: { memory: LearningMemory }) {
             <p>{problem.rootCause}</p>
             <p className="text-muted-foreground">Opened in round {problem.openedRound}</p>
           </div>
-          {problem.attempts.map((attempt) => {
+          {problem.attempts.map((attempt, index) => {
             const record = records.get(attempt.round);
             const provenance = record?.provenance ?? attempt.provenance;
             return (
-              <Disclosure key={attempt.round}>
+              <Disclosure key={`${attempt.round}:${attempt.sample}:${index}`}>
                 <DisclosureTrigger>
                   Round {attempt.round} · sample {attempt.sample}
                   {attempt.accepted && ' · Accepted'}

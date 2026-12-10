@@ -2,7 +2,6 @@
 """Run executable user behaviors against disposable local services."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,15 +10,56 @@ import subprocess
 import sys
 import tempfile
 
-ROOT=Path(__file__).resolve().parents[2]
-if __name__ == '__main__' and (sys.version_info < (3,11) or importlib.util.find_spec('behave') is None):
-    python=ROOT/'.venv-bdd/bin/python'
-    if python.exists() and Path(sys.executable)!=python:
-        os.execv(str(python),[str(python),__file__,*sys.argv[1:]])
-    sys.exit('Use Python 3.11+ to install BDD dependencies: python3 -m venv .venv-bdd && .venv-bdd/bin/pip install -r scripts/bdd/requirements.txt')
-sys.path.insert(0,str(ROOT))
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.testing.runtime import ensure_venv_python
+
+if __name__ == '__main__':
+    ensure_venv_python(
+        (3, 11),
+        ROOT / '.venv-bdd',
+        'Use Python 3.11+ to install BDD dependencies: python3 -m venv .venv-bdd && .venv-bdd/bin/pip install -r scripts/bdd/requirements.txt',
+        require_module='behave',
+        script=__file__,
+    )
 from scripts.bdd.coverage import write_report, catalog
 from scripts.productization.qualify import pg_bin
+
+
+BEHAVIOR_WEIGHTS = {
+    'UI-LEARNING-01': 120,
+    'LEARNING-01': 100,
+    'RUNTIME-01': 60,
+    'NATIVE-WALK-01': 40,
+}
+LANE_CASE_WEIGHTS = {
+    'browser': 8,
+    'runtime': 10,
+    'sdk': 3,
+    'identity': 3,
+    'service': 1,
+}
+
+
+def behavior_weight(identifier, spec):
+    if identifier in BEHAVIOR_WEIGHTS:
+        return BEHAVIOR_WEIGHTS[identifier]
+    return spec.get('cases', 1) * LANE_CASE_WEIGHTS.get(spec.get('lane'), 1)
+
+
+def shard_partition(inventory, count):
+    bins = [[] for _ in range(count)]
+    loads = [0] * count
+    ordered = sorted(
+        inventory.items(),
+        key=lambda item: (-behavior_weight(item[0], item[1]), item[0]),
+    )
+    for identifier, spec in ordered:
+        target = min(range(count), key=lambda idx: (loads[idx], idx))
+        bins[target].append(identifier)
+        loads[target] += behavior_weight(identifier, spec)
+    return bins
 
 
 def run_behave(command, out, parallel):
@@ -74,7 +114,7 @@ def main():
         index, count=args.shard
         if not 1 <= index <= count <= len(inventory):
             parser.error('--shard requires 1 <= INDEX <= COUNT <= the number of behaviors')
-        shard_tags=' or '.join('@'+identifier for identifier in sorted(inventory)[index-1::count])
+        shard_tags=' or '.join('@'+identifier for identifier in sorted(shard_partition(inventory, count)[index-1]))
     out=args.output.resolve() if args.output else ROOT/'artifacts'/('bdd-dev' if args.dev_console else 'bdd')
     out.mkdir(parents=True,exist_ok=True)
     out.chmod(0o700)
@@ -85,7 +125,8 @@ def main():
     if not args.skip_build:
         for command in [['scripts/cargo-agent','build','--locked'],['npm','run','build:packages']]+([['npm','run','build:console']] if args.lane in ['all','browser','runtime'] else []):
             subprocess.run(command,check=True)
-    subprocess.run([sys.executable,'-m','unittest','scripts.bdd.test_coverage'],check=True)
+    if not args.shard:
+        subprocess.run([sys.executable,'-m','unittest','scripts.bdd.test_coverage'],check=True)
     command=[sys.executable,'-m','behave','features','-D','pg_bin='+pg,'-D','artifact_dir='+str(out),'--format','progress','--outfile','-','--junit','--junit-directory',str(out/'junit')]
     if args.dev_console: command+=['-D','console_mode=dev']
     lanes={'service':'not @browser and not @sdk and not @adapter and not @runtime','sdk':'@sdk','browser':'@browser','identity':'@adapter','runtime':'@runtime'}

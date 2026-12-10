@@ -733,10 +733,6 @@
   color: var(--ink-3);
 }
 
-.lp-syn-fn[data-mark] {
-  box-shadow: inset 0 -2px 0 var(--signal);
-}
-
 /* The terminal: a dark card in both themes. */
 .lp-code[data-terminal] {
   width: min(100%, 38rem);

@@ -1,12 +1,10 @@
 use super::{ModelError, ModelFuture, ModelOutcome, OptimizerModel, OptimizerPrompt};
-use regex::Regex;
+use acclimate_executor_protocol::{
+    is_context_overflow as protocol_context_overflow, parse_retry_after_at, usage_total_tokens,
+};
 use reqwest::{Response, StatusCode, Url};
 use serde_json::{Value, json};
-use std::{
-    io,
-    sync::{Arc, LazyLock},
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 pub struct OpenAiModel {
     endpoint: Url,
@@ -140,9 +138,7 @@ impl OpenAiModel {
                         .headers()
                         .get(reqwest::header::RETRY_AFTER)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0)
-                        .min(MAX_RETRY_AFTER_SECONDS);
+                        .map_or(0, |v| parse_retry_after(v, chrono::Utc::now()));
                     tokens = tokens.saturating_add(read_error_usage_tokens(resp).await);
                     status_error(status)
                 }
@@ -182,6 +178,12 @@ impl OpenAiModel {
 
 const MAX_RETRY_AFTER_SECONDS: u64 = 600;
 
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> u64 {
+    parse_retry_after_at(value, now)
+        .unwrap_or(0)
+        .min(MAX_RETRY_AFTER_SECONDS)
+}
+
 fn validate_effort(effort: Option<&str>) -> io::Result<()> {
     match effort {
         None | Some("low" | "medium" | "high" | "xhigh" | "max" | "ultra") => Ok(()),
@@ -219,10 +221,16 @@ struct DecodeOutcome {
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 fn usage_tokens(body: &Value) -> i64 {
-    body["usage"]["total_tokens"]
-        .as_i64()
-        .filter(|v| *v >= 0)
-        .unwrap_or(0)
+    usage_total_tokens(&body["usage"])
+}
+
+fn is_context_overflow(body: &Value) -> bool {
+    let err = &body["error"];
+    protocol_context_overflow(
+        err["code"].as_str(),
+        err["type"].as_str(),
+        err["message"].as_str(),
+    )
 }
 
 async fn read_error_usage_tokens(mut response: Response) -> i64 {
@@ -294,18 +302,9 @@ async fn decode(mut response: Response) -> DecodeOutcome {
     }
     let outer = serde_json::from_slice::<Value>(&raw);
     if status == StatusCode::BAD_REQUEST {
-        static CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"(?i)context (length|window)|maximum context|prompt is too long|too many (input )?tokens"
-        ).expect("valid context pattern")
-        });
         if let Ok(body) = outer {
             let tokens = usage_tokens(&body);
-            if body["error"]["code"] == "context_length_exceeded"
-                || body["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| CONTEXT.is_match(message))
-            {
+            if is_context_overflow(&body) {
                 return model_error(ModelError::ContextTooLarge, tokens);
             }
             return model_error(status_error(status), tokens);
@@ -391,5 +390,59 @@ mod tests {
         for effort in ["", "minimal", "High", "high ", "none"] {
             assert!(validate_effort(Some(effort)).is_err());
         }
+    }
+
+    #[test]
+    fn usage_tokens_falls_back_to_prompt_plus_completion() {
+        assert_eq!(usage_tokens(&json!({"usage": {"total_tokens": 42}})), 42);
+        assert_eq!(
+            usage_tokens(&json!({"usage": {"prompt_tokens": 11, "completion_tokens": 19}})),
+            30
+        );
+        assert_eq!(usage_tokens(&json!({"usage": {"prompt_tokens": 15}})), 15);
+        assert_eq!(
+            usage_tokens(&json!({"usage": {"prompt_tokens": -1, "completion_tokens": 10}})),
+            0
+        );
+        assert_eq!(usage_tokens(&json!({})), 0);
+    }
+
+    #[test]
+    fn parse_retry_after_handles_trimmed_seconds_and_http_dates() {
+        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_retry_after(" 15 ", now), 15);
+        assert_eq!(parse_retry_after("999", now), MAX_RETRY_AFTER_SECONDS);
+        assert_eq!(
+            parse_retry_after(" Wed, 21 Oct 2015 07:28:45 GMT ", now),
+            45
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:45:00 GMT", now),
+            MAX_RETRY_AFTER_SECONDS
+        );
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:27:00 GMT", now), 0);
+        assert_eq!(parse_retry_after("not-a-date", now), 0);
+    }
+
+    #[test]
+    fn bad_request_context_overflow_matches_code_type_and_message() {
+        for (field, value) in [
+            ("code", "context_length_exceeded"),
+            ("type", "maximum_context"),
+            ("code", "too_many_input_tokens"),
+            ("message", "Too many input tokens for model"),
+            ("message", "This model's context window was exceeded"),
+            ("message", "Prompt is too long"),
+        ] {
+            assert!(
+                is_context_overflow(&json!({"error": {field: value}})),
+                "{field}={value}"
+            );
+        }
+        assert!(!is_context_overflow(
+            &json!({"error": {"code": "invalid_request", "message": "bad field"}})
+        ));
     }
 }

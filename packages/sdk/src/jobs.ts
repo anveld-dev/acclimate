@@ -1,7 +1,7 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import { AcclimateClient, type ClientOptions } from './client.js';
 import type { OfflinePolicy } from './cache.js';
-import { NOTIFY_PREPARED, notifyDeliveryPrepared } from './delivery-source.js';
+import { BIND_RECEIPTS, NOTIFY_PREPARED, notifyDeliveryPrepared } from './delivery-source.js';
 import {
   prepareFiles,
   type Delivery,
@@ -83,7 +83,7 @@ export function createAcclimate(options: AcclimateOptions = {}) {
     baseUrl = process.env.ACCLIMATE_URL,
     token = process.env.ACCLIMATE_TOKEN,
     workspaceId = process.env.ACCLIMATE_WORKSPACE,
-    scope = workspaceId,
+    scope = options.connectionId ? options.connectionId.toLowerCase() : workspaceId,
     cacheDir,
     ...clientOptions
   } = options;
@@ -133,6 +133,11 @@ export function createAcclimate(options: AcclimateOptions = {}) {
         prepareOptions?: PrepareOptions,
       ) {
         const snapshot = structuredClone(verified);
+        Object.defineProperty(snapshot, BIND_RECEIPTS, {
+          value: () => delivery.reportStarted(),
+          enumerable: false,
+          configurable: false,
+        });
         if (typeof destination === 'function') {
           const result = destination(snapshot);
           if (result !== null && (typeof result === 'object' || typeof result === 'function') && 'then' in result && typeof (result as PromiseLike<unknown>).then === 'function') {

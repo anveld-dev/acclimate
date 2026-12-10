@@ -4,6 +4,7 @@ import type { KcContext } from 'keycloakify/login/KcContext';
 import DefaultPage from 'keycloakify/login/DefaultPage';
 import DefaultTemplate from 'keycloakify/login/Template';
 import type { TemplateProps, ClassKey } from 'keycloakify/login/TemplateProps';
+import { AcclimateMark } from '@acclimate/brand/mark';
 
 const UserProfileFormFields = lazy(() => import('keycloakify/login/UserProfileFormFields'));
 
@@ -19,33 +20,13 @@ const classes = {
   kcFormSocialAccountListButtonClass: 'auth-provider', kcSignUpClass: 'auth-info',
 } satisfies Partial<Record<ClassKey, string>>;
 
-// The Acclimate bench mark: an upward arrow under the vermilion level line.
-function AcclimateMark() {
-  return (
-    <svg viewBox="0 0 40 40" aria-hidden="true">
-      <path
-        d="M7.5 7.5H32.5"
-        className="auth-mark-level"
-        stroke="currentColor"
-        strokeWidth="5"
-        strokeLinecap="round"
-      />
-      <path
-        d="M7.5 32.5L20 15L32.5 32.5M20 15V32.5"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function Template(props: TemplateProps<KcContext, I18n>) {
   return (
     <main className="auth-page" data-acclimate-theme="keycloakify">
-      <div className="auth-brand"><AcclimateMark /><span>Acclimate</span></div>
+      <div className="auth-brand">
+        <AcclimateMark className="auth-mark-svg" levelClassName="auth-mark-level" />
+        <span>Acclimate</span>
+      </div>
       <DefaultTemplate {...props} doUseDefaultCss={false} classes={classes} />
     </main>
   );

@@ -1,4 +1,5 @@
 import type { BundleScope } from './server/selection';
+import { isScopeIdentifier } from './lib/identifiers';
 
 export type WorkspaceView =
   | 'bundles'
@@ -49,7 +50,7 @@ export function bundleHref(
 export function parseConsoleLocation(path: string): ConsoleLocation | null {
   try {
     const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
-    if (parts[0] !== 'w' || !parts[1] || parts.some((p) => !/^[^\x00-\x20\x7f/]{1,200}$/.test(p)))
+    if (parts[0] !== 'w' || !parts[1] || parts.some((p) => !isScopeIdentifier(p)))
       return null;
     const workspaceId = parts[1];
     if (parts.length === 3 && ['bundles', 'connections', 'delivery'].includes(parts[2]))

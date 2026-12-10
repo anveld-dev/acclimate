@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [dependencies]
+acclimate-executor-protocol = { path = "executor/protocol" }
 acclimate-provider-address = { path = "executor/provider-address" }
 regex = "1"
 ring = "0.17"
@@ -35,7 +36,7 @@ todo = "deny"
 unimplemented = "deny"
 
 [workspace]
-members = ["executor"]
+members = ["executor", "executor/protocol"]
 resolver = "3"
 
 [profile.dev]

@@ -79,7 +79,7 @@ export interface ListOptions {
 export interface Workspace {
   id: string;
   name: string;
-  role: string;
+  role: 'incumbent' | 'candidate' | 'retained' | (string & {});
 }
 export type BundleOrigin = 'created' | 'example' | 'imported' | 'unknown';
 export interface BundleSetupRequest {
@@ -195,7 +195,14 @@ export interface LearningLoop extends Omit<LearningLoopRequest, 'taskModel' | 'j
   admittedHeldOut: number;
   alert: { kind: 'regression-check-incomplete'; roundId: string; versionId: string } | { kind?: undefined; reverted?: boolean; roundId: string; score: number; previousScore: number; passRate?: number; previousPassRate?: number; flippedTasks: number } | null;
   setting: LearningSetting;
-  waiting: string | null;
+  waiting:
+    | 'daily-cap'
+    | 'no-new-evidence'
+    | 'no-executor'
+    | 'models-not-allowed'
+    | 'provider-unavailable'
+    | (string & {})
+    | null;
   /** When the next round can start, for the `daily-cap` and `provider-unavailable` waits. */
   nextRoundAt?: string | null;
   /** While waiting with `no-new-evidence`, how many more evolve tasks must be added or changed. */
@@ -220,7 +227,7 @@ export interface LearningRoundSummary {
   diff: LearningCandidate['changes'];
   diagnosis: LearningDiagnosis | null;
   evolveScore: number | null;
-  trigger: string;
+  trigger: 'start' | 'resume' | 'adoption' | 'task-change' | 'retry' | (string & {});
   incumbentReused: boolean;
   taskModel: string | null;
   judgeModel: string | null;
@@ -231,10 +238,15 @@ export interface LearningRoundSummary {
     | 'scoring_held_out' | 'completed' | 'failed' | 'stopped';
   decision: 'adopted' | 'kept' | null;
   reason: 'selector-kept' | 'no-candidates' | 'no-survivors' | 'no-evaluated-candidates'
-    | 'no-admissible-candidates' | 'no-matching-executor' | 'channel-moved' | 'incumbent-evaluation-failed' | 'optimizer-unavailable'
+    | 'no-admissible-candidates' | 'no-matching-executor' | 'channel-moved' | 'incumbent-evaluation-failed'
+    | 'candidate-evaluation-failed' | 'optimizer-unavailable'
     | 'optimizer-context-too-large' | 'selector-unavailable' | 'provider-unavailable' | 'stopped' | null;
   /** The first failed rollout of the evaluation that ended the round. A held-out failure has no message. */
   failureCause?: LearningFailureCause | null;
+  progress?: { scored: number; total: number };
+  reverted?: boolean;
+  confirmedParentScore?: number | null;
+  confirmedAdoptionScore?: number | null;
   parentVersionId: string;
   adoptedSample: number | null;
   adoptedVersionId: string | null;
@@ -250,10 +262,6 @@ export interface LearningFailureCause {
 }
 export interface LearningRound extends LearningRoundSummary {
   channel: string;
-  progress?: {scored:number; total:number};
-  reverted?: boolean;
-  confirmedParentScore?: number|null;
-  confirmedAdoptionScore?: number|null;
   channelRevision: string;
   evolveRevision: number;
   memoryRevision: number;
@@ -301,7 +309,7 @@ export interface LearningCandidate {
 export type LearningEvaluationStatus = 'queued' | 'running' | 'scored' | 'failed' | 'cancelled';
 export interface LearningEvaluation {
   roundId: string;
-  role: string;
+  role: 'incumbent' | 'candidate' | 'retained' | (string & {});
   sample: number | null;
   split: 'evolve' | 'heldOut';
   versionId: string;
@@ -388,16 +396,24 @@ export interface LearningTaskEdit {
 
 export interface LearningTask {
   taskId: string;
+  group?: string;
   input: Json;
   grader: {type:'exact';expected:Json} | {type:'criteria';criteria:string[];reference?:Json};
-  source: string;
+  source: 'console' | 'import' | (string & {});
+  author?: string | null;
   sourceFile?: string|null;
   sourceRow?: number|null;
-  admissionReason?:string|null;
-  flagReason?:string|null;
+  admissionReason?:
+    | 'reference-failed'
+    | 'empty-passed'
+    | 'judge-unstable'
+    | 'check-failed'
+    | (string & {})
+    | null;
+  flagReason?: 'rollout-error' | 'judge-disagreement' | 'persistent-failure' | (string & {}) | null;
   confirmedBy?:string|null;
-  split: string;
-  admission: string;
+  split: 'evolve' | 'held-out' | (string & {});
+  admission: 'pending' | 'admitted' | 'set-aside' | (string & {});
   addedRevision: number;
 }
 

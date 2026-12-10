@@ -1,12 +1,13 @@
-import type { DeliveryReceiptRequest } from '../../sdk/src/types.js';
 import {
   nativeSource,
+  type AcclimateTelemetryAttributes,
+  type BundleSkill,
+  type DeliveryReceiptRequest,
   type NativeInput,
   type PrepareInProcessOptions,
+  type SkillSummary,
   type SkillToolJsonSchema,
-} from '../../sdk/src/plugin-prep.js';
-import type { BundleSkill, SkillSummary } from '../../sdk/src/skills.js';
-import type { AcclimateTelemetryAttributes } from '../../sdk/src/telemetry.js';
+} from '@anveld/acclimate-sdk';
 
 export type PrepareAiSdkOptions = PrepareInProcessOptions;
 
@@ -150,7 +151,12 @@ export function prepare(
   };
 }
 
-/** Convenience wrapper returning only the Vercel AI SDK language-model middleware. */
+/**
+ * Convenience wrapper returning only the Vercel AI SDK language-model middleware.
+ * Pass a `VerifiedVersion` when you do not own a delivery lifecycle; when
+ * passing a `DeliveredVersion` (such as `client.prepare()` output), call
+ * `prepare()` instead so your caller retains and awaits `cleanup()`.
+ */
 export function createAcclimateMiddleware(
   input: NativeInput,
   options: PrepareAiSdkOptions = {},

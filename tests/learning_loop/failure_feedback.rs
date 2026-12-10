@@ -111,9 +111,9 @@ async fn wait_out(f: &Fixture, round: &Value, minutes: i64) {
         timestamp(&state["nextRoundAt"]),
         timestamp(&round["endedAt"]) + chrono::Duration::minutes(minutes)
     );
-    // The worker ticks every 500 ms, so this covers several ticks without a new round.
+    // The worker ticks every 25 ms, so this covers several ticks without a new round.
     let rounds = round_count(f).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(round_count(f).await, rounds);
     sqlx::query(
         "UPDATE learning_rounds SET ended_at=ended_at-make_interval(mins=>$2) WHERE number=$1",

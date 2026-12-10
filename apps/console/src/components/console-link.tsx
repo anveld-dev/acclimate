@@ -1,4 +1,4 @@
-import { Link } from '@tanstack/react-router';
+import { Link, useRouter } from '@tanstack/react-router';
 import type { AnchorHTMLAttributes } from 'react';
 
 export function consoleDestination(href: string) {
@@ -20,6 +20,14 @@ export function ConsoleLink({
   /** Mark the link current only for an exact path and search match; callers own aria-current. */
   exactActive?: boolean;
 }) {
+  const router = useRouter({ warn: false });
+  if (!router) {
+    return (
+      <a href={href} {...props}>
+        {children}
+      </a>
+    );
+  }
   return (
     <Link
       {...consoleDestination(href)}

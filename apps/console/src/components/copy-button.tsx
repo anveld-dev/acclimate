@@ -11,6 +11,9 @@ export function CopyButton({
   className,
   size = 'sm',
   iconOnly = false,
+  variant = 'outline',
+  tooltip = true,
+  title,
 }: {
   value: string;
   label?: string;
@@ -18,6 +21,9 @@ export function CopyButton({
   className?: string;
   size?: 'sm' | 'default';
   iconOnly?: boolean;
+  variant?: 'outline' | 'ghost';
+  tooltip?: boolean;
+  title?: string;
 }) {
   const [status, setStatus] = useState('');
   const currentValue = useRef(value);
@@ -31,8 +37,9 @@ export function CopyButton({
   const control = (
     <Button
       type="button"
-      variant="outline"
+      variant={variant}
       size={iconOnly ? 'icon' : size}
+      title={title}
       className={`${iconOnly ? 'size-9 min-h-9 min-w-9' : ''} ${className ?? ''}`}
       disabled={disabled}
       aria-label={status === 'Copied.' ? `Copied — ${label}` : label}
@@ -58,7 +65,7 @@ export function CopyButton({
   );
   return (
     <span className="inline-flex max-w-full flex-wrap items-center gap-2">
-      {iconOnly ? (
+      {iconOnly && tooltip ? (
         <Tooltip>
           <TooltipTrigger asChild data-slot="button">
             {control}

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -171,7 +171,7 @@ export async function prepareNativeFiles(
       );
     }
 
-    root = await mkdtemp(path.join(os.tmpdir(), prefix));
+    root = await mkdtemp(path.join(await realpath(os.tmpdir()), prefix));
     if (overlay) overlayFiles = await copyOverlay(root, overlay);
     for (const source of filesToStage) {
       let mappedPath: string;
@@ -251,4 +251,4 @@ export async function prepareNativeFiles(
   };
 }
 
-export { transcriptTail } from './trace.js';
+export { TranscriptError, transcriptTail } from './trace.js';

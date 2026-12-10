@@ -173,3 +173,29 @@ async fn retries_proxy_rate_limit_with_identical_input_and_settings() {
     assert_eq!(outcome.result.unwrap(), "{}");
     assert_eq!(outcome.tokens, 90);
 }
+
+#[tokio::test]
+async fn recognizes_too_many_input_tokens_and_prompt_plus_completion_usage() {
+    let calls = AtomicUsize::new(0);
+    let fixture = serve(move |_, _| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, " 1 ")],
+                Json(json!({"error":{"message":"slow down"},"usage":{"prompt_tokens":10,"completion_tokens":5}})),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"type":"too_many_input_tokens"},"usage":{"prompt_tokens":20,"completion_tokens":0}})),
+            )
+                .into_response()
+        }
+    })
+    .await;
+    let prompt = optimizer_prompt(OptimizerKind::Propose, &json!({}));
+    let outcome = fixture.model.complete(&prompt).await;
+    assert!(matches!(outcome.result, Err(ModelError::ContextTooLarge)));
+    assert_eq!(outcome.tokens, 35);
+}

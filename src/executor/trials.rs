@@ -1,10 +1,11 @@
 //! Trial work is queued in the caller's transaction, independently of evaluations.
 use super::{Tx, Value, json};
+use acclimate_executor_protocol::{CONVERSION_BATCH_ROWS, ConversionAside, ConversionCard, Grader};
 use sqlx::{PgPool, Row};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-pub(crate) const CONVERSION_BYTES: usize = 64 * 1024;
+pub(crate) const CONVERSION_BYTES: usize = acclimate_executor_protocol::CONVERSION_BYTES;
 
 pub struct TrialTarget<'a> {
     pub project: &'a str,
@@ -31,16 +32,7 @@ async fn job(tx: &mut Tx<'_>, id: Uuid, task: &str, input: &Value, grader: &Valu
 }
 
 pub(crate) fn valid_grader(grader: &Value) -> bool {
-    match grader["type"].as_str() {
-        Some("exact") => grader.get("expected").is_some(),
-        Some("criteria") => grader["criteria"].as_array().is_some_and(|cs| {
-            (1..=10).contains(&cs.len())
-                && cs
-                    .iter()
-                    .all(|c| c.as_str().is_some_and(|s| !s.trim().is_empty()))
-        }),
-        _ => false,
-    }
+    serde_json::from_value::<Grader>(grader.clone()).is_ok_and(|g| g.is_valid())
 }
 fn validate_grader(grader: &Value) -> Result<()> {
     if valid_grader(grader) {
@@ -105,7 +97,7 @@ pub async fn queue_conversion(
     while start < rows.len() {
         let mut end = start;
         let mut bytes = 0;
-        while end < rows.len() && end - start < 16 {
+        while end < rows.len() && end - start < CONVERSION_BATCH_ROWS {
             let size = rows[end].to_string().len();
             if size > CONVERSION_BYTES {
                 return Err(sqlx::Error::Protocol("oversized conversion row".into()));
@@ -129,33 +121,46 @@ pub async fn queue_conversion(
     }
     Ok(id)
 }
+#[cfg(test)]
 pub(super) fn valid_conversion(material: &Value, cards: &[Value], aside: &[Value]) -> bool {
+    let Ok(cards) = cards
+        .iter()
+        .map(|c| serde_json::from_value::<ConversionCard>(c.clone()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let Ok(aside) = aside
+        .iter()
+        .map(|s| serde_json::from_value::<ConversionAside>(s.clone()))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    valid_conversion_entries(material, &cards, &aside)
+}
+
+pub(super) fn valid_conversion_entries(
+    material: &Value,
+    cards: &[ConversionCard],
+    aside: &[ConversionAside],
+) -> bool {
     let Some(rows) = material["rows"].as_array() else {
         return false;
     };
     let known: HashSet<_> = rows.iter().filter_map(|r| r["row"].as_u64()).collect();
     let mut covered = HashSet::new();
     for c in cards {
-        let Some(n) = c["row"].as_u64() else {
-            return false;
-        };
-        if !known.contains(&n)
-            || c.get("input").is_none()
-            || !c["criteriaDrafted"].is_boolean()
-            || validate_grader(&c["grader"]).is_err()
-            || !c["group"].is_string()
-        {
+        if !known.contains(&c.row) || !c.grader.is_valid() {
             return false;
         }
-        covered.insert(n);
+        covered.insert(c.row);
     }
     // The service itself assigns `too-large` and `duplicate`. An executor never reports them.
-    aside.iter().all(|s| {
-        matches!(s["reason"].as_str(), Some("no-reference" | "not-converted"))
-            && s["row"]
-                .as_u64()
-                .is_some_and(|n| known.contains(&n) && covered.insert(n))
-    }) && known == covered
+    aside
+        .iter()
+        .all(|s| known.contains(&s.row) && covered.insert(s.row))
+        && known == covered
 }
 
 pub async fn read_trial(pool: &PgPool, project: &str, bundle: Uuid, id: Uuid) -> Result<Value> {
@@ -194,8 +199,14 @@ pub async fn read_trial(pool: &PgPool, project: &str, bundle: Uuid, id: Uuid) ->
             let mut aside = vec![];
             for r in rows {
                 let result: Value = r.get("conversion_result");
-                cards.extend(result["cards"].as_array().unwrap().iter().cloned());
-                aside.extend(result["setAside"].as_array().unwrap().iter().cloned());
+                let row_cards = result["cards"]
+                    .as_array()
+                    .ok_or_else(|| sqlx::Error::Protocol("invalid conversion result".into()))?;
+                let row_aside = result["setAside"]
+                    .as_array()
+                    .ok_or_else(|| sqlx::Error::Protocol("invalid conversion result".into()))?;
+                cards.extend(row_cards.iter().cloned());
+                aside.extend(row_aside.iter().cloned());
             }
             cards.sort_by_key(|c| c["row"].as_u64());
             aside.sort_by_key(|s| s["row"].as_u64());
@@ -233,5 +244,25 @@ mod tests {
             ];
             assert_eq!(valid_conversion(&material, &[], &aside), valid, "{reason}");
         }
+    }
+
+    #[test]
+    fn valid_grader_rejects_unknown_keys() {
+        assert!(valid_grader(&json!({"type": "exact", "expected": "ok"})));
+        assert!(!valid_grader(
+            &json!({"type": "exact", "expected": "ok", "extra": 1})
+        ));
+        assert!(valid_grader(
+            &json!({"type": "criteria", "criteria": ["c"]})
+        ));
+        assert!(valid_grader(
+            &json!({"type": "criteria", "criteria": ["c"], "reference": "r"})
+        ));
+        assert!(!valid_grader(
+            &json!({"type": "criteria", "criteria": ["c"], "expected": "e"})
+        ));
+        assert!(!valid_grader(
+            &json!({"type": "criteria", "criteria": ["c"], "extra": true})
+        ));
     }
 }

@@ -8,7 +8,7 @@ const roots = [
   'packages/ai-sdk-plugin/src', 'packages/openai-agents-plugin/src', 'packages/langchain-plugin/src',
   'python/acclimate',
   'examples/native-repository',
-  'scripts/packaging', 'src', 'migrations',
+  'scripts/packaging', 'src', 'migrations', 'executor/provider-address', 'executor/protocol',
 ];
 const manifests = [
   'LICENSE', 'python/LICENSE',
@@ -20,7 +20,10 @@ const manifests = [
   'packages/claude-plugin/package.json', 'packages/pi-plugin/package.json',
   'packages/cursor-plugin/package.json', 'packages/ai-sdk-plugin/package.json',
   'packages/openai-agents-plugin/package.json', 'packages/langchain-plugin/package.json',
-  'python/pyproject.toml', 'Cargo.toml', 'Cargo.lock',
+  'python/pyproject.toml', 'Cargo.toml', 'Cargo.lock', 'build.rs',
+  'packages/sdk/README.md', 'packages/codex-plugin/README.md',
+  'packages/claude-plugin/README.md', 'packages/pi-plugin/README.md',
+  'packages/codex-plugin/QUALIFICATION.md',
   'packages/cursor-plugin/README.md', 'packages/ai-sdk-plugin/README.md',
   'packages/openai-agents-plugin/README.md', 'packages/langchain-plugin/README.md', 'python/README.md',
   'scripts/build-packages.mjs', 'scripts/check-python-package.py',

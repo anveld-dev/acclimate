@@ -19,6 +19,8 @@ import { Input } from './ui/input';
 import { fileTitle, KindBadge } from './shared';
 import { FileNavigator } from './file-navigator';
 import { FileTree } from './file-tree';
+import { useHydrated } from './use-hydrated';
+import { downloadTextFile } from '../lib/download';
 
 import type { BundleScope } from '../server/selection';
 
@@ -59,8 +61,7 @@ function ScopedVersionInspector({
 }) {
   const searchRef = useRef<HTMLInputElement>(null);
   const scopeKey = JSON.stringify([scope.workspaceId, scope.bundleId, scope.channel, versionId]);
-  const [hydrated, setHydrated] = useState(false);
-  useEffect(() => setHydrated(true), []);
+  const hydrated = useHydrated();
   const [result, setResult] = useState<Result | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -117,14 +118,7 @@ function ScopedVersionInspector({
       : '';
   function download() {
     if (!selected) return;
-    const url = URL.createObjectURL(
-      new Blob([selected.text], { type: 'text/plain;charset=utf-8' }),
-    );
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = selected.path.split('/').pop() || 'entry.txt';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadTextFile(selected.path.split('/').pop() || 'entry.txt', selected.text);
   }
 
   return (

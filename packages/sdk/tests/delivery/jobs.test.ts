@@ -11,6 +11,7 @@ import {
   nativeSource,
   type DeliveryReceiptRequest,
 } from '../../src/index.js';
+import { prepareNativeFiles } from '../../src/native-files.js';
 
 test('job pins the verified version and prepares snapshots of it', async () => {
   const cacheDir = await mkdtemp(join(await realpath(tmpdir()), 'acclimate-job-test-'));
@@ -117,6 +118,18 @@ test('job preserves explicit receipt binding with optional reporter and snapshot
     assert.equal(receipt.stage, 'started');
     assert.equal(job.reportStarted(), receipt);
     await prepared.cleanup();
+    const nativeStaged = await job.prepare((snapshot) =>
+      prepareNativeFiles(snapshot, {
+        mapping: { instructionPath: 'AGENTS.md', skillRoot: '.agents/skills', memoryRoot: '.acclimate/memory' },
+        prefix: 'acclimate-job-native-',
+        target: 'codex',
+      }),
+    );
+    try {
+      assert.equal(nativeStaged.reportStarted(), receipt);
+    } finally {
+      await nativeStaged.cleanup();
+    }
     await reporter.flush();
     assert.deepEqual(
       events.map((event) => event.stage),

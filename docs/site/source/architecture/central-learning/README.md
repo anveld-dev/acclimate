@@ -65,8 +65,7 @@ Your app                            │        rounds, rollout leases, memory,
 
 - [Experience](experience.md): the console path from setup to month two.
 - [Tasks and grading](tasks-and-grading.md): the task model, the split, held-out custody, the admission check and the judge.
-- [Executor](executor.md): rollout leases, the gateway, sandboxes, the gateway and the chat harness.
+- [Executor](executor.md): rollout leases, the gateway, sandboxes and the chat harness.
 - [Loop](loop.md): the round, scheduling and cost controls, rollback and automatic revert.
 - [API and data](api-and-data.md): routes, rights and the migrations.
-- [Removal](removal.md): what is deleted from today's code and documentation.
 - [Plan](plan.md): phases, the first-release cut, later work and risks.

@@ -193,9 +193,9 @@ Rollout rows are inserted in the same transaction that queues their evaluation. 
 | `learning_rounds` | Add `task_model`, `judge_model`, `runtime` (the [runtime identity](executor.md)), `trigger`, `incumbent_reused`. |
 | `learning_candidates` | Add `blocked-version` to the `drop_reason` check, which allows four values today. |
 
-### Migrations `0025` to `0028`
+### Migrations `0025` to `0029`
 
-`0025_import_history.sql` adds `created_at` and `outcome` to `learning_task_imports`. `0026_round_failure_cause.sql` adds `error_message` to `learning_rollouts`, `failure_code`, `failure_message` and `failure_split` to `learning_rounds`, the `provider-unavailable` round reason and the `provider-unavailable` waiting value. `0027_provider_key_check.sql` adds `provider_key_check`, one value sealed under the provider encryption key so the service refuses a different key at startup. `0028_eval_driven_learning.sql` adds `mean_task_tokens` to `learning_evaluations` and `no-admissible-candidates` to the `learning_rounds` kept-reason constraint.
+`0025_import_history.sql` adds `created_at` and `outcome` to `learning_task_imports`. `0026_round_failure_cause.sql` adds `error_message` to `learning_rollouts`, `failure_code`, `failure_message` and `failure_split` to `learning_rounds`, the `provider-unavailable` round reason and the `provider-unavailable` waiting value. `0027_provider_key_check.sql` adds `provider_key_check`, one value sealed under the provider encryption key so the service refuses a different key at startup. `0028_eval_driven_learning.sql` adds `mean_task_tokens` to `learning_evaluations` and `no-admissible-candidates` to the `learning_rounds` kept-reason constraint. `0029_durable_command_requests.sql` drops the unused `legacy_fingerprint` and `legacy_normalized` columns from `durable_commands`, makes `request` required, and drops `durable_learning_domain_keys`, so an idempotency key belongs only to the caller that sent it.
 
 ### Cutover
 

@@ -138,11 +138,6 @@
     "kind": "source"
   },
   {
-    "source": "docs/architecture/central-learning/removal.md",
-    "route": "source/architecture/central-learning/removal.md",
-    "kind": "source"
-  },
-  {
     "source": "docs/architecture/central-learning/tasks-and-grading.md",
     "route": "source/architecture/central-learning/tasks-and-grading.md",
     "kind": "source"

@@ -56,7 +56,6 @@ On 24 November 2026 the two [examples](../../../examples/README.md) ran on a fre
 | --- | --- |
 | Ticket triage, 64 exact-match tasks | All 64 were admitted, 32 in each split. In round 1 the starting bundle passed none of 160 evolve rollouts, all five candidates passed every one, and the adopted version passed all 160 held-out rollouts, against none for its parent. Round 2 kept that version. Round 3 adopted a shorter wording that scored the same. The three rounds ran 3,040 rollouts. None failed and none was retried. |
 | Support agent, 60 judged sample tasks | All 60 were admitted, 34 evolve and 26 held-out. The starting bundle scored 0.429 on evolve, with 5 of 170 rollouts passing. The five candidates scored 0.953, 0.961, 0.987, 0.975 and 0.966, and the selector adopted the third. Held-out rose from 0.412 to 0.532, from 3 to 10 of 130 rollouts passing. No alert was raised. The round ran 1,280 rollouts with no failure or retry. |
-| Corrections | Two `job.expect()` corrections with a prose answer each became an admitted evolve task with six drafted criteria. |
 
 What these runs changed:
 

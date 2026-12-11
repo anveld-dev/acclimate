@@ -234,7 +234,13 @@ function ScopedPage() {
   if (data.kind === 'model-provider')
     return <ModelProvider key={workspaceKey} workspaceId={data.location.workspaceId} />;
   if (data.kind === 'tokens')
-    return <WorkspaceMachineTokens key={workspaceKey} workspaceId={data.location.workspaceId} />;
+    return (
+      <WorkspaceMachineTokens
+        key={workspaceKey}
+        workspaceId={data.location.workspaceId}
+        editsEnabled={navigation?.access.ok === true && navigation.access.editsEnabled}
+      />
+    );
   if (data.kind === 'learning') {
     const channel = data.result.ok
       ? (data.result.loop?.channel ?? data.result.channels[0])

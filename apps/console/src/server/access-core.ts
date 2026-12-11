@@ -16,7 +16,7 @@ export type AccessState =
       projects: AccessProject[];
       canCreateWorkspace: boolean;
       /** False when the console is read-only (`CONSOLE_ALLOW_EDITS` is not `true`); every write is refused. */
-      editsEnabled?: boolean;
+      editsEnabled: boolean;
       actorScope?: string;
       members?: VerifiedUser[];
       nextMemberCursor?: string | null;

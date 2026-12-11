@@ -59,8 +59,17 @@ const STATUS_LABELS: Record<string, string> = {
 const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 type Issued = { secret: string; token: MachineToken };
 
-/** Workspace admins issue, rotate and revoke machine tokens without a service restart. */
-export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string }) {
+/**
+ * Workspace admins issue, rotate and revoke machine tokens without a service restart. A read-only
+ * console (`editsEnabled` false) lists tokens and their activity without those controls.
+ */
+export function WorkspaceMachineTokens({
+  workspaceId,
+  editsEnabled,
+}: {
+  workspaceId: string;
+  editsEnabled: boolean;
+}) {
   const [tokens, setTokens] = useState<MachineToken[]>();
   const [events, setEvents] = useState<MachineTokenEvent[]>([]);
   const [showAllEvents, setShowAllEvents] = useState(false);
@@ -76,7 +85,6 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
   const [revoking, setRevoking] = useState<MachineToken>();
   const issueTrigger = useRef<HTMLButtonElement>(null);
   const revokeTrigger = useRef<HTMLButtonElement | null>(null);
-  const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
   const scope = useRef(workspaceId);
   scope.current = workspaceId;
   const mounted = useRef(true);
@@ -176,16 +184,22 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
   return (
     <div className="machine-tokens settings-page">
       {title(
-        <Button
-          ref={issueTrigger}
-          disabled={pending}
-          onClick={() => {
-            setDialogError('');
-            setIssuing(true);
-          }}
-        >
-          <KeyRound aria-hidden="true" /> Issue token
-        </Button>,
+        editsEnabled ? (
+          <Button
+            ref={issueTrigger}
+            disabled={pending}
+            onClick={() => {
+              setDialogError('');
+              setIssuing(true);
+            }}
+          >
+            <KeyRound aria-hidden="true" /> Issue token
+          </Button>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Token changes are disabled for this console.
+          </p>
+        ),
       )}
       {message && (
         <p role="status" className="text-sm">
@@ -218,113 +232,19 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
             <p>No machine tokens yet.</p>
           </div>
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Token</TableHead>
-                <TableHead>Rights</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Expires</TableHead>
-                <TableHead>Last used</TableHead>
-                <TableHead className="text-right">
-                  <span className="sr-only">Actions</span>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {tokens.map((token) => (
-                <TableRow key={token.id}>
-                  <TableCell>
-                    <div className="token-identity">
-                      <span className="font-medium break-all">{token.name}</span>
-                      <code title={`Principal ${token.principalId}`}>{token.secretPrefix}…</code>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex flex-wrap gap-1">
-                      {token.rights.map((right) => (
-                        <StatusBadge
-                          key={right}
-                          title={RIGHT_LABELS[right as MachineTokenRight] ?? right}
-                        >
-                          {RIGHT_SHORT_LABELS[right as MachineTokenRight] ?? right}
-                        </StatusBadge>
-                      ))}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <StatusBadge
-                      tone={
-                        token.status === 'active'
-                          ? 'success'
-                          : token.status === 'revoked'
-                            ? 'danger'
-                            : 'warning'
-                      }
-                    >
-                      {STATUS_LABELS[token.status] ?? token.status}
-                    </StatusBadge>
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap">
-                    <ReceiptTime value={token.expiresAt} relative />
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap">
-                    {token.lastUsedAt ? <ReceiptTime value={token.lastUsedAt} relative /> : 'Never'}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {token.status === 'active' && (
-                      <DropdownMenu modal={false}>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            disabled={pending}
-                            aria-label={`Actions for ${token.name}`}
-                            ref={(node) => {
-                              if (node) actionTriggers.current.set(token.id, node);
-                              else actionTriggers.current.delete(token.id);
-                            }}
-                          >
-                            <MoreHorizontal aria-hidden="true" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuLabel className="break-words">
-                            {token.name}
-                          </DropdownMenuLabel>
-                          <DropdownMenuItem
-                            aria-label={`Rotate ${token.name}`}
-                            onSelect={() =>
-                              void run({
-                                kind: 'rotate',
-                                workspaceId,
-                                id: token.id,
-                                overlapSeconds: 3600,
-                              })
-                            }
-                          >
-                            <RotateCw aria-hidden="true" /> Rotate
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            variant="destructive"
-                            aria-label={`Revoke ${token.name}`}
-                            onSelect={() => {
-                              revokeTrigger.current = actionTriggers.current.get(token.id) ?? null;
-                              setDialogError('');
-                              setRevoking(token);
-                            }}
-                          >
-                            <ShieldOff aria-hidden="true" /> Revoke…
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <MachineTokenTable
+            tokens={tokens}
+            editsEnabled={editsEnabled}
+            pending={pending}
+            onRotate={(token) =>
+              void run({ kind: 'rotate', workspaceId, id: token.id, overlapSeconds: 3600 })
+            }
+            onRevoke={(token, trigger) => {
+              revokeTrigger.current = trigger;
+              setDialogError('');
+              setRevoking(token);
+            }}
+          />
         )}
       </Panel>
       {events.length > 0 && (
@@ -364,7 +284,7 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
           )}
         </Panel>
       )}
-      <Dialog open={issuing} onOpenChange={(open) => !pending && setIssuing(open)}>
+      <Dialog open={issuing && editsEnabled} onOpenChange={(open) => !pending && setIssuing(open)}>
         <DialogContent returnFocusRef={issueTrigger}>
           <IssueTokenForm
             pending={pending}
@@ -375,7 +295,7 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
         </DialogContent>
       </Dialog>
       <Dialog
-        open={Boolean(revoking)}
+        open={Boolean(revoking) && editsEnabled}
         onOpenChange={(open) => !pending && !open && setRevoking(undefined)}
       >
         <DialogContent returnFocusRef={revokeTrigger}>
@@ -391,6 +311,126 @@ export function WorkspaceMachineTokens({ workspaceId }: { workspaceId: string })
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/** The issued tokens. Rotate and revoke appear on active rows only when the console allows edits. */
+export function MachineTokenTable({
+  tokens,
+  editsEnabled,
+  pending,
+  onRotate,
+  onRevoke,
+}: {
+  tokens: MachineToken[];
+  editsEnabled: boolean;
+  pending: boolean;
+  onRotate: (token: MachineToken) => void;
+  /** Asks for a revocation reason; focus returns to the row's action trigger. */
+  onRevoke: (token: MachineToken, trigger: HTMLButtonElement | null) => void;
+}) {
+  const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Token</TableHead>
+          <TableHead>Rights</TableHead>
+          <TableHead>Status</TableHead>
+          <TableHead>Expires</TableHead>
+          <TableHead>Last used</TableHead>
+          {editsEnabled && (
+            <TableHead className="text-right">
+              <span className="sr-only">Actions</span>
+            </TableHead>
+          )}
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {tokens.map((token) => (
+          <TableRow key={token.id}>
+            <TableCell>
+              <div className="token-identity">
+                <span className="font-medium break-all">{token.name}</span>
+                <code title={`Principal ${token.principalId}`}>{token.secretPrefix}…</code>
+              </div>
+            </TableCell>
+            <TableCell>
+              <div className="flex flex-wrap gap-1">
+                {token.rights.map((right) => (
+                  <StatusBadge
+                    key={right}
+                    title={RIGHT_LABELS[right as MachineTokenRight] ?? right}
+                  >
+                    {RIGHT_SHORT_LABELS[right as MachineTokenRight] ?? right}
+                  </StatusBadge>
+                ))}
+              </div>
+            </TableCell>
+            <TableCell>
+              <StatusBadge
+                tone={
+                  token.status === 'active'
+                    ? 'success'
+                    : token.status === 'revoked'
+                      ? 'danger'
+                      : 'warning'
+                }
+              >
+                {STATUS_LABELS[token.status] ?? token.status}
+              </StatusBadge>
+            </TableCell>
+            <TableCell className="whitespace-nowrap">
+              <ReceiptTime value={token.expiresAt} relative />
+            </TableCell>
+            <TableCell className="whitespace-nowrap">
+              {token.lastUsedAt ? <ReceiptTime value={token.lastUsedAt} relative /> : 'Never'}
+            </TableCell>
+            {editsEnabled && (
+              <TableCell className="text-right">
+                {token.status === 'active' && (
+                  <DropdownMenu modal={false}>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={pending}
+                        aria-label={`Actions for ${token.name}`}
+                        ref={(node) => {
+                          if (node) actionTriggers.current.set(token.id, node);
+                          else actionTriggers.current.delete(token.id);
+                        }}
+                      >
+                        <MoreHorizontal aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuLabel className="break-words">{token.name}</DropdownMenuLabel>
+                      <DropdownMenuItem
+                        aria-label={`Rotate ${token.name}`}
+                        onSelect={() => onRotate(token)}
+                      >
+                        <RotateCw aria-hidden="true" /> Rotate
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        aria-label={`Revoke ${token.name}`}
+                        onSelect={() =>
+                          onRevoke(token, actionTriggers.current.get(token.id) ?? null)
+                        }
+                      >
+                        <ShieldOff aria-hidden="true" /> Revoke…
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
+              </TableCell>
+            )}
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
   );
 }
 

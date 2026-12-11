@@ -95,7 +95,7 @@ The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#
 | `destination` | A new temporary directory by default (when `materialize=True`) |
 | `offline` | `{"pinned_version_id": version_id}` allows the [offline fallback](/docs/reference/typescript-sdk#cache-and-offline-fallback) |
 | `max_cache_bytes` | Size the cache is trimmed to, at most 1 GiB |
-| `reporter` | A [`DeliveryReporter`](#receipts) |
+| `reporter` | A [`DeliveryReporter`](#receipts). One built for another workspace or connection raises `UsageError` with field `reporter` before anything is requested |
 
 The result (`PreparedDelivery` when `materialize=True`, or `Delivery` when `materialize=False`) is a context manager with an idempotent, thread-safe `cleanup()` that removes any staged files when the block exits. For a background job, keep the object and call `cleanup()` after the job has stopped and its result is saved. Its members match the [TypeScript result](/docs/reference/typescript-sdk#prepare-a-job) in snake_case: `version`, `system_prompt`, `instructions`, `report_started()`, `cleanup()`, and (when `materialize=True`) `skill_files`, `files` and `directory`. `version["stale"]` is true when the version came from the offline cache.
 

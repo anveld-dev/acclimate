@@ -27,11 +27,12 @@ const identity = {
   issuer: 'https://identity.example',
   subject: 'operator-one',
 };
-const access = (canCreateWorkspace = false): AccessState => ({
+const access = (canCreateWorkspace = false, editsEnabled = true): AccessState => ({
   ok: true,
   identity,
   projects: [],
   canCreateWorkspace,
+  editsEnabled,
 });
 function markup(element: ReturnType<typeof createElement>) {
   const router = createRouter({

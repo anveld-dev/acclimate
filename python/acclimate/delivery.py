@@ -391,6 +391,18 @@ def _recall_bundle_name(
     return bundle_id if isinstance(bundle_id, str) and bundle_id else None
 
 
+def _check_reporter_scope(
+    reporter: DeliveryReporter | None, client: AcclimateClient, workspace_id: str
+) -> None:
+    """Refuse a reporter for another workspace or connection before anything is requested.
+
+    It would drop every receipt silently: a caller bug, so it raises ``UsageError``.
+    """
+    check = getattr(reporter, "check_delivery_scope", None)
+    if check is not None:
+        check(workspace_id, getattr(client, "connection_id", None))
+
+
 def _resolve_and_cache_with_binding(
     client: AcclimateClient,
     workspace_id: str,
@@ -413,6 +425,7 @@ def _resolve_and_cache_with_binding(
     offline_pinned_version = _offline_pin(offline, channel)
     if type(max_cache_bytes) is not int or not 1 <= max_cache_bytes <= 1024 * 1024 * 1024:
         raise UsageError("invalid max_cache_bytes", "max_cache_bytes")
+    _check_reporter_scope(reporter, client, workspace_id)
     fd = _private_dir(cache_dir, code="unsafe_cache")
     now = time.time()
     stale = False
@@ -580,6 +593,8 @@ def _resolve_and_cache_with_binding(
             result["connection"] = {"workspaceId": workspace_id, "connectionId": connection_id}
         bound: Any | None = None
         if reporter is not None:
+            # The reporter's scope was checked before resolving; a reporting failure here never
+            # changes delivery.
             try:
                 source: ReceiptSource = "network" if downloaded else "offline" if stale else "cache"
                 bound = reporter.bind(bundle_id, result, source)

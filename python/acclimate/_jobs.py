@@ -14,6 +14,7 @@ from .delivery import (
     PreparedDelivery,
     _ReceiptHooks,
     _bundle_name_key,
+    _check_reporter_scope,
     _fallback,
     _instructions,
     _pins_version,
@@ -197,6 +198,8 @@ class Acclimate:
         if channel is not None and version_id is not None:
             raise UsageError("Select exactly one channel or version_id", "selection")
         selected_channel = "stable" if channel is None and version_id is None else channel
+        # Before the bundle lookup too, so a mismatched reporter is refused before any request.
+        _check_reporter_scope(reporter, self.client, self.workspace)
         cache_dir = str(self.cache_dir)
         found_online = True
         try:

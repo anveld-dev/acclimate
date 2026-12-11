@@ -11,7 +11,9 @@ from uuid import uuid4
 from _fake_service import path_only, payload_sha256, serve_fake_http
 from acclimate import (
     Acclimate,
+    AcclimateClient,
     ApiError,
+    AsyncAcclimateClient,
     AsyncAcclimate,
     DeliveryError,
     DeliveryReporter,
@@ -155,6 +157,97 @@ class JobDeliveryTest(unittest.TestCase):
         custom_sdk = Acclimate("https://service.example", "w", "token", transport=transport)
         self.assertEqual(custom_sdk.client.health(), "ok")
         self.assertEqual(len(seen), 1)
+
+
+class ReporterScopeTest(unittest.TestCase):
+    """A reporter for another workspace or connection is a caller bug, refused before any request."""
+
+    CONN = "a7100000-0000-4000-8000-000000000001"
+    OTHER = "a7100000-0000-4000-8000-000000000002"
+
+    def setUp(self):
+        self.service = DeliveryService()
+        self.requests: list[tuple[str, str]] = []
+
+        def respond(method, raw_path, headers, body):
+            self.requests.append((method, path_only(raw_path)))
+            return self.service.respond(method, raw_path, headers, body)
+
+        server_ctx = serve_fake_http(respond)
+        self.url = server_ctx.__enter__().url
+        self.addCleanup(server_ctx.__exit__, None, None, None)
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.writer = AcclimateClient(self.url, "token", "writer")
+
+    def reporter(self, workspace: str, connection: str) -> DeliveryReporter:
+        reporter = DeliveryReporter(self.writer, workspace, connection)
+        self.addCleanup(reporter.close)
+        return reporter
+
+    def assert_refused(self, call):
+        with self.assertRaises(UsageError) as caught:
+            call()
+        self.assertEqual(caught.exception.field, "reporter")
+        self.assertIn("reporter", str(caught.exception))
+
+    def every_entry(self, reporter: DeliveryReporter, connection_id: str | None):
+        cache = str(self.tmp / "cache")
+        client = AcclimateClient(self.url, "token", "reader", connection_id=connection_id)
+        async_client = AsyncAcclimateClient(self.url, "token", "reader", connection_id=connection_id)
+        sdk = Acclimate(self.url, "w", "token", cache_dir=cache, connection_id=connection_id)
+        async_sdk = AsyncAcclimate(self.url, "w", "token", cache_dir=cache, connection_id=connection_id)
+        bundle, version_id = self.service.bundle, self.service.version["id"]
+        return [
+            lambda: client.prepare("w", bundle, channel="stable", cache_dir=cache, reporter=reporter),
+            lambda: client.prepare(
+                "w", bundle, channel="stable", cache_dir=cache, reporter=reporter, materialize=False
+            ),
+            lambda: resolve_and_cache(client, "w", bundle, cache_dir=cache, channel="stable", reporter=reporter),
+            lambda: resolve_and_cache(
+                client, "w", bundle, cache_dir=cache, version_id=version_id, reporter=reporter
+            ),
+            lambda: sdk.job("support", reporter=reporter),
+            lambda: sdk.job("support", version_id=version_id, reporter=reporter),
+            lambda: asyncio.run(async_sdk.job("support", reporter=reporter)),
+            lambda: asyncio.run(
+                async_client.prepare("w", bundle, channel="stable", cache_dir=cache, reporter=reporter)
+            ),
+        ]
+
+    def test_reporter_for_another_connection_or_workspace_is_refused_before_any_request(self):
+        sibling = self.reporter("w", self.OTHER)
+        other_workspace = self.reporter("q", self.CONN)
+        for reporter in (sibling, other_workspace):
+            for call in self.every_entry(reporter, self.CONN):
+                self.assert_refused(call)
+        # The workspace is checked even when the client reads for no connection.
+        for call in self.every_entry(other_workspace, None):
+            self.assert_refused(call)
+        self.assertTrue(sibling.wait(1))
+        self.assertTrue(other_workspace.wait(1))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.service.receipts, [])
+
+    def test_matching_reporter_still_reports(self):
+        cache = str(self.tmp / "cache")
+        # Connection IDs compare without case.
+        matching = self.reporter("w", self.CONN.upper())
+        client = AcclimateClient(self.url, "token", "reader", connection_id=self.CONN)
+        with client.prepare("w", self.service.bundle, channel="stable", cache_dir=cache, reporter=matching) as job:
+            self.assertEqual(job.report_started()["stage"], "started")
+        # As in TypeScript, a client without a connection checks the workspace only.
+        any_connection = self.reporter("w", self.OTHER)
+        unscoped = AcclimateClient(self.url, "token", "reader")
+        with unscoped.prepare(
+            "w", self.service.bundle, channel="stable", cache_dir=cache, reporter=any_connection
+        ) as job:
+            self.assertEqual(job.report_started()["stage"], "started")
+        self.assertTrue(matching.wait(2))
+        self.assertTrue(any_connection.wait(2))
+        self.assertEqual(
+            [(r["connectionId"], r["stage"]) for r in self.service.receipts if r["stage"] == "started"],
+            [(self.CONN.upper(), "started"), (self.OTHER, "started")],
+        )
 
 
 class OfflineService:

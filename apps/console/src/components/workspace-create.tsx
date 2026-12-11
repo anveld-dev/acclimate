@@ -19,6 +19,11 @@ function workspaceId(name: string) {
     .slice(0, 128);
 }
 
+/** Whether to offer New workspace: an operator on a console that allows edits. */
+export function offersWorkspaceCreation(access: AccessState | undefined): boolean {
+  return Boolean(access?.ok && access.canCreateWorkspace && access.editsEnabled);
+}
+
 export function WorkspaceCreate({
   access,
   onCreated,
@@ -46,6 +51,12 @@ export function WorkspaceCreate({
       </section>
     );
   }
+  if (!access.editsEnabled)
+    return (
+      <p className="text-sm text-muted-foreground">
+        Workspace creation is disabled for this console.
+      </p>
+    );
   async function create() {
     if (pending || created) return;
     if (id === '.' || id === '..') {

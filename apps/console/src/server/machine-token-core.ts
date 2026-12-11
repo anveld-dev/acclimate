@@ -2,6 +2,8 @@ import {
   accessDenied,
   AccessServiceError,
   accessTransport,
+  EDITS_DISABLED,
+  editsEnabled,
   reportAccessFailure,
 } from './access-core';
 import type { Environment } from './selection';
@@ -69,6 +71,8 @@ export async function machineTokenCommand(
   if (!input || !['list', 'issue', 'rotate', 'revoke'].includes(input.kind))
     return { ok: false, message: 'Invalid token action.' };
   if (!isWorkspaceId(input.workspaceId)) return { ok: false, message: 'Invalid workspace.' };
+  // A machine token can carry write and promote rights, so issuing one is a console write.
+  if (input.kind !== 'list' && !editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   if ('id' in input && !isUuid(input.id)) return { ok: false, message: 'Invalid token.' };
   if (
     input.kind === 'issue' &&

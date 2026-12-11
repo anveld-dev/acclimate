@@ -125,12 +125,13 @@ test('adoption rechecks reviewed operator and sends only exact ID and reason to 
       secret: 'DO-NOT-EXPOSE',
     });
   };
-  const result = await accessCommand(env, command, fetcher);
+  const editable = { ...env, CONSOLE_ALLOW_EDITS: 'true' };
+  const result = await accessCommand(editable, command, fetcher);
   assert.deepEqual(writes, [{ workspaceId: 'old-project', reason: 'Reviewed legacy ownership' }]);
   assert.equal(result.ok && result.adoption?.currentRole, null);
   assert.equal(JSON.stringify(result).includes('DO-NOT-EXPOSE'), false);
   const changed = await accessCommand(
-    env,
+    editable,
     { ...command, confirmedIdentity: { ...identity, subject: 'another' } },
     fetcher,
   );

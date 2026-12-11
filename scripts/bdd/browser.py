@@ -30,23 +30,24 @@ class BrowserFixture:
         self.internal_base = 'http://127.0.0.1:' + str(self.console_port)
         subject = world.prepare_browser_identity()
         self.identity = world.h.identity()
-        self.proxy = TLSProxy(world.h.dir / ('proxy-' + str(self.console_port)), self.internal_base, world.h.base)
-        self.base = self.origin = self.proxy.base
-        self.identity.register_client(self.origin)
-        self.ca_path = world.h.dir / ('console-ca-' + str(self.console_port) + '.pem')
-        self.ca_path.write_bytes(self.identity.ca_path.read_bytes() + self.proxy.ca_path.read_bytes())
-        env = {key: value for key,value in world.h.env.items() if not key.startswith('CONSOLE_')}
-        env.update(PORT=str(self.console_port),HOST='127.0.0.1',CONSOLE_SERVICE_URL=world.h.base,
-                   CONSOLE_SERVICE_TOKEN=world.console_token, CONSOLE_LOGIN_TOKEN=world.login_token,
-                   CONSOLE_ORIGIN=self.origin, CONSOLE_PUBLIC_API_URL=self.origin,
-                   CONSOLE_OIDC_ISSUER=self.identity.issuer, CONSOLE_OIDC_CLIENT_ID=self.identity.client_id,
-                   CONSOLE_OIDC_CLIENT_SECRET=self.identity.client_secret,
-                   NODE_EXTRA_CA_CERTS=str(self.ca_path),CONSOLE_WORKSPACE=world.h.project,CONSOLE_ALLOW_EDITS='true')
-        self.env = env
-        dev = getattr(world, 'dev_console', False)
         self.console = None
         self.process = None
+        # Everything started from here on is stopped by close() if a later step fails.
+        self.proxy = TLSProxy(world.h.dir / ('proxy-' + str(self.console_port)), self.internal_base, world.h.base)
         try:
+            self.base = self.origin = self.proxy.base
+            self.identity.register_client(self.origin)
+            self.ca_path = world.h.dir / ('console-ca-' + str(self.console_port) + '.pem')
+            self.ca_path.write_bytes(self.identity.ca_path.read_bytes() + self.proxy.ca_path.read_bytes())
+            env = {key: value for key,value in world.h.env.items() if not key.startswith('CONSOLE_')}
+            env.update(PORT=str(self.console_port),HOST='127.0.0.1',CONSOLE_SERVICE_URL=world.h.base,
+                       CONSOLE_SERVICE_TOKEN=world.console_token, CONSOLE_LOGIN_TOKEN=world.login_token,
+                       CONSOLE_ORIGIN=self.origin, CONSOLE_PUBLIC_API_URL=self.origin,
+                       CONSOLE_OIDC_ISSUER=self.identity.issuer, CONSOLE_OIDC_CLIENT_ID=self.identity.client_id,
+                       CONSOLE_OIDC_CLIENT_SECRET=self.identity.client_secret,
+                       NODE_EXTRA_CA_CERTS=str(self.ca_path),CONSOLE_WORKSPACE=world.h.project,CONSOLE_ALLOW_EDITS='true')
+            self.env = env
+            dev = getattr(world, 'dev_console', False)
             self.console = ConsoleProcess(
                 ROOT,
                 env,

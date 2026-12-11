@@ -1,5 +1,5 @@
 import { consoleClient } from './console-client';
-import { allPages } from './listing';
+import { allPages, CHANNEL_READ_CONCURRENCY, mapConcurrent } from './listing';
 import { ApiError, validatePayload } from '@anveld/acclimate-sdk';
 import { isChannelName } from '../lib/identifiers';
 import { closeOperation, exactOperation, lookupOperation } from './exact-operation';
@@ -76,26 +76,29 @@ export async function listSetup(
     const selectedProject = projects.some((p) => p.id === env.CONSOLE_WORKSPACE)
       ? env.CONSOLE_WORKSPACE
       : projects[0]?.id;
-    const channels = (
-      await Promise.all(
-        projects
-          .filter((p) => !workspaceOnly || p.id === selectedProject)
-          .map(async (project) => {
-            const bundles = await allPages((cursor) =>
-              client.listBundles(project.id, { limit: 100, cursor }),
-            );
-            return Promise.all(
-              bundles.map(async (bundle) => ({
-                workspaceId: project.id,
-                bundle,
-                channels: await allPages((cursor) =>
-                  client.listChannels(project.id, bundle.id, { limit: 100, cursor }),
-                ),
-              })),
-            );
-          }),
-      )
-    ).flat();
+    // One listing per workspace, then one per bundle: bound both so a refresh of a large
+    // workspace does not open a request for every bundle at once.
+    const listed = await mapConcurrent(
+      projects.filter((p) => !workspaceOnly || p.id === selectedProject),
+      CHANNEL_READ_CONCURRENCY,
+      async (project) => ({
+        workspaceId: project.id,
+        bundles: await allPages((cursor) => client.listBundles(project.id, { limit: 100, cursor })),
+      }),
+    );
+    const channels = await mapConcurrent(
+      listed.flatMap(({ workspaceId, bundles }) =>
+        bundles.map((bundle) => ({ workspaceId, bundle })),
+      ),
+      CHANNEL_READ_CONCURRENCY,
+      async ({ workspaceId, bundle }) => ({
+        workspaceId,
+        bundle,
+        channels: await allPages((cursor) =>
+          client.listChannels(workspaceId, bundle.id, { limit: 100, cursor }),
+        ),
+      }),
+    );
     return {
       ok: true as const,
       actorScope: actorScope(env),
@@ -141,11 +144,7 @@ function validateSetupBody(value: unknown) {
       !COMPATIBILITY_TARGETS.has(record.compatibilityTarget))
   )
     throw new Error('Invalid setup request.');
-  if (
-    typeof record.reason !== 'string' ||
-    !record.reason.trim() ||
-    record.reason.length > 1100
-  )
+  if (typeof record.reason !== 'string' || !record.reason.trim() || record.reason.length > 1100)
     throw new Error('Invalid setup request.');
   validatePayload(record.payload);
 }

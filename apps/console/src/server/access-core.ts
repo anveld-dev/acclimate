@@ -15,6 +15,8 @@ export type AccessState =
       identity: AccessIdentity;
       projects: AccessProject[];
       canCreateWorkspace: boolean;
+      /** False when the console is read-only (`CONSOLE_ALLOW_EDITS` is not `true`); every write is refused. */
+      editsEnabled?: boolean;
       actorScope?: string;
       members?: VerifiedUser[];
       nextMemberCursor?: string | null;
@@ -83,6 +85,11 @@ export function accessDenied(error: unknown): boolean {
   );
 }
 class LastAdmin extends Error {}
+/** The refusal every console write returns while `CONSOLE_ALLOW_EDITS` is not the literal `true`. */
+export const EDITS_DISABLED = 'Editing is disabled for this console.';
+export function editsEnabled(env: Environment): boolean {
+  return env.CONSOLE_ALLOW_EDITS === 'true';
+}
 /** Reports an access failure unless the caller was refused or the last-administrator rule applied. */
 export function reportAccessFailure(error: unknown, context: string) {
   if (!(error instanceof Denied) && !(error instanceof LastAdmin)) reportFailure(error, context);
@@ -182,6 +189,7 @@ export async function readAccessState(
       ok: true,
       identity,
       canCreateWorkspace,
+      editsEnabled: editsEnabled(env),
       actorScope: actorScope(env),
       projects: await projects(request),
     };
@@ -223,6 +231,9 @@ export async function accessCommand(
     !['adoptWorkspace', 'createProject', 'setMembership', 'removeMembership'].includes(input.kind)
   )
     return { ok: false, message: 'Invalid access action.' };
+  // Workspace creation and adoption grant an administrator role, and membership changes grant
+  // access: all are writes, so a read-only console refuses them before calling the service.
+  if (!editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   try {
     const request = accessTransport(env, fetcher);
     // Resolve the current Rust session before any access command; no client-supplied actor.

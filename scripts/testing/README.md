@@ -57,7 +57,9 @@ after a passing one. CI sets the variable and uploads the directory.
 `diagnostics.redact()` filters every kept file and every log excerpt in an error message. It
 removes the credentials the fixture generated or was given, the values of credential
 variables in the caller's environment, and text shaped like a bearer token, URL password,
-credential parameter or long random string. A fixture that creates another credential passes
+credential parameter, `NAME_KEY=value` or `password: value` assignment, issued machine token or
+long random string. SHA-256 digests, labelled digests and commit SHAs stay readable, so a
+64-digit hex token is removed only because the fixture recorded it. A fixture that creates another credential passes
 it to `Harness.add_secrets()`. Redaction cannot recognize a short secret that the service
 issued and no fixture recorded. Such a value dies with the fixture, but read a kept log
 before you share it.

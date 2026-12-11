@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   AcclimateClient,
+  AcclimateUsageError,
   resolveAndCache,
   createReceiptReporter,
   type DeliveryReceiptRequest,
@@ -251,6 +252,65 @@ test('a prepared job retries a refused start at its original time and queues it 
   } finally {
     unblock();
     reporter.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a receipt reporter for another connection or workspace is refused before delivery', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'reporting-scope-')));
+  const connectionId = 'a7100000-0000-4000-8000-000000000001';
+  let requests = 0;
+  const reader = new AcclimateClient({
+    baseUrl: 'https://service.test',
+    token: 'read',
+    connectionId,
+    retries: 0,
+    fetch: async (url) => {
+      requests++;
+      return String(url).endsWith('/payload')
+        ? new Response(bytes)
+        : Response.json({ channel: 'main', revision: '1', version });
+    },
+  });
+  const writer = new AcclimateClient({
+    baseUrl: 'https://service.test',
+    token: 'write',
+    scope: 'p',
+    fetch: async () => Response.json({}),
+  });
+  const refused = (field: string) => (error: unknown) =>
+    error instanceof AcclimateUsageError && error.field === field && /reporter/i.test(error.message);
+  const selection = { workspaceId: 'p', bundleId: 'b', channel: 'main', cacheDir: dir };
+  try {
+    const sibling = createReceiptReporter({
+      client: writer,
+      workspaceId: 'p',
+      connectionId: 'a7100000-0000-4000-8000-000000000002',
+    });
+    await assert.rejects(reader.prepare({ ...selection, reporter: sibling }), refused('reporter'));
+    await assert.rejects(
+      reader.prepare({ ...selection, materialize: false, reporter: sibling }),
+      refused('reporter'),
+    );
+    const otherWorkspace = createReceiptReporter({ client: writer, workspaceId: 'q', connectionId });
+    await assert.rejects(
+      resolveAndCache(reader, { workspaceId: 'p', bundleId: 'b', channel: 'main' }, {
+        cacheDir: dir,
+        reporter: otherWorkspace,
+      }),
+      refused('reporter'),
+    );
+    assert.equal(requests, 0);
+    // Connection IDs compare without case, and a matching reporter still records the job.
+    const matching = createReceiptReporter({
+      client: writer,
+      workspaceId: 'p',
+      connectionId: connectionId.toUpperCase(),
+    });
+    await using job = await reader.prepare({ ...selection, reporter: matching });
+    assert.equal(job.reportStarted()?.stage, 'started');
+    matching.close();
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

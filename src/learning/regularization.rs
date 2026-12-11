@@ -825,6 +825,94 @@ mod tests {
     }
 
     #[test]
+    fn prune_candidates_are_adopted_kinds_whose_recent_edits_gained_nothing() {
+        let eval = |score: f64| HistoryEvaluation {
+            score: Some(score),
+            mean_task_tokens: Some(1000.0),
+            noise_band: 0.0,
+            summary: json!({"score": score, "meanTaskTokens": 1000.0, "cases": []}),
+        };
+        let candidate = |sample, path: &str, score| HistoryCandidate {
+            sample,
+            status: "evaluated".into(),
+            drop_reason: None,
+            rationale: Some("Edit.".into()),
+            diagnosis: None,
+            changes: Some(
+                json!({"edits": [], "files": [{"op": "write", "path": path, "text": "x"}]}),
+            ),
+            screen: None,
+            evolve: Some(eval(score)),
+        };
+        let round = |number, adopted: bool, candidates| HistoryRound {
+            number,
+            state: "completed".into(),
+            decision: Some(if adopted { "adopted" } else { "kept" }.into()),
+            reason: (!adopted).then(|| "selector-kept".into()),
+            parent_version_id: Uuid::from_u128(1),
+            adopted_version_id: adopted.then(|| Uuid::from_u128(2)),
+            adopted_sample: adopted.then_some(1),
+            channel: "learning".into(),
+            channel_revision: 1,
+            reverted: false,
+            setting: json!({}),
+            evolve_revision: 1,
+            runtime: None,
+            optimizer_model: None,
+            optimizer_reasoning_effort: None,
+            selection: Some(json!({"decision": "keep", "reason": "No gain."})),
+            incumbent: Some(eval(0.5)),
+            candidates,
+        };
+        let harness = [
+            BundleFile {
+                path: "AGENTS.md".into(),
+                kind: "instruction".into(),
+                text: "x".into(),
+            },
+            BundleFile {
+                path: "notes.md".into(),
+                kind: "memory".into(),
+                text: "m".into(),
+            },
+        ];
+        let report = report_from(&[("a", &[1.0; 5])]);
+        let prune = |history: &[HistoryRound]| {
+            compute_signals(history, &harness, 1, 0.5, 0.5, &report, Some(1000.0)).prune_candidates
+        };
+        // An instruction edit was adopted with a gain. The memory edits were never adopted.
+        let mut history = vec![round(
+            1,
+            true,
+            vec![
+                candidate(1, "AGENTS.md", 0.6),
+                candidate(2, "notes.md", 0.4),
+            ],
+        )];
+        // While that adoption is among the last four completed rounds, its gain counts.
+        assert!(prune(&history).is_empty());
+        for number in 2..=5 {
+            history.push(round(
+                number,
+                false,
+                vec![
+                    candidate(1, "AGENTS.md", 0.5),
+                    candidate(2, "notes.md", 0.3),
+                ],
+            ));
+        }
+        // Four later rounds of instruction edits gained nothing, so the adopted kind is listed.
+        // Memory edits gained nothing either, but no memory edit was ever adopted.
+        assert_eq!(
+            prune(&history),
+            [json!({"kind": "instruction", "recentBestDeltaScore": 0.0, "adoptedRounds": [1]})]
+        );
+        // One recent instruction edit with a gain takes the kind off the list.
+        history[4].candidates[0].evolve = Some(eval(0.55));
+        assert!(prune(&history).is_empty());
+    }
+
+    #[test]
     fn rejected_directions_need_a_recorded_decision() {
         let eval = |score: f64| HistoryEvaluation {
             score: Some(score),

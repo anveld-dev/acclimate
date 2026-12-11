@@ -16,7 +16,12 @@ import type {
   LearningRound,
   LearningRoundSummary,
 } from '@anveld/acclimate-sdk';
-import { BundleLearning, type LearningTab } from '../src/components/bundle-learning';
+import {
+  BundleLearning,
+  learningCommandNotice,
+  nextProgressPollDelay,
+  type LearningTab,
+} from '../src/components/bundle-learning';
 import { TooltipProvider } from '../src/components/ui/tooltip';
 import { activeRoundStates } from '../src/lib/learning';
 import type { LearningState } from '../src/server/learning-core';
@@ -814,4 +819,31 @@ test('sub-tab navigation marks the current section and shows task counts', () =>
   assert.ok(activeTab);
   assert.ok(activeTab.text().startsWith('Tasks'));
   assert.equal(activeTab.find((el) => el.hasClass('sub-tab-count'))?.text(), '41');
+});
+
+test('progress polling backs off while idle and returns to fast polls when scoring advances', () => {
+  let delay = 3000;
+  const delays: number[] = [];
+  for (let poll = 0; poll < 5; poll++) {
+    delay = nextProgressPollDelay(delay, 4, 4);
+    delays.push(delay);
+  }
+  assert.deepEqual(delays, [6000, 12000, 24000, 30000, 30000]);
+  assert.equal(nextProgressPollDelay(30000, 4, 7), 3000);
+  // A loop with no round, or the first reading of a round, has no progress to compare.
+  assert.equal(nextProgressPollDelay(3000, undefined, undefined), 6000);
+  assert.equal(nextProgressPollDelay(3000, undefined, 2), 6000);
+  assert.equal(nextProgressPollDelay(12000, 2, undefined), 24000);
+});
+
+test('saving settings, unblocking a version and rolling back each report their outcome', () => {
+  assert.equal(learningCommandNotice({ action: 'configure', body }), 'Learning settings saved.');
+  assert.equal(
+    learningCommandNotice({ action: 'unblock', id: 'sha256:abc' }),
+    'Version unblocked. Future rounds may adopt it again.',
+  );
+  const rollback = { action: 'rollback', body: {} } as Parameters<typeof learningCommandNotice>[0];
+  assert.equal(learningCommandNotice(rollback, 'Rolled back.'), 'Rolled back.');
+  assert.equal(learningCommandNotice(rollback), 'Rollback request completed.');
+  assert.equal(learningCommandNotice({ action: 'pause' }), undefined);
 });

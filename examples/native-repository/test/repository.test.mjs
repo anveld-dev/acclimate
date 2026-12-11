@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lstat, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { fixture } from './support.mjs';
 import {
@@ -9,6 +10,7 @@ import {
   freezeSourceInventory,
   gradeRepositoryTests,
   inspectNativeJob,
+  listNativeJobs,
   matchesPattern,
   validateInventory,
 } from '../repository-job.mjs';
@@ -280,23 +282,172 @@ test('unconfirmed native work is quarantined with a durable private locator', as
   });
 });
 
-test('a missing quarantined root without durable cleanup intent never establishes ownership', async () => {
-  await fixture(async ({ run, options }) => {
-    await assert.rejects(run({ runHarness: async () => ({ stopped: false }) }), {
-      name: 'ExecutionUncertainError',
+const quarantine = (run, change = async () => {}) => assert.rejects(
+  run({ runHarness: async ({ context }) => { await change(context.cwd); return { stopped: false }; } }),
+  { name: 'ExecutionUncertainError' },
+);
+const cleanup = (options) => cleanupQuarantinedJob({
+  privateJobDirectory: options.context.privateJobDirectory, confirmStopped: async () => true,
+});
+
+test('cleanup ignores agent changes to the marker, workspace mode and subdirectory permissions', async () => {
+  await fixture(async ({ run, base, options }) => {
+    const outside = path.join(base, 'outside');
+    await mkdir(outside, { mode: 0o700 });
+    await writeFile(path.join(outside, 'keep.txt'), 'keep');
+    await quarantine(run, async (cwd) => {
+      await rm(path.join(cwd, '.acclimate'), { recursive: true });
+      await mkdir(path.join(cwd, 'locked/inner'), { recursive: true });
+      await writeFile(path.join(cwd, 'locked/inner/file.txt'), 'x');
+      await chmod(path.join(cwd, 'locked/inner'), 0o000);
+      await chmod(path.join(cwd, 'locked'), 0o500);
+      await symlink(outside, path.join(cwd, 'outside-link'));
+      await chmod(cwd, 0o755);
     });
     const record = await inspectNativeJob(options.context.privateJobDirectory);
+    assert.equal((await cleanup(options)).cleaned, true);
+    await assert.rejects(lstat(record.cwd), { code: 'ENOENT' });
+    assert.equal((await inspectNativeJob(options.context.privateJobDirectory)).facts.cleaned, true);
+    assert.equal((await lstat(outside)).mode & 0o777, 0o700);
+    assert.equal(await readFile(path.join(outside, 'keep.txt'), 'utf8'), 'keep');
+  });
+});
+
+test('cleanup finishes a removal that stopped partway after the durable intent', async () => {
+  await fixture(async ({ run, options }) => {
+    await assert.rejects(run({
+      prepare: async (...args) => {
+        const prepared = await options.prepare(...args);
+        // The worker dies after removing some of the tree, including the marker.
+        return { ...prepared, cleanup: async () => {
+          await rm(path.join(prepared.cwd, '.acclimate'), { recursive: true });
+          throw new Error('worker lost during cleanup');
+        } };
+      },
+    }), /worker lost during cleanup/);
+    const record = await inspectNativeJob(options.context.privateJobDirectory);
+    assert.equal(record.cleanupIntent, true);
+    assert.equal(record.facts.cleaned, false);
+    assert.equal((await cleanup(options)).cleaned, true);
+    await assert.rejects(lstat(record.cwd), { code: 'ENOENT' });
+  });
+});
+
+test('cleanup never removes a directory that replaced the recorded workspace', async () => {
+  await fixture(async ({ run, options }) => {
+    await quarantine(run);
+    const record = await inspectNativeJob(options.context.privateJobDirectory);
+    // Create the replacement before deleting the original so the inode cannot be reused.
+    await rename(record.cwd, record.cwd + '-original');
+    await mkdir(path.join(record.cwd, '.acclimate'), { recursive: true, mode: 0o700 });
+    await rm(record.cwd + '-original', { recursive: true });
+    await writeFile(path.join(record.cwd, '.acclimate/native-job-owner.json'), JSON.stringify({ schemaVersion: 1, jobId: record.jobId }));
+    await writeFile(path.join(record.cwd, 'other.txt'), 'not this job');
+    await assert.rejects(cleanup(options), { code: 'native.ownership_mismatch' });
+    assert.equal(await readFile(path.join(record.cwd, 'other.txt'), 'utf8'), 'not this job');
+    assert.equal((await inspectNativeJob(options.context.privateJobDirectory)).facts.cleaned, false);
+  });
+});
+
+test('a missing workspace is already clean, but only under the recorded workspace parent', async () => {
+  await fixture(async ({ run, options }) => {
+    await quarantine(run);
+    const record = await inspectNativeJob(options.context.privateJobDirectory);
     await rm(record.cwd, { recursive: true });
-    await assert.rejects(
-      cleanupQuarantinedJob({
-        privateJobDirectory: options.context.privateJobDirectory,
-        confirmStopped: async () => true,
-      }),
-      { code: 'native.ownership_mismatch' },
-    );
-    assert.equal(
-      (await inspectNativeJob(options.context.privateJobDirectory)).facts.cleaned,
-      false,
-    );
+    assert.equal((await cleanup(options)).cleaned, true);
+    assert.equal((await cleanup(options)).cleaned, true);
+    assert.equal((await inspectNativeJob(options.context.privateJobDirectory)).facts.cleaned, true);
+  });
+  await fixture(async ({ run, options, workspaces }) => {
+    await quarantine(run);
+    // A restored or remounted copy: same pathname, different directory.
+    await rename(workspaces, workspaces + '-original');
+    await mkdir(workspaces, { mode: 0o700 });
+    await assert.rejects(cleanup(options), { code: 'native.ownership_mismatch' });
+    assert.equal((await inspectNativeJob(options.context.privateJobDirectory)).facts.cleaned, false);
+  });
+});
+
+test('a live job holds its lease: it lists as running and cleanup refuses until it finishes', async () => {
+  await fixture(async ({ run, options, artifacts }) => {
+    let release;
+    const preparing = new Promise((resolve) => { release = resolve; });
+    let started;
+    const prepareStarted = new Promise((resolve) => { started = resolve; });
+    const job = run({
+      prepare: async (...args) => {
+        started();
+        await preparing;
+        return options.prepare(...args);
+      },
+    });
+    await prepareStarted;
+    const [listed] = await listNativeJobs(artifacts);
+    assert.equal(listed.state, 'running');
+    assert.deepEqual(listed.lease, { purpose: 'job', pid: process.pid, alive: true });
+    await assert.rejects(cleanup(options), { code: 'native.job_running' });
+    // A second worker for the same job directory is refused as well.
+    await assert.rejects(run(), { code: 'native.job_running' });
+    release();
+    await job;
+    const [finished] = await listNativeJobs(artifacts);
+    assert.equal(finished.state, 'cleaned');
+    assert.equal(finished.lease, undefined);
+  });
+});
+
+test('a lease left by a dead or reused process is stale and cleanup breaks it', async () => {
+  await fixture(async ({ run, options, artifacts }) => {
+    await quarantine(run);
+    const file = path.join(options.context.privateJobDirectory, 'lease.json');
+    const lease = (holder) => writeFile(file, JSON.stringify({
+      schemaVersion: 1, kind: 'acclimate-native-lease', purpose: 'job', host: os.hostname(), acquiredAt: new Date().toISOString(), ...holder,
+    }), { mode: 0o600 });
+    // This test's own PID with a different start time: the PID was reused.
+    await lease({ pid: process.pid, start: 'ps:Thu Jan 1 00:00:00 1970' });
+    const [reused] = await listNativeJobs(artifacts);
+    assert.equal(reused.state, 'quarantined');
+    assert.equal(reused.lease.alive, false);
+    assert.equal((await cleanup(options)).cleaned, true);
+    await assert.rejects(lstat(file), { code: 'ENOENT' });
+  });
+  await fixture(async ({ run, options }) => {
+    await quarantine(run);
+    // A live holder on another host cannot be checked here, so it counts as running.
+    await writeFile(path.join(options.context.privateJobDirectory, 'lease.json'), JSON.stringify({
+      schemaVersion: 1, kind: 'acclimate-native-lease', purpose: 'job', pid: 1, start: null, host: 'another-host',
+    }), { mode: 0o600 });
+    await assert.rejects(cleanup(options), { code: 'native.job_running' });
+  });
+});
+
+test('records from earlier releases still need their workspace marker', async () => {
+  await fixture(async ({ run, options }) => {
+    await quarantine(run);
+    const file = path.join(options.context.privateJobDirectory, 'job.json');
+    const { workspaceIdentity, ...legacy } = JSON.parse(await readFile(file, 'utf8'));
+    assert.ok(workspaceIdentity.workspace.ino);
+    await writeFile(file, JSON.stringify(legacy), { mode: 0o600 });
+    await assert.rejects(cleanup(options), { code: 'native.ownership_mismatch' });
+    await writeFile(path.join(legacy.cwd, '.acclimate/native-job-owner.json'), JSON.stringify({ schemaVersion: 1, jobId: legacy.jobId }));
+    assert.equal((await cleanup(options)).cleaned, true);
+    await assert.rejects(lstat(legacy.cwd), { code: 'ENOENT' });
+  });
+});
+
+test('a completed job removes a workspace whose directories the agent locked', async () => {
+  await fixture(async ({ run, options, cleaned }) => {
+    await run({
+      runHarness: async ({ context }) => {
+        await mkdir(path.join(context.cwd, 'locked'));
+        await writeFile(path.join(context.cwd, 'locked/file.txt'), 'x');
+        await chmod(path.join(context.cwd, 'locked'), 0o000);
+        return { stopped: true, output: null };
+      },
+    });
+    assert.equal(cleaned(), 1);
+    const record = await inspectNativeJob(options.context.privateJobDirectory);
+    assert.equal(record.facts.cleaned, true);
+    await assert.rejects(lstat(record.cwd), { code: 'ENOENT' });
   });
 });

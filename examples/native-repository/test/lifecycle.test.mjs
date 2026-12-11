@@ -209,6 +209,55 @@ test('the default grader reports test counts, a distinct test_timeout and a frac
   });
 });
 
+test('the default grader confines agent code to the grading directory', { timeout: 30_000 }, async () => {
+  await fixture(async ({ run, base, source: sourceRoot, artifacts }) => {
+    await mkdir(path.join(sourceRoot, 'tests'), { recursive: true });
+    await writeFile(path.join(sourceRoot, 'tests/key.test.mjs'), [
+      "import test from 'node:test'; import assert from 'node:assert/strict';",
+      "import { key, attempts } from '../src/retry.js';",
+      "test('key', () => assert.equal(key, 'request'));",
+      "test('attempts', () => console.log('# attempts ' + JSON.stringify(attempts)));",
+    ].join('\n'));
+    const snapshot = await freezeSourceInventory({ sourceRoot, paths: ['src/retry.js', 'tests/key.test.mjs'], revision: 'escape' });
+    const outside = path.join(base, 'outside');
+    await mkdir(outside, { mode: 0o700 });
+    // Retained agent code that the protected test imports: every escape is caught so the
+    // module still loads, and each attempt's outcome is printed to the private TAP log.
+    const escape = [
+      "import { readFileSync, writeFileSync, symlinkSync } from 'node:fs';",
+      "import { execFileSync } from 'node:child_process';",
+      'const attempts = {};',
+      'const attempt = (name, action) => { try { action(); attempts[name] = "allowed"; } catch (error) { attempts[name] = error.code ?? String(error); } };',
+      `attempt('write', () => writeFileSync(${JSON.stringify(path.join(outside, 'written'))}, 'escaped'));`,
+      `attempt('read', () => readFileSync(${JSON.stringify(path.join(sourceRoot, 'src/retry.js'))}));`,
+      `attempt('spawn', () => execFileSync('/bin/sh', ['-c', ${JSON.stringify(`echo escaped > '${path.join(outside, 'spawned')}'`)}]));`,
+      `attempt('symlink', () => { symlinkSync(${JSON.stringify(path.join(outside, 'linked'))}, 'link'); writeFileSync('link', 'escaped'); });`,
+      "attempt('local', () => writeFileSync('scratch.txt', 'inside'));",
+      "export { attempts };",
+      "export const key = 'request';",
+    ].join('\n') + '\n';
+    const result = await run({
+      source: snapshot, resultFiles: ['src/retry.js'],
+      runHarness: async ({ context }) => {
+        await writeFile(path.join(context.cwd, 'src/retry.js'), escape);
+        return { stopped: true, output: null };
+      },
+    });
+    const grade = await gradeRepositoryTests({
+      source: snapshot, artifactRoot: artifacts, resultFiles: ['src/retry.js'], repository: result.output.repository,
+      runTests: nodeTestRunner({ testFiles: ['tests/key.test.mjs'], timeoutMs: 10_000 }),
+    });
+    assert.deepEqual(await readdir(outside), []);
+    const log = await readFile(path.join(artifacts, result.output.repository.jobId, grade.explanation.log.path), 'utf8');
+    const attempts = JSON.parse(log.match(/^# attempts (.*)$/m)[1]);
+    assert.deepEqual(attempts, {
+      write: 'ERR_ACCESS_DENIED', read: 'ERR_ACCESS_DENIED', spawn: 'ERR_ACCESS_DENIED', symlink: 'ERR_ACCESS_DENIED', local: 'allowed',
+    });
+    assert.equal(grade.reward, 1);
+    assert.deepEqual(grade.explanation.tests, { total: 2, passed: 2, failed: 0, cancelled: 0, skipped: 0, todo: 0 });
+  });
+});
+
 test('jobs can be listed from the artifact root through their private locator', async () => {
   await fixture(async ({ run, artifacts, options }) => {
     await assert.rejects(run({ runHarness: async () => ({ stopped: false }) }), { name: 'ExecutionUncertainError' });

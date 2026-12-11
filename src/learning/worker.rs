@@ -30,7 +30,12 @@ impl WorkerTimings {
     };
 }
 
+/// Optimizer calls this worker runs at once across every workspace. All of them go to the one
+/// configured model provider, so this is also the bound on the provider's concurrent requests.
 const MAX_CONCURRENT_OPTIMIZER_CALLS: usize = 4;
+/// Optimizer calls one workspace may run at once. A round queues its five proposals together, and
+/// this keeps one workspace from taking every slot while another workspace's round waits.
+const MAX_OPTIMIZER_CALLS_PER_WORKSPACE: usize = 3;
 const RETENTION_BATCH_SIZE: u64 = 1000;
 const RETENTION_MAX_BATCHES_PER_TABLE: usize = 100;
 const RETENTION_QUERIES: [&str; 3] = [
@@ -39,9 +44,20 @@ const RETENTION_QUERIES: [&str; 3] = [
     "DELETE FROM integration_receipts WHERE ctid IN (SELECT ctid FROM integration_receipts WHERE received_at < now() - interval '30 days' LIMIT 1000)",
 ];
 
+/// The optimizer call a spawned task runs, and the workspace it belongs to.
+#[derive(Clone, PartialEq, Eq)]
+struct HeldCall {
+    project: String,
+    round: Uuid,
+    kind: String,
+    sample: i16,
+}
+
+type Held = HashMap<Id, HeldCall>;
+
 fn record_task_result(
     result: Result<(Id, Result<(), sqlx::Error>), tokio::task::JoinError>,
-    held: &mut HashMap<Id, Uuid>,
+    held: &mut Held,
 ) {
     match result {
         Ok((id, result)) => {
@@ -59,7 +75,7 @@ fn record_task_result(
 
 async fn drain_tasks(
     tasks: &mut JoinSet<Result<(), sqlx::Error>>,
-    held: &mut HashMap<Id, Uuid>,
+    held: &mut Held,
     timeout: Duration,
 ) {
     if tasks.is_empty() {
@@ -97,7 +113,7 @@ pub async fn learning_worker_with_timings(s: AppState, timings: WorkerTimings) {
         }
         if Instant::now() >= next_sweep {
             next_sweep = Instant::now() + timings.sweep;
-            if let Err(error) = sweep(&s, held.values().copied().collect()).await {
+            if let Err(error) = sweep(&s, &held).await {
                 eprintln!("learning sweep failed: {error}");
             }
         }
@@ -148,19 +164,28 @@ async fn tick(
     Ok(())
 }
 
-async fn sweep(s: &AppState, held: Vec<Uuid>) -> Result<(), sqlx::Error> {
+/// Requeues, or fails at the attempt limit, every running optimizer call that no task of this
+/// worker holds: its claimant crashed or was aborted.
+async fn sweep(s: &AppState, held: &Held) -> Result<(), sqlx::Error> {
     let Some(_permit) = s.runtime.claim_permit().await else {
         return Ok(());
     };
     crate::executor::expire_leases(&s.db).await?;
+    let rounds: Vec<Uuid> = held.values().map(|call| call.round).collect();
+    let kinds: Vec<&str> = held.values().map(|call| call.kind.as_str()).collect();
+    let samples: Vec<i16> = held.values().map(|call| call.sample).collect();
     sqlx::query(
-        "UPDATE learning_optimizer_calls
-        SET status=CASE WHEN attempts<$2 THEN 'queued' ELSE 'failed' END,
-            error_code=CASE WHEN attempts<$2 THEN NULL ELSE 'provider-failed' END,
-            error=CASE WHEN attempts<$2 THEN NULL ELSE 'attempt limit reached' END
-        WHERE status='running' AND NOT (round_id=ANY($1))",
+        "UPDATE learning_optimizer_calls c
+        SET status=CASE WHEN attempts<$4 THEN 'queued' ELSE 'failed' END,
+            error_code=CASE WHEN attempts<$4 THEN NULL ELSE 'provider-failed' END,
+            error=CASE WHEN attempts<$4 THEN NULL ELSE 'attempt limit reached' END
+        WHERE status='running' AND NOT EXISTS(
+            SELECT FROM unnest($1::uuid[],$2::text[],$3::int2[]) h(round_id,kind,sample)
+            WHERE (h.round_id,h.kind,h.sample)=(c.round_id,c.kind,c.sample))",
     )
-    .bind(held)
+    .bind(rounds)
+    .bind(kinds)
+    .bind(samples)
     .bind(optimizer::OPTIMIZER_CALL_ATTEMPTS)
     .execute(&s.db)
     .await?;
@@ -185,10 +210,12 @@ async fn retention_sweep(
     Ok(())
 }
 
+/// Starts queued optimizer calls up to the worker's and each workspace's bound. Calls are taken
+/// round-robin across rounds, so a round's later samples wait behind other rounds' first calls.
 async fn spawn_calls(
     s: &AppState,
     tasks: &mut JoinSet<Result<(), sqlx::Error>>,
-    held: &mut HashMap<Id, Uuid>,
+    held: &mut Held,
 ) -> Result<(), sqlx::Error> {
     if tasks.len() >= MAX_CONCURRENT_OPTIMIZER_CALLS {
         return Ok(());
@@ -196,19 +223,34 @@ async fn spawn_calls(
     let Some(_permit) = s.runtime.claim_permit().await else {
         return Ok(());
     };
-    let queued: Vec<(Uuid, String, i16)> = sqlx::query_as(
-        "SELECT round_id,kind,sample FROM learning_optimizer_calls WHERE status='queued' ORDER BY round_id,kind,sample",
+    let queued: Vec<(String, Uuid, String, i16)> = sqlx::query_as(
+        "SELECT r.project_id,c.round_id,c.kind,c.sample FROM learning_optimizer_calls c
+         JOIN learning_rounds r ON r.id=c.round_id WHERE c.status='queued'
+         ORDER BY row_number() OVER (PARTITION BY c.round_id ORDER BY c.kind,c.sample),c.round_id,c.kind,c.sample",
     )
     .fetch_all(&s.db)
     .await?;
-    for (round, kind, sample) in queued {
+    for (project, round, kind, sample) in queued {
         if tasks.len() >= MAX_CONCURRENT_OPTIMIZER_CALLS {
             break;
         }
-        if held.values().any(|id| *id == round) {
+        let call = HeldCall {
+            project,
+            round,
+            kind,
+            sample,
+        };
+        // A task that has not claimed its call yet still sees it queued.
+        if held.values().any(|held| *held == call)
+            || held
+                .values()
+                .filter(|held| held.project == call.project)
+                .count()
+                >= MAX_OPTIMIZER_CALLS_PER_WORKSPACE
+        {
             continue;
         }
-        let kind = OptimizerKind::parse(&kind)
+        let kind = OptimizerKind::parse(&call.kind)
             .ok_or_else(|| optimizer::invariant("Invalid optimizer call kind"))?;
         let state = s.clone();
         let task = tasks.spawn(async move {
@@ -222,7 +264,7 @@ async fn spawn_calls(
             )
             .await
         });
-        held.insert(task.id(), round);
+        held.insert(task.id(), call);
     }
     Ok(())
 }

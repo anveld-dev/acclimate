@@ -6,7 +6,8 @@ points it at the directory each job uploads. Nothing is copied after a passing r
 
 Every text that leaves the fixture directory goes through `redact`. It removes the values
 the fixture generated or was given, the caller's own credential variables, and anything
-shaped like a bearer token, URL password, credential parameter or long random string.
+shaped like a bearer token, URL password, credential parameter or assignment, issued machine
+token or long random string. Digests and commit SHAs stay readable.
 It never writes an environment.
 """
 import json
@@ -28,6 +29,8 @@ MIN_SECRET_LENGTH = 6
 MAX_LOG_BYTES = 5 * 1024 * 1024
 SENSITIVE_NAME = re.compile(r'TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|(^|_)KEY($|_)|^ACCLIMATE_AUTH$', re.I)
 RUN = r'[A-Za-z0-9_-]'
+# A variable or field name that ends in a credential word. A bare `key` is too common to count.
+CREDENTIAL_NAME = r'[a-z0-9_]*(?:token|secret|password|passwd)|[a-z0-9_]+key'
 SHAPES = [
     # Private keys, whole block.
     (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)', re.S), REDACTED),
@@ -45,12 +48,27 @@ SHAPES = [
     (re.compile(r'(?i)([?&](?:code|session_state|api_?key|key|sig|signature)=)[^&\s"\'<>,;]+'), r'\1' + REDACTED),
     # An authorization code leading a form body. A short value there is a status or exit code.
     (re.compile(r'(?i)((?:^|[\s"\'])code=)[A-Za-z0-9._~-]{16,}', re.M), r'\1' + REDACTED),
-    (re.compile(r'(?i)\b((?:[a-z_]*token|[a-z_]*secret|[a-z_]*password|id_token_hint)=)[^&\s"\'<>,;]+'),
+    # Environment and form assignments whose name ends in a credential word:
+    # OPENAI_API_KEY=..., client_secret=..., PASSWORD="...".
+    (re.compile(r'(?i)\b((?:' + CREDENTIAL_NAME + r'|id_token_hint)=)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^&\s"\'<>,;]+)'),
      r'\1' + REDACTED),
-    # Random tokens: 40 or more hex digits, or 40 or more URL-safe characters mixing both cases
-    # and a digit. Lower-case names with digits (containers, migrations, tests) stay readable.
-    (re.compile(r'(?<!' + RUN + r')(?:[0-9a-f]{40,}|[0-9A-F]{40,}|(?=' + RUN + r'*[a-z])(?=' + RUN + r'*[A-Z])(?='
-                + RUN + r'*[0-9])' + RUN + r'{40,})(?!' + RUN + r')'), REDACTED),
+    # YAML mappings and `name: value` lines whose name ends in a credential word, to the end of
+    # the line. Only at the start of a line, so prose such as "invalid token: expired" stays.
+    (re.compile(r'(?im)^([ \t]*(?:-[ \t]+)?["\']?(?:' + CREDENTIAL_NAME + r')["\']?[ \t]*:[ \t]+)(?!"?' + re.escape(REDACTED) + r')\S[^\r\n]*'),
+     r'\1' + REDACTED),
+    # "password: value" anywhere on a line names its value.
+    (re.compile(r'(?i)\b(pass(?:word|wd)[ \t]*:[ \t]*)(?!' + re.escape(REDACTED) + r')[^\s"\',;]+'),
+     r'\1' + REDACTED),
+    # Machine tokens the service issues, which no fixture records.
+    (re.compile(r'\bacm_[0-9a-f]{32,}\b'), REDACTED),
+    # Random tokens: more hex digits than a SHA-256 digest, or 40 or more URL-safe characters
+    # mixing both cases and a digit. Lower-case names with digits (containers, migrations,
+    # tests), commit SHAs and digests stay readable. A labelled digest (sha256:..., sha512-...)
+    # is never a credential and stays whole, in any encoding.
+    (re.compile(r'(?<!' + RUN + r')(?:(?P<digest>(?i:sha(?:1|224|256|384|512))[:-][A-Za-z0-9+/=_-]+)|'
+                r'[0-9a-f]{65,}|[0-9A-F]{65,}|(?=' + RUN + r'*[a-z])(?=' + RUN + r'*[A-Z])(?='
+                + RUN + r'*[0-9])' + RUN + r'{40,})(?!' + RUN + r')'),
+     lambda match: match.group() if match.group('digest') else REDACTED),
 ]
 _hinted = False
 

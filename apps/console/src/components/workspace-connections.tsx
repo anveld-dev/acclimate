@@ -52,6 +52,18 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs';
 import { Textarea } from './ui/textarea';
 import { WorkspaceMenuButton } from './workspace-chrome';
 
+const preventDismiss = (event: Event) => event.preventDefault();
+
+/**
+ * Props for a dialog that shows a one-time secret. Escape, a click outside and the corner close
+ * button would discard a secret that cannot be shown again, so they are disabled.
+ */
+export const oneTimeSecretDialogGuards = {
+  showCloseButton: false,
+  onEscapeKeyDown: preventDismiss,
+  onInteractOutside: preventDismiss,
+} as const;
+
 export function WorkspaceConnections(props: {
   workspaceId: string;
   search: Record<string, unknown>;
@@ -700,16 +712,13 @@ function ConnectionWorkspace({
           );
         }}
       />
-      <Dialog
-        open={credential !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setCredential(null);
-            void refresh();
-          }
-        }}
-      >
-        <DialogContent size="decision" returnFocusRef={credentialTriggerRef}>
+      {/* The secret is never shown again, so only the explicit "I saved it" action closes. */}
+      <Dialog open={credential !== null}>
+        <DialogContent
+          size="decision"
+          returnFocusRef={credentialTriggerRef}
+          {...oneTimeSecretDialogGuards}
+        >
           <DialogHeader>
             <DialogTitle>Save this credential now</DialogTitle>
             <DialogDescription>

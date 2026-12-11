@@ -176,6 +176,7 @@ async fn failed_survivor_is_skipped_and_failed_held_out_completes() {
 #[derive(Default)]
 struct BlockFirstCall {
     requests: std::sync::atomic::AtomicUsize,
+    replied: std::sync::atomic::AtomicUsize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -200,6 +201,8 @@ impl OptimizerModel for BlockFirstCall {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
+            self.replied
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ModelOutcome::ok(
                 proposal(
                     "Review the supplied diff and support every finding.\n",
@@ -212,7 +215,10 @@ impl OptimizerModel for BlockFirstCall {
     }
 }
 
-async fn blocked_proposal() -> (Fixture, Arc<BlockFirstCall>, Value) {
+/// Starts a round whose first proposal call to reach the model blocks there. The proposals run
+/// concurrently, so the blocked call can be any sample. This waits until the other four have
+/// succeeded and returns the blocked sample.
+async fn blocked_proposal() -> (Fixture, Arc<BlockFirstCall>, Value, i16) {
     let mut f = Fixture::new().await;
     let model = Arc::new(BlockFirstCall::default());
     f.state.optimizer = Some(model.clone());
@@ -222,71 +228,103 @@ async fn blocked_proposal() -> (Fixture, Arc<BlockFirstCall>, Value) {
     tokio::time::timeout(Duration::from_secs(60), model.entered.notified())
         .await
         .expect("first proposal did not enter the model");
-    (f, model, item)
+    let id = Uuid::parse_str(item["roundId"].as_str().unwrap()).unwrap();
+    await_sql(
+        &f,
+        "SELECT count(*) FILTER (WHERE status='succeeded')=4 AND count(*) FILTER (WHERE status='running')=1
+         FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose'",
+        id,
+    )
+    .await;
+    let sample = sqlx::query_scalar(
+        "SELECT sample FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND status='running'",
+    )
+    .bind(id)
+    .fetch_one(&f.state.db)
+    .await
+    .unwrap();
+    (f, model, item, sample)
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn orphan_claim_requeues_and_exhausted_claim_fails() {
     {
-        let (mut f, _, item) = blocked_proposal().await;
+        let (mut f, _, item, sample) = blocked_proposal().await;
         let id = Uuid::parse_str(item["roundId"].as_str().unwrap()).unwrap();
         let digest: String = sqlx::query_scalar(
             "SELECT input_digest FROM learning_optimizer_calls
-             WHERE round_id=$1 AND kind='propose' AND sample=1 AND status='running' AND attempts=1",
+             WHERE round_id=$1 AND kind='propose' AND sample=$2 AND status='running' AND attempts=1",
         )
         .bind(id)
+        .bind(sample)
         .fetch_one(&f.state.db)
         .await
         .unwrap();
         f.crash_worker().await;
         f.ok("POST", "/pause", "admin", None, Value::Null).await;
         f.spawn_worker();
-        await_sql(&f,"SELECT EXISTS(SELECT 1 FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample=1 AND status='succeeded' AND attempts=2)",id).await;
+        await_sql(&f,&format!("SELECT EXISTS(SELECT 1 FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample={sample} AND status='succeeded' AND attempts=2)"),id).await;
         let recovered_digest: String = sqlx::query_scalar(
-            "SELECT input_digest FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample=1",
+            "SELECT input_digest FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample=$2",
         )
         .bind(id)
+        .bind(sample)
         .fetch_one(&f.state.db)
         .await
         .unwrap();
         assert_eq!(recovered_digest, digest);
+        // The calls that finished were not claimed again.
+        let attempts: Vec<i32> = sqlx::query_scalar(
+            "SELECT attempts FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample<>$2",
+        )
+        .bind(id)
+        .bind(sample)
+        .fetch_all(&f.state.db)
+        .await
+        .unwrap();
+        assert_eq!(attempts, [1; 4]);
         f.crash_worker().await;
     }
 
     // Give the exhausted claim its own round so advancement can never
     // consume a success before we set up the orphan at its attempt limit.
-    let (mut f, _, item) = blocked_proposal().await;
+    let (mut f, _, item, sample) = blocked_proposal().await;
     let id = Uuid::parse_str(item["roundId"].as_str().unwrap()).unwrap();
     f.crash_worker().await;
     f.ok("POST", "/pause", "admin", None, Value::Null).await;
     let digest: String = sqlx::query_scalar(
         "UPDATE learning_optimizer_calls SET attempts=3
-         WHERE round_id=$1 AND kind='propose' AND sample=1 AND status='running' AND attempts=1
+         WHERE round_id=$1 AND kind='propose' AND sample=$2 AND status='running' AND attempts=1
          RETURNING input_digest",
     )
     .bind(id)
+    .bind(sample)
     .fetch_one(&f.state.db)
     .await
     .unwrap();
     f.spawn_worker();
     let doc = retained(&f, 1).await;
-    assert_eq!(doc["candidates"][0]["dropReason"], "provider-failed");
-    let status: (String,String,i32) = sqlx::query_as("SELECT error,input_digest,attempts FROM learning_optimizer_calls WHERE round_id=$1 AND sample=1")
-        .bind(id).fetch_one(&f.state.db).await.unwrap();
+    assert_eq!(
+        doc["candidates"][sample as usize - 1]["dropReason"],
+        "provider-failed"
+    );
+    let status: (String,String,i32) = sqlx::query_as("SELECT error,input_digest,attempts FROM learning_optimizer_calls WHERE round_id=$1 AND sample=$2")
+        .bind(id).bind(sample).fetch_one(&f.state.db).await.unwrap();
     assert_eq!(status, ("attempt limit reached".into(), digest, 3));
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn live_call_is_not_requeued_and_late_reply_after_stop_is_discarded() {
-    let (f, model, item) = blocked_proposal().await;
+    let (f, model, item, sample) = blocked_proposal().await;
     let id = Uuid::parse_str(item["roundId"].as_str().unwrap()).unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await; // cross a 250 ms sweep while the provider is blocked
     let claim: (String, i32) = sqlx::query_as(
-        "SELECT status,attempts FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample=1",
+        "SELECT status,attempts FROM learning_optimizer_calls WHERE round_id=$1 AND kind='propose' AND sample=$2",
     )
     .bind(id)
+    .bind(sample)
     .fetch_one(&f.state.db)
     .await
     .unwrap();
@@ -296,16 +334,38 @@ async fn live_call_is_not_requeued_and_late_reply_after_stop_is_discarded() {
     let doc = f
         .wait_for(&round_route(&item), "reader", |r| r["state"] == "stopped")
         .await;
-    assert_eq!(doc["candidates"][0]["status"], "generating");
+    assert_eq!(
+        doc["candidates"][sample as usize - 1]["status"],
+        "generating"
+    );
     let state: (String, String, i32, Option<Value>) = sqlx::query_as(
-        "SELECT status,error_code,attempts,output FROM learning_optimizer_calls WHERE round_id=$1",
+        "SELECT status,error_code,attempts,output FROM learning_optimizer_calls WHERE round_id=$1 AND sample=$2",
     )
     .bind(id)
+    .bind(sample)
     .fetch_one(&f.state.db)
     .await
     .unwrap();
     assert_eq!(state, ("failed".into(), "cancelled".into(), 1, None));
-    assert_eq!(model.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Wait for the released reply, then check that it changed nothing.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while model.replied.load(std::sync::atomic::Ordering::SeqCst) < 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the blocked call replied after release");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after: (String, String, i32, Option<Value>) = sqlx::query_as(
+        "SELECT status,error_code,attempts,output FROM learning_optimizer_calls WHERE round_id=$1 AND sample=$2",
+    )
+    .bind(id)
+    .bind(sample)
+    .fetch_one(&f.state.db)
+    .await
+    .unwrap();
+    assert_eq!(after, state);
+    assert_eq!(model.requests.load(std::sync::atomic::Ordering::SeqCst), 5);
     assert_eq!(
         f.ok("GET", "/memory", "reader", None, Value::Null).await["currentRevision"],
         0
@@ -357,7 +417,10 @@ async fn history_keeps_all_same_setting_rounds_and_omits_held_out_data() {
     f.wait_for(&round_route(&item), "reader", |r| r["state"] == "failed")
         .await;
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
+    // The first overflow fails the round. Calls already in flight, at most three, still reached
+    // the provider, and all of them carried the same input.
+    assert!((1..=3).contains(&requests.len()), "{}", requests.len());
+    assert!(requests.iter().all(|request| *request == requests[0]));
     assert!(!requests[0].to_string().contains("trial-only-sentinel"));
     let history = requests[0]["history"].as_array().unwrap();
     assert_eq!(history.len(), 60);

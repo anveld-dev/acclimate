@@ -28,7 +28,10 @@ export interface CachePolicy {
   cacheDir: string;
   offline?: OfflinePolicy;
   maxCacheBytes?: number;
-  /** Optional app reporting; observer errors never affect delivery. */
+  /**
+   * Optional app reporting. A reporter whose scope does not match the delivery is
+   * refused with `AcclimateUsageError`; other observer errors never affect delivery.
+   */
   reporter?: DeliveryObserver;
 }
 const MAX_PAYLOAD = 1024 * 1024;
@@ -141,6 +144,12 @@ export async function resolveAndCache(
     );
   if (typeof policy.cacheDir !== 'string' || !policy.cacheDir)
     throw new AcclimateUsageError('cacheDir is required', 'cacheDir');
+  // A reporter for another scope would drop every receipt silently: a caller bug, so it throws.
+  policy.reporter?.checkDeliveryScope?.({
+    workspaceId: selection.workspaceId,
+    bundleId: selection.bundleId,
+    ...(client.connectionId ? { connectionId: client.connectionId } : {}),
+  });
   // The canonical path: every entry below is read and written without crossing a symlink.
   const cacheRoot = await ensurePrivateDirectory(policy.cacheDir, 'unsafe_cache');
   let mapDir: string | undefined;

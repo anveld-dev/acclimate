@@ -62,6 +62,36 @@ def shard_partition(inventory, count):
     return bins
 
 
+# Written into every evidence directory this runner uses. The runner clears its previous
+# results only in a directory that holds the marker, so --output cannot empty someone else's.
+OUTPUT_MARKER = '.acclimate-bdd-output'
+# The default directories belong to the runner even when an older run left them unmarked.
+DEFAULT_OUTPUTS = (ROOT / 'artifacts' / 'bdd', ROOT / 'artifacts' / 'bdd-dev')
+
+
+def prepare_output(out, owned=DEFAULT_OUTPUTS):
+    """Make out a private evidence directory without the previous run's results.
+
+    An existing directory must be empty, hold the marker or be a default one. Anything else
+    (`--output .`, `--output ~`) is refused before it is changed.
+    """
+    if out.exists() and not out.is_dir():
+        raise SystemExit(f'--output {out} is not a directory')
+    if (out.is_dir() and out not in owned and not (out / OUTPUT_MARKER).is_file()
+            and any(out.iterdir())):
+        raise SystemExit(f'--output {out} is not empty and was not created by this runner '
+                         f'(it has no {OUTPUT_MARKER}). Choose a new or empty directory.')
+    out.mkdir(parents=True, exist_ok=True)
+    out.chmod(0o700)
+    (out / OUTPUT_MARKER).touch()
+    for filename in ['results.json', 'coverage.md', 'coverage.json']:
+        (out / filename).unlink(missing_ok=True)
+    for name in ['junit', 'failures']:
+        if (out / name).exists():
+            shutil.rmtree(out / name)
+    return out
+
+
 def run_behave(command, out, parallel):
     formatter = ['--format', 'scripts.bdd.formatter:BehaviorJSONFormatter', '--outfile']
     results = out / 'results.json'
@@ -115,13 +145,7 @@ def main():
         if not 1 <= index <= count <= len(inventory):
             parser.error('--shard requires 1 <= INDEX <= COUNT <= the number of behaviors')
         shard_tags=' or '.join('@'+identifier for identifier in sorted(shard_partition(inventory, count)[index-1]))
-    out=args.output.resolve() if args.output else ROOT/'artifacts'/('bdd-dev' if args.dev_console else 'bdd')
-    out.mkdir(parents=True,exist_ok=True)
-    out.chmod(0o700)
-    for filename in ['results.json','coverage.md','coverage.json']:
-        (out/filename).unlink(missing_ok=True)
-    for name in ['junit','failures']:
-        if (out/name).exists(): shutil.rmtree(out/name)
+    out=prepare_output(args.output.resolve() if args.output else ROOT/'artifacts'/('bdd-dev' if args.dev_console else 'bdd'))
     if not args.skip_build:
         for command in [['scripts/cargo-agent','build','--locked'],['npm','run','build:packages']]+([['npm','run','build:console']] if args.lane in ['all','browser','runtime'] else []):
             subprocess.run(command,check=True)

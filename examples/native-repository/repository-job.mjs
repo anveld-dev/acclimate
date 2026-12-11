@@ -1,5 +1,5 @@
-import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from 'node:fs/promises';
+import { constants, existsSync, readFileSync } from 'node:fs';
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -23,7 +23,9 @@ const LIMITS = Object.freeze({
   failureMessageBytes: 8 * 1024,
   testLogBytes: 256 * 1024,
 });
-const MARKER = '.acclimate/native-job-owner.json';
+/** Ownership marker written inside the workspace by earlier releases; read only for their job records. */
+const LEGACY_MARKER = '.acclimate/native-job-owner.json';
+const LEASE = 'lease.json';
 /** Prepared native resources and tool state that are never agent results. */
 const CONTROL_ENTRIES = new Set(['.acclimate', '.agents', '.claude', '.cursor', '.codex', '.pi', '.git', 'agents.md', 'claude.md']);
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -344,6 +346,160 @@ async function atomicJob(directory, value) {
   } finally {
     await rm(path.join(directory, temporary), { force: true });
   }
+}
+
+/**
+ * Identity of a running process that survives PID reuse: the start time in clock
+ * ticks from /proc on Linux, otherwise `ps -o lstart`. Returns null when no such
+ * process exists and undefined when it cannot be determined.
+ */
+function processStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // Field 22 (starttime), counted after the parenthesised command name.
+    return 'proc:' + stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch (error) {
+    if (error.code === 'ENOENT' && existsSync('/proc/self/stat')) return null;
+  }
+  try {
+    const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8', env: { PATH: '/bin:/usr/bin', LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return started ? 'ps:' + started.replace(/\s+/g, ' ') : null;
+  } catch (error) {
+    return error.status === 1 ? null : undefined;
+  }
+}
+
+/**
+ * Whether a lease holder may still be running. Only a missing process, or one with
+ * a different start time (a reused PID), counts as gone; anything that cannot be
+ * checked on this host counts as running.
+ */
+function leaseHolderAlive(holder) {
+  if (holder.host !== os.hostname()) return true;
+  const started = processStart(holder.pid);
+  if (started === null) return false;
+  return started === undefined || holder.start === null || started === holder.start;
+}
+
+async function readLease(directory) {
+  try {
+    const { ino } = await lstat(path.join(directory, LEASE), { bigint: true });
+    const holder = JSON.parse(text((await safeRead(directory, LEASE, 4096)).bytes, LEASE));
+    if (holder?.kind !== 'acclimate-native-lease' || !Number.isSafeInteger(holder.pid)) throw new SyntaxError('lease');
+    return { holder, ino };
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (error instanceof NativeRepositoryError && error.code !== 'native.nontext_file') throw error;
+    fail('native.job_lease_invalid', {
+      path: path.join(directory, LEASE),
+      rule: 'unreadable lease',
+      hint: 'Confirm no worker or cleanup is running for this job, then remove the file',
+    });
+  }
+}
+
+/**
+ * Take the job's lease: `lease.json` in the private job directory, created with an
+ * atomic link so readers never see a partial file. A worker holds it from before
+ * its first `job.json` write until after its last; cleanup holds it while it
+ * removes the workspace. A lease whose holder is gone (by PID and start time) may
+ * be broken only by cleanup.
+ */
+async function acquireJobLease(directory, purpose, { breakStale }) {
+  const holder = {
+    schemaVersion: 1,
+    kind: 'acclimate-native-lease',
+    purpose,
+    pid: process.pid,
+    start: processStart(process.pid) ?? null,
+    host: os.hostname(),
+    acquiredAt: new Date().toISOString(),
+  };
+  const file = path.join(directory, LEASE);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const temporary = `lease-${randomUUID()}.tmp`;
+    await exclusiveWrite(directory, temporary, jsonBytes(holder));
+    try {
+      await link(path.join(directory, temporary), file);
+      const { ino } = await lstat(file, { bigint: true });
+      await syncDirectory(directory);
+      return { holder, release: () => releaseJobLease(directory, ino) };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    } finally {
+      await rm(path.join(directory, temporary), { force: true });
+    }
+    const current = await readLease(directory);
+    if (!current) continue;
+    const { pid, purpose: heldFor } = current.holder;
+    if (leaseHolderAlive(current.holder))
+      fail('native.job_running', {
+        path: directory,
+        rule: `${heldFor ?? 'job'} lease held by live process ${pid}`,
+        hint: 'Wait for that process to finish, or stop it, before cleanup',
+      });
+    if (!breakStale)
+      fail('native.job_lease_held', {
+        path: directory,
+        rule: `a previous ${heldFor ?? 'job'} run (process ${pid}) stopped without releasing this job`,
+        hint: 'A job directory runs once; recover it with `jobs cleanup`',
+      });
+    // Move the stale lease aside, then confirm it is the one this process judged stale.
+    const aside = path.join(directory, `lease-stale-${randomUUID()}.json`);
+    try {
+      await rename(file, aside);
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    const moved = await lstat(aside, { bigint: true });
+    if (moved.ino !== current.ino) {
+      // Another cleanup replaced it first: put its live lease back.
+      await link(aside, file).catch(() => {});
+      await rm(aside, { force: true });
+      fail('native.job_running', { path: directory, rule: 'another cleanup took this job’s lease' });
+    }
+    await rm(aside, { force: true });
+    await syncDirectory(directory);
+  }
+  fail('native.job_running', { path: directory, rule: 'the job lease kept changing' });
+}
+
+async function releaseJobLease(directory, ino) {
+  const file = path.join(directory, LEASE);
+  const info = await lstat(file, { bigint: true }).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (info?.ino !== ino) return;
+  await rm(file);
+  await syncDirectory(directory);
+}
+
+/**
+ * Device, inode and (where the file system records it) birth time, recorded at
+ * prepare time outside the agent's reach. Cleanup compares the inode and birth
+ * time; device numbers are kept for diagnosis only because they can change across
+ * reboots and remounts (APFS, Linux device-mapper), which would strand cleanup.
+ */
+async function directoryIdentity(directory) {
+  const info = await lstat(directory, { bigint: true });
+  return { dev: String(info.dev), ino: String(info.ino), birthtimeNs: String(info.birthtimeNs) };
+}
+const sameDirectory = (recorded, current) =>
+  !!recorded && recorded.ino === current.ino &&
+  (!recorded.birthtimeNs || recorded.birthtimeNs === '0' || recorded.birthtimeNs === current.birthtimeNs);
+
+/** Make every directory in an owned tree owner-accessible so it can be removed. Never follows symlinks. */
+async function restoreOwnerAccess(directory) {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) return;
+  if ((info.mode & 0o700) !== 0o700) await chmod(directory, (info.mode & 0o777) | 0o700);
+  for (const entry of await readdir(directory, { withFileTypes: true }))
+    if (entry.isDirectory()) await restoreOwnerAccess(path.join(directory, entry.name));
 }
 
 export async function freezeSourceInventory({ sourceRoot, paths, revision, allowDotPaths = [] }) {
@@ -695,17 +851,51 @@ function parseTapCounts(output) {
   };
 }
 
+// Node 22 spells test isolation `--experimental-test-isolation`; 23.6+ also accepts `--test-isolation`.
+const TEST_ISOLATION_NONE = process.allowedNodeEnvironmentFlags.has('--test-isolation')
+  ? '--test-isolation=none'
+  : '--experimental-test-isolation=none';
+
 /**
- * The default grader: `node --test` with TAP output, run asynchronously in its own
- * process group so a timeout or abort kills the whole test tree. Output is kept
- * bounded and returned for private retention, never inlined into the explanation.
+ * Arguments for the default grader's sandboxed `node --test` run. Node's permission
+ * model confines file reads and writes to the grading directory and refuses child
+ * processes, worker threads, native addons, WASI and the inspector. Test files run
+ * in the one restricted process (isolation none), because `node --test` would
+ * otherwise need `--allow-child-process`, and that lets a test start an
+ * unrestricted shell. Node 25 and later also refuse network access; Node 22 and 24
+ * do not restrict the network, and no Node version restricts signals to other
+ * processes of the same user.
+ */
+function sandboxedTestArguments(root, testFiles) {
+  if (!path.isAbsolute(root) || root.includes(','))
+    fail('native.grading_configuration', { path: root, rule: 'the grading directory must be absolute and contain no comma' });
+  return [
+    '--permission',
+    `--allow-fs-read=${root}`,
+    `--allow-fs-write=${root}`,
+    '--test',
+    TEST_ISOLATION_NONE,
+    '--test-reporter=tap',
+    '--',
+    ...testFiles,
+  ];
+}
+
+/**
+ * The default grader: `node --test` with TAP output under Node's permission model
+ * (see `sandboxedTestArguments`), run asynchronously in its own process group so a
+ * timeout or abort kills the whole test tree. Output is kept bounded and returned
+ * for private retention, never inlined into the explanation.
  */
 export function nodeTestRunner({ testFiles, timeoutMs, env = {}, maxLogBytes = LIMITS.testLogBytes }) {
-  return ({ cwd, signal }) =>
-    new Promise((resolve, reject) => {
+  return async ({ cwd, signal }) => {
+    signal?.throwIfAborted();
+    // The permission model compares real paths; on macOS the temp directory is behind /var -> /private/var.
+    const root = await realpath(cwd);
+    return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
-      const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--', ...testFiles], {
-        cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
+      const child = spawn(process.execPath, sandboxedTestArguments(root, testFiles), {
+        cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
       });
       const chunks = [];
       let bytes = 0;
@@ -760,6 +950,7 @@ export function nodeTestRunner({ testFiles, timeoutMs, env = {}, maxLogBytes = L
         resolve({ passed: status === 0, outcome: status === 0 ? 'passed' : 'failed', tests, log, truncated });
       });
     });
+  };
 }
 
 function normalizedTestResult(value) {
@@ -941,198 +1132,207 @@ export async function runRepositoryJob(options) {
     Object.entries(expectedBinding).some(([key, value]) => runnerBinding[key] !== value)
   )
     fail('native.execution_binding', { path: 'binding.json', rule: 'does not match this job' });
-  if (
-    typeof artifactRoot !== 'string' ||
-    !path.isAbsolute(artifactRoot) ||
-    path.resolve(artifactRoot) !== artifactRoot
-  )
-    fail('native.unsafe_directory', { path: String(artifactRoot), rule: 'artifactRoot must be absolute and normalized' });
-  if (
-    overlap(workspaceParent, context.privateJobDirectory) ||
-    overlap(artifactRoot, workspaceParent) ||
-    overlap(artifactRoot, context.privateJobDirectory) ||
-    (source.sourceRoot &&
-      (overlap(artifactRoot, source.sourceRoot) ||
-        overlap(workspaceParent, source.sourceRoot) ||
-        overlap(context.privateJobDirectory, source.sourceRoot)))
-  )
-    fail('native.overlapping_roots', {
-      rule: 'sourceRoot, stateRoot workspaces/artifacts and the job record directory must not contain each other',
-    });
-  await canonicalDirectory(artifactRoot, { private: true, create: true });
-  const artifactDirectory = path.join(artifactRoot, context.jobId);
-  await mkdir(artifactDirectory, { mode: 0o700 });
-  await syncDirectory(artifactRoot);
-  // A private locator lets the `jobs` CLI find the job record later.
-  await exclusiveWrite(artifactDirectory, 'locator.json', jsonBytes({
-    schemaVersion: 1, jobId: context.jobId, privateJobDirectory: context.privateJobDirectory,
-    harness, caseId, repetition, side: context.side, createdAt: new Date().toISOString(),
-  }));
-  const binding = {
-    requestId: context.requestId,
-    attemptId: context.attemptId,
-    side: context.side,
-    caseId,
-    repetition,
-    versionId: version.version.id,
-    digest: version.version.digest,
-  };
-  const selectedMemorySha256 = sha256(jsonBytes([...selectedMemoryPaths].sort()));
-  const record = {
-    schemaVersion: 1,
-    kind: 'acclimate-native-job',
-    jobId: context.jobId,
-    binding,
-    harness,
-    sourceManifestSha256: source.sha256,
-    contextPolicyRevision,
-    selectedMemorySha256,
-    workspaceParent,
-    cwd: null,
-    facts: {
-      prepared: false,
-      launchIntent: false,
-      confirmedStopped: false,
-      resultsRetained: false,
-      cleaned: false,
-    },
-    updatedAt: new Date().toISOString(),
-  };
-  const save = async () => {
-    record.updatedAt = new Date().toISOString();
-    await atomicJob(context.privateJobDirectory, record);
-  };
-  await save();
-  let prepared;
-  let launched = false;
-  let retained = false;
+  // Held from before the first job.json write until after the last, so a live
+  // worker is never mistaken for an interrupted one by `jobs list` or cleanup.
+  const lease = await acquireJobLease(context.privateJobDirectory, 'job', { breakStale: false });
   try {
-    if (signal?.aborted) fail('native.cancelled_before_start');
-    prepared = await prepare(version, { approvedMemoryPaths: selectedMemoryPaths });
-    await canonicalDirectory(prepared.cwd, { private: true });
-    if (path.dirname(prepared.cwd) !== workspaceParent)
-      fail('native.prepared_parent', { path: prepared.cwd, rule: `prepare must create its workspace directly in ${workspaceParent}` });
-    if (prepared.versionId !== version.version.id || prepared.digest !== version.version.digest)
-      fail('native.prepared_binding', { rule: 'prepare returned a different version or digest' });
-    record.cwd = prepared.cwd;
-    await exclusiveWrite(
-      prepared.cwd,
-      MARKER,
-      jsonBytes({ schemaVersion: 1, jobId: context.jobId }),
-    );
-    record.facts.prepared = true;
-    await save();
-    const effectiveContext = await prepareEffectiveContext(prepared, selectedMemoryPaths);
-    for (const file of source.files)
-      await exclusiveWrite(
-        prepared.cwd,
-        file.path,
-        Buffer.from(file.dataBase64, 'base64'),
-        0o600 | (file.mode & 0o100),
-      );
-    if (signal?.aborted) fail('native.cancelled_before_start');
-    record.facts.launchIntent = true;
-    await save();
-    launched = true;
-    const acknowledge = async (handle) => {
-      if (
-        !handle ||
-        Object.keys(handle).sort().join(',') !== 'kind,value' ||
-        typeof handle.kind !== 'string' ||
-        typeof handle.value !== 'string' ||
-        Buffer.byteLength(handle.kind) > 128 ||
-        Buffer.byteLength(handle.value) > 4096
-      )
-        fail('native.job_handle', { rule: 'acknowledge({ kind, value }) takes two short strings' });
-      record.externalHandle = { kind: handle.kind, value: handle.value };
-      record.externalHandles = [...(record.externalHandles ?? []), record.externalHandle].slice(-8);
-      await save();
-    };
-    let run;
-    try {
-      run = await runHarness({
-        context: effectiveContext,
-        sourceManifest: source.manifest,
-        signal,
-        acknowledge,
-        binding: immutable({ ...binding }),
+    if (
+      typeof artifactRoot !== 'string' ||
+      !path.isAbsolute(artifactRoot) ||
+      path.resolve(artifactRoot) !== artifactRoot
+    )
+      fail('native.unsafe_directory', { path: String(artifactRoot), rule: 'artifactRoot must be absolute and normalized' });
+    if (
+      overlap(workspaceParent, context.privateJobDirectory) ||
+      overlap(artifactRoot, workspaceParent) ||
+      overlap(artifactRoot, context.privateJobDirectory) ||
+      (source.sourceRoot &&
+        (overlap(artifactRoot, source.sourceRoot) ||
+          overlap(workspaceParent, source.sourceRoot) ||
+          overlap(context.privateJobDirectory, source.sourceRoot)))
+    )
+      fail('native.overlapping_roots', {
+        rule: 'sourceRoot, stateRoot workspaces/artifacts and the job record directory must not contain each other',
       });
-    } catch (cause) {
-      // A rejected harness promise never proves its process or provider job stopped.
-      throw uncertain(cause);
-    }
-    if (!run || run.stopped !== true)
-      throw uncertain(run?.error ? Object.assign(new Error(String(run.error.message ?? 'harness stop unconfirmed')), { code: run.error.code }) : undefined);
-    record.facts.confirmedStopped = true;
-    await save();
-    const outcome = classifyRun(run);
-    const failure =
-      outcome.kind === 'infrastructure' || (outcome.kind === 'task_failed' && outcome.reason)
-        ? await writeFailure(artifactDirectory, {
-            jobId: context.jobId, harness, reason: outcome.reason, error: run.error, secrets,
-          })
-        : undefined;
-    const results = await retainResults({
-      cwd: prepared.cwd,
-      artifactDirectory,
-      source,
-      resultFiles,
+    await canonicalDirectory(artifactRoot, { private: true, create: true });
+    const artifactDirectory = path.join(artifactRoot, context.jobId);
+    await mkdir(artifactDirectory, { mode: 0o700 });
+    await syncDirectory(artifactRoot);
+    // A private locator lets the `jobs` CLI find the job record later.
+    await exclusiveWrite(artifactDirectory, 'locator.json', jsonBytes({
+      schemaVersion: 1, jobId: context.jobId, privateJobDirectory: context.privateJobDirectory,
+      harness, caseId, repetition, side: context.side, createdAt: new Date().toISOString(),
+    }));
+    const binding = {
+      requestId: context.requestId,
+      attemptId: context.attemptId,
+      side: context.side,
+      caseId,
+      repetition,
+      versionId: version.version.id,
+      digest: version.version.digest,
+    };
+    const selectedMemorySha256 = sha256(jsonBytes([...selectedMemoryPaths].sort()));
+    const record = {
+      schemaVersion: 1,
+      kind: 'acclimate-native-job',
+      jobId: context.jobId,
       binding,
+      harness,
+      sourceManifestSha256: source.sha256,
       contextPolicyRevision,
       selectedMemorySha256,
-      runOutput: run.output ?? null,
-      failure,
-    });
-    record.artifactManifest = {
-      path: path.join(artifactDirectory, 'manifest.json'),
-      sha256: results.manifestSha256,
-    };
-    record.facts.resultsRetained = true;
-    await save();
-    retained = true;
-    if (outcome.kind === 'infrastructure')
-      fail('native.harness_failed', {
-        path: failure.file,
-        rule: failure.code ?? outcome.reason,
-        hint: 'The private failure.json holds the redacted provider message',
-      });
-    if (outcome.kind === 'cancelled') {
-      throw Object.assign(new Error('Native execution cancelled.'), { name: 'CallbackCancelled' });
-    }
-    const executionStatus = outcome.kind === 'task_failed' ? 'task_failed' : run.executionStatus;
-    return {
-      output: {
-        result: results.manifest.output.bytes <= LIMITS.inlineOutputBytes ? run.output ?? null : null,
-        repository: {
-          jobId: context.jobId,
-          sourceManifestSha256: source.sha256,
-          contextPolicyRevision,
-          selectedMemorySha256,
-          manifestSha256: results.manifestSha256,
-          changes: results.manifest.changes,
-          patch: results.manifest.patch,
-          protectedChangeCount: results.manifest.protectedChanges.length,
-          undeclaredChanges: results.manifest.undeclaredChanges,
-          retainedOutput: results.manifest.output,
-          ...(failure ? { failure: { reason: failure.reason, code: failure.code, file: failure.file } } : {}),
-        },
+      workspaceParent,
+      cwd: null,
+      facts: {
+        prepared: false,
+        launchIntent: false,
+        confirmedStopped: false,
+        resultsRetained: false,
+        cleaned: false,
       },
-      outputRef: `native-job:${context.jobId}`,
-      ...(executionStatus !== undefined ? { executionStatus } : {}),
-      ...(run.usage !== undefined ? { usage: run.usage } : {}),
+      updatedAt: new Date().toISOString(),
     };
-  } finally {
-    if (prepared && (!launched || retained)) {
-      // Save deletion authorization before cleanup: process loss after the tree
-      // disappears must not strand a permanently unfinishable recovery record.
-      if (record.facts.prepared) {
-        record.cleanupIntent = true;
+    const save = async () => {
+      record.updatedAt = new Date().toISOString();
+      await atomicJob(context.privateJobDirectory, record);
+    };
+    await save();
+    let prepared;
+    let launched = false;
+    let retained = false;
+    try {
+      if (signal?.aborted) fail('native.cancelled_before_start');
+      prepared = await prepare(version, { approvedMemoryPaths: selectedMemoryPaths });
+      await canonicalDirectory(prepared.cwd, { private: true });
+      if (path.dirname(prepared.cwd) !== workspaceParent)
+        fail('native.prepared_parent', { path: prepared.cwd, rule: `prepare must create its workspace directly in ${workspaceParent}` });
+      if (prepared.versionId !== version.version.id || prepared.digest !== version.version.digest)
+        fail('native.prepared_binding', { rule: 'prepare returned a different version or digest' });
+      record.cwd = prepared.cwd;
+      // Ownership proof for cleanup, kept outside the agent-writable workspace.
+      record.workspaceIdentity = {
+        workspace: await directoryIdentity(prepared.cwd),
+        parent: await directoryIdentity(workspaceParent),
+      };
+      record.facts.prepared = true;
+      await save();
+      const effectiveContext = await prepareEffectiveContext(prepared, selectedMemoryPaths);
+      for (const file of source.files)
+        await exclusiveWrite(
+          prepared.cwd,
+          file.path,
+          Buffer.from(file.dataBase64, 'base64'),
+          0o600 | (file.mode & 0o100),
+        );
+      if (signal?.aborted) fail('native.cancelled_before_start');
+      record.facts.launchIntent = true;
+      await save();
+      launched = true;
+      const acknowledge = async (handle) => {
+        if (
+          !handle ||
+          Object.keys(handle).sort().join(',') !== 'kind,value' ||
+          typeof handle.kind !== 'string' ||
+          typeof handle.value !== 'string' ||
+          Buffer.byteLength(handle.kind) > 128 ||
+          Buffer.byteLength(handle.value) > 4096
+        )
+          fail('native.job_handle', { rule: 'acknowledge({ kind, value }) takes two short strings' });
+        record.externalHandle = { kind: handle.kind, value: handle.value };
+        record.externalHandles = [...(record.externalHandles ?? []), record.externalHandle].slice(-8);
+        await save();
+      };
+      let run;
+      try {
+        run = await runHarness({
+          context: effectiveContext,
+          sourceManifest: source.manifest,
+          signal,
+          acknowledge,
+          binding: immutable({ ...binding }),
+        });
+      } catch (cause) {
+        // A rejected harness promise never proves its process or provider job stopped.
+        throw uncertain(cause);
+      }
+      if (!run || run.stopped !== true)
+        throw uncertain(run?.error ? Object.assign(new Error(String(run.error.message ?? 'harness stop unconfirmed')), { code: run.error.code }) : undefined);
+      record.facts.confirmedStopped = true;
+      await save();
+      // The agent may have removed its own access to parts of the tree; retention and cleanup need it back.
+      await restoreOwnerAccess(prepared.cwd);
+      const outcome = classifyRun(run);
+      const failure =
+        outcome.kind === 'infrastructure' || (outcome.kind === 'task_failed' && outcome.reason)
+          ? await writeFailure(artifactDirectory, {
+              jobId: context.jobId, harness, reason: outcome.reason, error: run.error, secrets,
+            })
+          : undefined;
+      const results = await retainResults({
+        cwd: prepared.cwd,
+        artifactDirectory,
+        source,
+        resultFiles,
+        binding,
+        contextPolicyRevision,
+        selectedMemorySha256,
+        runOutput: run.output ?? null,
+        failure,
+      });
+      record.artifactManifest = {
+        path: path.join(artifactDirectory, 'manifest.json'),
+        sha256: results.manifestSha256,
+      };
+      record.facts.resultsRetained = true;
+      await save();
+      retained = true;
+      if (outcome.kind === 'infrastructure')
+        fail('native.harness_failed', {
+          path: failure.file,
+          rule: failure.code ?? outcome.reason,
+          hint: 'The private failure.json holds the redacted provider message',
+        });
+      if (outcome.kind === 'cancelled') {
+        throw Object.assign(new Error('Native execution cancelled.'), { name: 'CallbackCancelled' });
+      }
+      const executionStatus = outcome.kind === 'task_failed' ? 'task_failed' : run.executionStatus;
+      return {
+        output: {
+          result: results.manifest.output.bytes <= LIMITS.inlineOutputBytes ? run.output ?? null : null,
+          repository: {
+            jobId: context.jobId,
+            sourceManifestSha256: source.sha256,
+            contextPolicyRevision,
+            selectedMemorySha256,
+            manifestSha256: results.manifestSha256,
+            changes: results.manifest.changes,
+            patch: results.manifest.patch,
+            protectedChangeCount: results.manifest.protectedChanges.length,
+            undeclaredChanges: results.manifest.undeclaredChanges,
+            retainedOutput: results.manifest.output,
+            ...(failure ? { failure: { reason: failure.reason, code: failure.code, file: failure.file } } : {}),
+          },
+        },
+        outputRef: `native-job:${context.jobId}`,
+        ...(executionStatus !== undefined ? { executionStatus } : {}),
+        ...(run.usage !== undefined ? { usage: run.usage } : {}),
+      };
+    } finally {
+      if (prepared && (!launched || retained)) {
+        // Save deletion authorization before cleanup: process loss after the tree
+        // disappears must not strand a permanently unfinishable recovery record.
+        if (record.facts.prepared) {
+          record.cleanupIntent = true;
+          await save();
+        }
+        await prepared.cleanup();
+        record.facts.cleaned = true;
         await save();
       }
-      await prepared.cleanup();
-      record.facts.cleaned = true;
-      await save();
     }
+  } finally {
+    await lease.release();
   }
 }
 
@@ -1157,49 +1357,79 @@ export async function inspectNativeJob(privateJobDirectory) {
   return immutable(record);
 }
 
-/** An operator's explicit post-termination cleanup; no PID/age inference is made here. */
+/**
+ * An operator's explicit post-termination cleanup. It takes the job lease, so it
+ * refuses while the worker that ran the job is alive, and it never infers that an
+ * agent or provider job stopped: `confirmStopped` must establish that.
+ *
+ * Ownership is proven by the workspace and parent identities recorded in the
+ * private job.json at prepare time, never by anything inside the workspace. A
+ * workspace that no longer exists under the recorded parent is already clean.
+ */
 export async function cleanupQuarantinedJob({ privateJobDirectory, confirmStopped }) {
-  const record = structuredClone(await inspectNativeJob(privateJobDirectory));
-  if (record.facts.cleaned) return { cleaned: true, jobId: record.jobId };
-  if (
-    typeof confirmStopped !== 'function' ||
-    (await confirmStopped(immutable(structuredClone(record)))) !== true
-  )
-    fail('native.termination_unconfirmed');
-  if (!record.cwd || !record.facts.prepared) fail('native.job_record_invalid');
-  await canonicalDirectory(record.workspaceParent, { private: true });
-  if (path.dirname(record.cwd) !== record.workspaceParent) fail('native.prepared_parent');
-  const exists = await lstat(record.cwd).catch((error) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
-  if (!exists) {
-    // Missing files alone never prove ownership or termination. A prior durable
-    // cleanup intent proves this exact owned root was authorized for removal.
+  const initial = await inspectNativeJob(privateJobDirectory);
+  if (initial.facts.cleaned) return { cleaned: true, jobId: initial.jobId };
+  const lease = await acquireJobLease(privateJobDirectory, 'cleanup', { breakStale: true });
+  try {
+    const record = structuredClone(await inspectNativeJob(privateJobDirectory));
+    if (record.facts.cleaned) return { cleaned: true, jobId: record.jobId };
     if (
-      record.cleanupIntent !== true ||
-      (!record.facts.confirmedStopped && record.facts.launchIntent)
+      typeof confirmStopped !== 'function' ||
+      (await confirmStopped(immutable(structuredClone(record)))) !== true
     )
-      fail('native.ownership_mismatch');
+      fail('native.termination_unconfirmed');
+    if (!record.cwd || !record.facts.prepared) fail('native.job_record_invalid');
+    await canonicalDirectory(record.workspaceParent, { private: true });
+    if (path.dirname(record.cwd) !== record.workspaceParent) fail('native.prepared_parent');
+    const recorded = record.workspaceIdentity;
+    if (recorded && !sameDirectory(recorded.parent, await directoryIdentity(record.workspaceParent)))
+      fail('native.ownership_mismatch', {
+        path: record.workspaceParent,
+        rule: 'not the workspace parent recorded at prepare time',
+        hint: 'Recover against the original state volume, not a restored copy',
+      });
+    const exists = await lstat(record.cwd, { bigint: true }).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    const save = async () => {
+      record.updatedAt = new Date().toISOString();
+      await atomicJob(privateJobDirectory, record);
+    };
+    if (exists) {
+      if (
+        !exists.isDirectory() ||
+        exists.isSymbolicLink() ||
+        (uid() !== undefined && Number(exists.uid) !== uid())
+      )
+        fail('native.ownership_mismatch', { path: record.cwd, rule: 'not an owned directory' });
+      if (recorded) {
+        if (!sameDirectory(recorded.workspace, { ino: String(exists.ino), birthtimeNs: String(exists.birthtimeNs) }))
+          fail('native.ownership_mismatch', { path: record.cwd, rule: 'not the workspace recorded at prepare time' });
+      } else if (record.cleanupIntent !== true) {
+        // Records from earlier releases carry no identity; they rely on the workspace marker.
+        const marker = await safeRead(record.cwd, LEGACY_MARKER, 4096)
+          .then(({ bytes }) => JSON.parse(text(bytes)))
+          .catch(() => null);
+        if (marker?.schemaVersion !== 1 || marker.jobId !== record.jobId)
+          fail('native.ownership_mismatch', { path: record.cwd, rule: 'this record predates workspace identities and its marker is missing' });
+      }
+      record.facts.confirmedStopped = true;
+      record.cleanupIntent = true;
+      await save();
+      await restoreOwnerAccess(record.cwd);
+      await rm(record.cwd, { recursive: true });
+    } else if (!recorded && record.cleanupIntent !== true) {
+      // Without a recorded identity, a missing root proves nothing about where the workspace went.
+      fail('native.ownership_mismatch', { path: record.cwd, rule: 'missing, and this record has no workspace identity' });
+    }
     record.facts.confirmedStopped = true;
     record.facts.cleaned = true;
-    record.updatedAt = new Date().toISOString();
-    await atomicJob(privateJobDirectory, record);
+    await save();
     return { cleaned: true, jobId: record.jobId };
+  } finally {
+    await lease.release();
   }
-  await canonicalDirectory(record.cwd, { private: true });
-  const marker = JSON.parse(text((await safeRead(record.cwd, MARKER, 4096)).bytes));
-  if (marker.schemaVersion !== 1 || marker.jobId !== record.jobId)
-    fail('native.ownership_mismatch');
-  record.facts.confirmedStopped = true;
-  record.cleanupIntent = true;
-  record.updatedAt = new Date().toISOString();
-  await atomicJob(privateJobDirectory, record);
-  await rm(record.cwd, { recursive: true });
-  record.facts.cleaned = true;
-  record.updatedAt = new Date().toISOString();
-  await atomicJob(privateJobDirectory, record);
-  return { cleaned: true, jobId: record.jobId };
 }
 
 /**
@@ -1257,13 +1487,14 @@ export async function listNativeJobs(artifactRoot) {
       try {
         const record = await inspectNativeJob(summary.privateJobDirectory);
         const group = record.externalHandles?.find((handle) => handle.kind === 'process-group');
-        summary.state = record.facts.cleaned
-          ? 'cleaned'
-          : record.facts.launchIntent && !record.facts.confirmedStopped
-            ? 'quarantined'
-            : record.facts.resultsRetained
-              ? 'retained'
-              : 'interrupted';
+        const lease = (await readLease(summary.privateJobDirectory))?.holder;
+        if (lease) summary.lease = { purpose: lease.purpose, pid: lease.pid, alive: leaseHolderAlive(lease) };
+        // A live lease means a worker (or cleanup) still owns the job, whatever its facts say.
+        const { facts } = record;
+        if (summary.lease?.alive) summary.state = 'running';
+        else if (facts.cleaned) summary.state = 'cleaned';
+        else if (facts.launchIntent && !facts.confirmedStopped) summary.state = 'quarantined';
+        else summary.state = facts.resultsRetained ? 'retained' : 'interrupted';
         summary.workspace = record.cwd;
         summary.facts = record.facts;
         if (group) summary.processGroup = { pgid: Number(group.value), alive: processGroupAlive(Number(group.value)) };

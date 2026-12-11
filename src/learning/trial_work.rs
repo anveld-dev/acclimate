@@ -1,6 +1,7 @@
 //! Dispatch pending source rows when an executor presents its runtime identity.
 use super::*;
 use crate::executor::trials::{self, TrialTarget};
+use sqlx::Acquire;
 use tasks::Split;
 
 type AdmissionSource = (String, Uuid, Uuid, Value, String, Value, i64);
@@ -81,19 +82,34 @@ pub(crate) async fn dispatch(tx: &mut Tx<'_>, executor: &Value) -> ApiResult<()>
             .map_err(db)?;
         if let Some((project, bundle, version, mut runtime, id, grader, revision)) = row {
             runtime["executor"] = executor.clone();
-            let trial = trials::run_admission(
-                tx,
-                &TrialTarget {
-                    project: &project,
-                    bundle,
-                    version,
-                    runtime: &runtime,
-                },
-                &grader,
-            )
-            .await
-            .map_err(trial_error)?;
-            sqlx::query(&format!("UPDATE {table} SET admission_trial=$5 WHERE (project_id,bundle_id,task_id,added_revision)=($1,$2,$3,$4)")).bind(project).bind(bundle).bind(id).bind(revision).bind(trial).execute(&mut **tx).await.map_err(db)?;
+            let target = TrialTarget {
+                project: &project,
+                bundle,
+                version,
+                runtime: &runtime,
+            };
+            let mut savepoint = tx.begin().await.map_err(db)?;
+            let queued = async {
+                let trial = trials::run_admission(&mut savepoint, &target, &grader).await?;
+                sqlx::query(&format!("UPDATE {table} SET admission_trial=$5 WHERE (project_id,bundle_id,task_id,added_revision)=($1,$2,$3,$4)"))
+                    .bind(&project).bind(bundle).bind(&id).bind(revision).bind(trial)
+                    .execute(&mut *savepoint).await
+            }
+            .await;
+            let source = format!("admission check of task {id} in workspace {project}");
+            if settle(savepoint, queued, &source).await? == Step::Failed {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET admission='set-aside',admission_reason='check-failed'
+                     WHERE (project_id,bundle_id,task_id,added_revision)=($1,$2,$3,$4)"
+                ))
+                .bind(&project)
+                .bind(bundle)
+                .bind(&id)
+                .bind(revision)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+            }
         }
     }
     let failed_conversion_trials: Vec<Uuid> = sqlx::query_scalar(
@@ -134,27 +150,80 @@ pub(crate) async fn dispatch(tx: &mut Tx<'_>, executor: &Value) -> ApiResult<()>
         .map_err(db)?;
     if let Some((id, project, bundle, version, mut runtime)) = row {
         runtime["executor"] = executor.clone();
-        let material = imports::rows_awaiting_conversion(tx, id).await?;
-        let trial = trials::queue_conversion(
-            tx,
-            &TrialTarget {
-                project: &project,
-                bundle,
-                version,
-                runtime: &runtime,
-            },
-            &material,
-        )
-        .await
-        .map_err(trial_error)?;
-        sqlx::query("UPDATE learning_task_imports SET conversion_trial=$2 WHERE id=$1")
-            .bind(id)
-            .bind(trial)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
+        let target = TrialTarget {
+            project: &project,
+            bundle,
+            version,
+            runtime: &runtime,
+        };
+        let mut savepoint = tx.begin().await.map_err(db)?;
+        let queued = async {
+            let material = imports::conversion_material(&mut savepoint, id).await?;
+            let trial = trials::queue_conversion(&mut savepoint, &target, &material).await?;
+            sqlx::query("UPDATE learning_task_imports SET conversion_trial=$2 WHERE id=$1")
+                .bind(id)
+                .bind(trial)
+                .execute(&mut *savepoint)
+                .await
+        }
+        .await;
+        let source = format!("conversion of import {id} in workspace {project}");
+        if settle(savepoint, queued, &source).await? == Step::Failed {
+            sqlx::query("UPDATE learning_task_imports SET failure='Conversion failed' WHERE id=$1 AND failure IS NULL")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+        }
     }
     Ok(())
+}
+
+#[derive(PartialEq)]
+enum Step {
+    Queued,
+    /// The workspace provider changed under this lease. A later lease queues the row.
+    Later,
+    /// The row fails the same way on every attempt. The caller closes it.
+    Failed,
+}
+/// Commits or rolls back the savepoint that queued one source row. A failure confined to the row
+/// is contained here, so one bad row cannot fail every lease. Any other error, such as a lost
+/// database connection, still fails the claim.
+async fn settle(
+    savepoint: Tx<'_>,
+    queued: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+    source: &str,
+) -> ApiResult<Step> {
+    let error = match queued {
+        Ok(_) => {
+            savepoint.commit().await.map_err(db)?;
+            return Ok(Step::Queued);
+        }
+        Err(error) => error,
+    };
+    savepoint.rollback().await.map_err(db)?;
+    match error {
+        sqlx::Error::RowNotFound => Ok(Step::Later),
+        error if row_failure(&error) => {
+            eprintln!("The {source} cannot be queued and was closed: {error}");
+            Ok(Step::Failed)
+        }
+        error => Err(db(error)),
+    }
+}
+/// Validation failures, and data PostgreSQL refuses (SQLSTATE classes 22 and 23), recur on
+/// every attempt for the same row.
+fn row_failure(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Protocol(_) | sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. } => {
+            true
+        }
+        sqlx::Error::Database(error) => error
+            .code()
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
+        _ => false,
+    }
 }
 
 pub(crate) async fn apply(tx: &mut Tx<'_>, trial: Uuid) -> ApiResult<()> {
@@ -281,4 +350,24 @@ pub(super) async fn read(
         doc["error"] = json!({ "code": code });
     }
     Ok(Json(doc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_failure;
+
+    #[test]
+    fn only_row_failures_are_contained() {
+        assert!(row_failure(&sqlx::Error::Protocol(
+            "invalid task grader".into()
+        )));
+        for outage in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::WorkerCrashed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            assert!(!row_failure(&outage), "{outage}");
+        }
+    }
 }

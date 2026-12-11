@@ -25,6 +25,8 @@ pub struct Record {
     pub rejected: bool,
     pub pending: bool,
     pub truncated: bool,
+    /// The reply stopped at the completion limit the gateway set from the remaining budget.
+    pub limited: bool,
     pub invalid: Option<&'static str>,
 }
 impl Record {
@@ -41,6 +43,7 @@ impl Record {
         self.failure = None;
         self.rejected = false;
         self.truncated = false;
+        self.limited = false;
         self.invalid = None;
     }
 }
@@ -117,13 +120,16 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
         return Err(StatusCode::BAD_REQUEST);
     }
     let _serial = g.serial.lock().await;
-    {
+    let limit = {
         let mut r = g.record.lock().unwrap();
-        if r.spent() >= g.cap || r.capped {
+        let remaining = g.cap.saturating_sub(r.spent());
+        // A call after an earlier one left only a few tokens could not answer within the budget.
+        if r.capped || remaining == 0 || remaining < MIN_COMPLETION_TOKENS && remaining < g.cap {
             r.capped = true;
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-    }
+        limit_completion(body, remaining)
+    };
     let at = chrono::Utc::now();
     // Keep the attempted request if the external deadline cancels the call.
     let entry = {
@@ -132,6 +138,7 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
         record.failure = None;
         record.rejected = false;
         record.truncated = false;
+        record.limited = false;
         record.invalid = None;
         record.log.push(GatewayEntry {
             at: json!(at.to_rfc3339()),
@@ -198,8 +205,13 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
         r.rejected = true;
         return Err(StatusCode::BAD_GATEWAY);
     }
-    r.truncated = data.pointer("/choices/0/finish_reason") == Some(&json!("length"));
-    r.capped = r.truncated || r.spent() >= g.cap;
+    let length = data.pointer("/choices/0/finish_reason") == Some(&json!("length"));
+    r.limited = length
+        && limit
+            .zip(counts)
+            .is_some_and(|(limit, (_, output))| output >= limit);
+    r.truncated = length && !r.limited;
+    r.capped = r.truncated || r.limited || r.spent() >= g.cap;
     if data
         .pointer("/choices/0/message/content")
         .is_none_or(Value::is_null)
@@ -207,6 +219,44 @@ async fn forward(g: &Gateway, body: &mut Value) -> Result<Response, StatusCode> 
         r.invalid = Some("Provider returned empty message content");
     }
     Ok((status, [("content-type", "application/json")], raw).into_response())
+}
+
+/// Fewer tokens than this left by earlier calls are refused rather than sent.
+const MIN_COMPLETION_TOKENS: u64 = 16;
+/// The largest completion limit the gateway adds to a request that sets none. Providers refuse a
+/// limit above the model's maximum output (OpenAI: "max_tokens is too large"), or one that does
+/// not fit the context window with the prompt (vLLM), and every chat model accepts this many.
+const ADDED_LIMIT_MAX: u64 = 4096;
+
+/// Bounds the reply by the tokens left in the budget, and returns the limit when the gateway set
+/// it. A request's own smaller limit is kept, and a larger one is lowered in the field the request
+/// used. A request without a limit gets `max_completion_tokens`, the field each verified model
+/// accepted in its probe, once the remaining budget is at most `ADDED_LIMIT_MAX`. Before that the
+/// model's own maximum output bounds the reply. Prompt tokens count toward the budget but cannot
+/// be limited, so one call can still overshoot by its prompt.
+fn limit_completion(body: &mut Value, remaining: u64) -> Option<u64> {
+    let mut own = None;
+    let mut lowered = false;
+    for field in ["max_completion_tokens", "max_tokens"] {
+        if let Some(value) = body.get_mut(field) {
+            match value.as_u64() {
+                Some(n) if n <= remaining => own = Some(own.map_or(n, |o: u64| o.min(n))),
+                _ => {
+                    *value = json!(remaining);
+                    lowered = true;
+                }
+            }
+        }
+    }
+    match own {
+        Some(_) => None,
+        None if lowered => Some(remaining),
+        None if remaining <= ADDED_LIMIT_MAX => {
+            body["max_completion_tokens"] = json!(remaining);
+            Some(remaining)
+        }
+        None => None,
+    }
 }
 
 // OpenAI code: https://developers.openai.com/api/docs/guides/agents-api/errors
@@ -511,7 +561,7 @@ impl Gateway {
             });
         }
         let record = self.record.lock().unwrap();
-        if record.truncated || record.spent() > self.cap {
+        if record.truncated || record.limited || record.spent() > self.cap {
             return Err(super::Failure {
                 code: ErrorCode::JudgeBudget,
                 message: "Judge reply exceeded its token budget".into(),
@@ -646,6 +696,157 @@ mod tests {
         );
         let record = gateway.record.lock().unwrap();
         assert!(record.capped && record.log.is_empty());
+    }
+    #[test]
+    fn completion_limit_keeps_the_request_field_and_smaller_limit() {
+        for (mut body, remaining, set, expected) in [
+            (
+                json!({}),
+                100,
+                Some(100),
+                json!({"max_completion_tokens":100}),
+            ),
+            (json!({}), ADDED_LIMIT_MAX + 1, None, json!({})),
+            (
+                json!({"max_tokens":50}),
+                100,
+                None,
+                json!({"max_tokens":50}),
+            ),
+            (
+                json!({"max_tokens":500}),
+                100,
+                Some(100),
+                json!({"max_tokens":100}),
+            ),
+            (
+                json!({"max_tokens":null}),
+                100,
+                Some(100),
+                json!({"max_tokens":100}),
+            ),
+            (
+                json!({"max_completion_tokens":300_000}),
+                200_000,
+                Some(200_000),
+                json!({"max_completion_tokens":200_000}),
+            ),
+            (
+                json!({"max_tokens":50,"max_completion_tokens":500}),
+                100,
+                None,
+                json!({"max_tokens":50,"max_completion_tokens":100}),
+            ),
+        ] {
+            let request = body.clone();
+            assert_eq!(limit_completion(&mut body, remaining), set, "{request}");
+            assert_eq!(body, expected, "{request}");
+        }
+    }
+    /// The model answers with up to 2000 completion tokens, and stops at a smaller limit.
+    async fn verbose_upstream() -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+        let requests = Arc::new(Mutex::new(vec![]));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                seen.lock().unwrap().push(body.clone());
+                async move {
+                    let limit = body["max_completion_tokens"]
+                        .as_u64()
+                        .or(body["max_tokens"].as_u64())
+                        .unwrap_or(2000);
+                    let output = limit.min(2000);
+                    let finish = if output < 2000 { "length" } else { "stop" };
+                    Json(json!({"choices":[{"message":{"content":json!({"criteria":[{"passed":true,"reason":"ok"}]}).to_string()},"finish_reason":finish}],"usage":{"prompt_tokens":100,"completion_tokens":output}}))
+                }
+            }),
+        );
+        let (url, server) = fake_upstream(app).await;
+        (url, server, requests)
+    }
+    #[tokio::test]
+    async fn a_reply_stops_at_the_remaining_budget_and_is_a_token_limit() {
+        use acclimate_executor_protocol::StopReason;
+        use std::os::unix::process::ExitStatusExt;
+        let (url, server, requests) = verbose_upstream().await;
+        let gateway = test_gateway("task", url.clone(), "secret", 1000);
+        let response = forward(&gateway, &mut json!({"model":"task"}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(requests.lock().unwrap()[0]["max_completion_tokens"], 1000);
+        {
+            let record = gateway.record.lock().unwrap();
+            assert!(record.limited && record.capped && !record.truncated);
+            assert_eq!(record.spent(), 1100);
+            let ran = Ok(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"\"answer\"".to_vec(),
+                stderr: vec![],
+            }));
+            let (stop, output, reason) = crate::classify_runner(ran, &record).unwrap();
+            assert_eq!(
+                (stop, output.as_deref(), reason),
+                (StopReason::TokenLimit, Some("answer"), None)
+            );
+        }
+        // The spent budget refuses the next call before it reaches the provider.
+        assert_eq!(
+            forward(&gateway, &mut json!({"model":"task"}))
+                .await
+                .unwrap_err(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // A judge reply cut at the budget is a judge-budget failure.
+        let judge = test_gateway("judge", url.clone(), "secret", 1000);
+        let failure = judge.completion("grade", &Value::Null).await.unwrap_err();
+        assert_eq!(failure.code, ErrorCode::JudgeBudget);
+        assert_eq!(requests.lock().unwrap()[1]["max_completion_tokens"], 1000);
+
+        // A few tokens left by an earlier call are refused rather than sent.
+        let judge = test_gateway("judge", url.clone(), "secret", 1000);
+        judge.record.lock().unwrap().input = 1000 - MIN_COMPLETION_TOKENS + 1;
+        assert_eq!(
+            judge
+                .completion("grade", &Value::Null)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::JudgeBudget
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // A request's own smaller limit stays a provider truncation.
+        let gateway = test_gateway("task", url.clone(), "secret", 1000);
+        forward(&gateway, &mut json!({"model":"task","max_tokens":50}))
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap()[2]["max_tokens"], 50);
+        assert!(
+            requests.lock().unwrap()[2]
+                .get("max_completion_tokens")
+                .is_none()
+        );
+        {
+            let record = gateway.record.lock().unwrap();
+            assert!(record.truncated && record.capped && !record.limited);
+        }
+
+        // A large budget adds no limit, so the model's own maximum output applies.
+        let gateway = test_gateway("task", url, "secret", 200_000);
+        forward(&gateway, &mut json!({"model":"task"}))
+            .await
+            .unwrap();
+        assert!(
+            requests.lock().unwrap()[3]
+                .get("max_completion_tokens")
+                .is_none()
+        );
+        assert!(!gateway.record.lock().unwrap().capped);
+        server.abort();
     }
     #[tokio::test]
     async fn upstream_echo_cannot_disclose_credentials() {
@@ -917,6 +1118,7 @@ mod tests {
             rejected: true,
             pending: false,
             truncated: true,
+            limited: true,
             invalid: Some("empty content"),
             ..Default::default()
         };
@@ -927,6 +1129,7 @@ mod tests {
         assert!(record.failure.is_none());
         assert!(!record.rejected);
         assert!(!record.truncated);
+        assert!(!record.limited);
         assert!(record.invalid.is_none());
     }
     #[tokio::test]

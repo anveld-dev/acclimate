@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { accessCommand, readAccessState } from '../src/server/access-core';
 const env = {
   ...consoleEnvironment,
+  CONSOLE_ALLOW_EDITS: 'true',
   CONSOLE_SERVICE_TOKEN: 'fixture-transport',
   CONSOLE_SESSION_TOKEN: 'fixture-session',
 };
@@ -239,4 +240,114 @@ test('membership commands keep their explicit workspace when the remembered sele
   assert.equal(result.ok, true);
   const write = f.calls.find((call) => call.method === 'DELETE');
   assert.equal(write?.path, `/v1/workspaces/p/memberships/${userId}`);
+});
+
+test('a read-only console refuses every administrative write before calling the service', async () => {
+  const { machineTokenCommand } = await import('../src/server/machine-token-core');
+  const { invitationCommand } = await import('../src/server/invitation-core');
+  const { integrationCommand } = await import('../src/server/integration-core');
+  const confirmed = { issuer: 'https://issuer.example', subject: 'person' };
+  const disabled = { ok: false, message: 'Editing is disabled for this console.' };
+  for (const readOnly of [
+    { ...env, CONSOLE_ALLOW_EDITS: undefined },
+    { ...env, CONSOLE_ALLOW_EDITS: 'false' },
+    { ...env, CONSOLE_ALLOW_EDITS: 'TRUE' },
+  ]) {
+    const f = fixture();
+    const writes = [
+      accessCommand(readOnly, { kind: 'createProject', id: 'new', name: 'New' }, f.fetcher),
+      accessCommand(
+        readOnly,
+        {
+          kind: 'adoptWorkspace',
+          workspaceId: 'p',
+          reason: 'Recover',
+          confirmedIdentity: { userId, ...confirmed },
+        },
+        f.fetcher,
+      ),
+      accessCommand(
+        readOnly,
+        {
+          kind: 'setMembership',
+          workspaceId: 'p',
+          userId,
+          role: 'admin',
+          confirmedIdentity: confirmed,
+        },
+        f.fetcher,
+      ),
+      accessCommand(
+        readOnly,
+        { kind: 'removeMembership', workspaceId: 'p', userId, confirmedIdentity: confirmed },
+        f.fetcher,
+      ),
+      machineTokenCommand(
+        readOnly,
+        {
+          kind: 'issue',
+          workspaceId: 'p',
+          name: 'ci',
+          rights: ['read', 'write', 'promote'],
+          expiresInDays: 30,
+        },
+        f.fetcher,
+      ),
+      machineTokenCommand(
+        readOnly,
+        { kind: 'rotate', workspaceId: 'p', id: userId, overlapSeconds: 0 },
+        f.fetcher,
+      ),
+      machineTokenCommand(
+        readOnly,
+        { kind: 'revoke', workspaceId: 'p', id: userId, reason: 'Leaked' },
+        f.fetcher,
+      ),
+      invitationCommand(
+        readOnly,
+        { kind: 'create', workspaceId: 'p', email: 'person@example.test', role: 'admin' },
+        f.fetcher,
+      ),
+      invitationCommand(readOnly, { kind: 'resend', workspaceId: 'p', id: userId }, f.fetcher),
+      invitationCommand(readOnly, { kind: 'revoke', workspaceId: 'p', id: userId }, f.fetcher),
+      integrationCommand(
+        { ...readOnly, CONSOLE_WORKSPACE: 'p', CONSOLE_BUNDLE: 'b' },
+        { action: 'create', displayName: 'App', key: userId },
+        f.fetcher,
+      ),
+    ];
+    for (const result of await Promise.all(writes)) assert.deepEqual(result, disabled);
+    assert.deepEqual(f.calls, []);
+
+    // Reads keep working, and the page data says the console is read-only.
+    const state = await readAccessState(readOnly, f.fetcher);
+    assert.equal(state.ok && state.editsEnabled, false);
+    const tokens = await machineTokenCommand(readOnly, { kind: 'list', workspaceId: 'p' }, (async (
+      url: string | URL | Request,
+    ) => Response.json({ items: [], url: String(url) })) as typeof fetch);
+    assert.equal(tokens.ok, true);
+    const invitations = await invitationCommand(
+      readOnly,
+      { kind: 'list', workspaceId: 'p' },
+      async () => Response.json({ items: [], available: true }),
+    );
+    assert.equal(invitations.ok, true);
+  }
+  const enabled = await readAccessState(env, fixture().fetcher);
+  assert.equal(enabled.ok && enabled.editsEnabled, true);
+});
+
+test('a read-only console still lets an invitee accept an invitation an administrator issued', async () => {
+  const { invitationCommand } = await import('../src/server/invitation-core');
+  const calls: string[] = [];
+  const accepted = await invitationCommand(
+    { ...env, CONSOLE_ALLOW_EDITS: undefined },
+    { kind: 'accept', id: userId },
+    async (url, init) => {
+      calls.push(`${init?.method} ${new URL(String(url)).pathname}`);
+      return Response.json({ workspaceId: 'p' });
+    },
+  );
+  assert.deepEqual(accepted, { ok: true, workspaceId: 'p' });
+  assert.deepEqual(calls, [`POST /v1/invitations/${userId}/accept`]);
 });

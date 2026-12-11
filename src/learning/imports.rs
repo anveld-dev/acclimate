@@ -158,13 +158,21 @@ pub(crate) struct ConversionOutput {
     cards: Vec<ConvertedCard>,
     set_aside: Vec<SetAside>,
 }
-pub(crate) async fn rows_awaiting_conversion(tx: &mut Tx<'_>, id: Uuid) -> ApiResult<Value> {
+#[cfg(test)]
+async fn rows_awaiting_conversion(tx: &mut Tx<'_>, id: Uuid) -> ApiResult<Value> {
+    conversion_material(tx, id)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => missing("Import not found"),
+            other => db(other),
+        })
+}
+/// The pending rows of an import, as conversion material.
+pub(crate) async fn conversion_material(tx: &mut Tx<'_>, id: Uuid) -> sqlx::Result<Value> {
     sqlx::query_scalar("SELECT jsonb_build_object('format',i.format,'rows',coalesce((SELECT jsonb_agg(jsonb_build_object('row',r.row_number,'source','row:' || r.row_number,'material',r.material) ORDER BY r.row_number) FROM learning_task_import_rows r WHERE r.import_id=i.id AND r.status='pending'),'[]')) FROM learning_task_imports i WHERE id=$1")
         .bind(id)
-        .fetch_optional(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
-        .map_err(db)?
-        .ok_or_else(||missing("Import not found"))
 }
 fn contains_reference(material: &Value, reference: &Value) -> bool {
     material == reference

@@ -39,7 +39,8 @@ class RedactionTests(unittest.TestCase):
             ('postgresql://acclimate:hunter2@postgres:5432/db', 'postgresql://acclimate:[redacted]@postgres:5432/db'),
             ('GET /auth/callback?code=abc&iss=x', 'GET /auth/callback?code=[redacted]&iss=x'),
             ('client_secret=abc scope=openid', 'client_secret=[redacted] scope=openid'),
-            ('session ' + 'a1' * 32, 'session [redacted]'),
+            # Longer than a SHA-256 digest; a 64-digit run is left to the known-value pass.
+            ('session ' + 'a1' * 40, 'session [redacted]'),
             ('session ' + 'aB3_' * 11, 'session [redacted]'),
             ('{"password":"hunter2","client_secret":"s3","code":"denied"}',
              '{"password":"[redacted]","client_secret":"[redacted]","code":"denied"}'),
@@ -50,11 +51,38 @@ class RedactionTests(unittest.TestCase):
             ('x-api-key: 0123abcd', 'x-api-key: [redacted]'),
             ('Authorization: Token abcdefgh', 'Authorization: [redacted]'),
             ('Cookie: acclimate_session=abc; other=1\nnext line', 'Cookie: [redacted]\nnext line'),
+            ('ACCLIMATE_PROVIDER_KEY=hunter2hunter2 OPENAI_API_KEY=sk-abc123',
+             'ACCLIMATE_PROVIDER_KEY=[redacted] OPENAI_API_KEY=[redacted]'),
+            ('export DB_PASSWORD="two words" next', 'export DB_PASSWORD=[redacted] next'),
+            ('password: hunter2hunter2', 'password: [redacted]'),
+            ('auth:\n  client_secret: "abc def"\n  - token: abc\nport: 5432',
+             'auth:\n  client_secret: [redacted]\n  - token: [redacted]\nport: 5432'),
+            ('login failed for password:hunter2, retrying', 'login failed for password:[redacted], retrying'),
+            ('{\n  "password": "hunter2"\n}', '{\n  "password": "[redacted]"\n}'),
+            ('issued acm_' + 'a1' * 32 + ' once', 'issued [redacted] once'),
             ('key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIB+a/b\nxyz\n-----END RSA PRIVATE KEY-----\nafter',
              'key:\n[redacted]\nafter'),
         ]:
             with self.subTest(text=text):
                 self.assertEqual(redact(text), expected)
+
+    def test_digests_and_commit_shas_stay_readable(self):
+        expected, actual = 'sha256:' + 'ab' * 32, 'sha256:' + 'cd' * 32
+        for text in [
+            f'digest mismatch: expected {expected} got {actual}',
+            '{"requestFingerprint":"' + expected + '"}',
+            'image@sha512:' + 'ef' * 64,
+            'integrity sha512-' + 'aB3+/x' * 14 + 'aB==',
+            'SHA256:' + 'AB' * 32,
+            'ab' * 32 + '  acclimate-0.1.0.tgz',
+            'HEAD is now at 3923d3c8a1b2c3d4e5f60718293a4b5c6d7e8f90 Harden codebase',
+            'fatal: bad object 3923d3c8a1b2c3d4e5f60718293a4b5c6d7e8f903923d3c8a1b2c3d4e5f60718',
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(redact(text), text)
+        # The known-value pass still removes a generated hex token of the same length.
+        token = 'ab' * 32
+        self.assertEqual(redact(f'grant {token}', [token]), 'grant [redacted]')
 
     def test_a_known_secret_is_removed_in_json_and_url_spellings(self):
         secret = 'pa ss"w/rd+1'
@@ -86,6 +114,8 @@ class RedactionTests(unittest.TestCase):
             'HTTP Basic authentication is not supported',
             '{"error":{"code":"invalid_content","message":"Invalid path parameter"}}',
             'process exited with code=75',
+            'error: invalid token: expired',
+            'idempotency key=abc retried',
         ]:
             with self.subTest(text=text):
                 self.assertEqual(redact(text), text)

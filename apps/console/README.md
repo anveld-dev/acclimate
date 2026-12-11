@@ -23,7 +23,7 @@ The console requires:
 - `CONSOLE_SERVICE_URL`: private API endpoint.
 - `CONSOLE_SERVICE_TOKEN` and `CONSOLE_LOGIN_TOKEN`: match the separate Rust credentials.
 - `CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_CLIENT_SECRET`: real identity provider configuration.
-- `CONSOLE_ALLOW_EDITS=true` to enable bundle creation, channel release, learning and administrative writes.
+- `CONSOLE_ALLOW_EDITS=true` to enable writes: bundle creation, channel release, connections, learning and imports, workspace creation and adoption, memberships, invitations and machine tokens. Without it the console is read-only and refuses each write with "Editing is disabled for this console." An invitee can still accept an invitation that an administrator already sent.
 
 Remove `ACCLIMATE_MODE` and `CONSOLE_MODE`; they are rejected. Internal URLs and authority credentials never belong in SDK recipes. Forwarding headers do not establish identity or override the canonical public origin.
 

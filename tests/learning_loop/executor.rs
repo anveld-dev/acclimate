@@ -518,3 +518,67 @@ async fn an_unreadable_stored_bundle_fails_its_rollout_and_the_next_one_is_lease
     );
     assert!(message.unwrap().contains("cannot be read"));
 }
+
+/// Dispatch queues one admission check and one conversion per lease. A source row it cannot
+/// queue is set aside or failed on its own, and leases for other work go on.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn a_source_row_that_cannot_be_queued_does_not_stop_leasing() {
+    let f = Fixture::new().await;
+    f.enroll().await;
+    let db = &f.state.db;
+    // A grader that no longer parses, as after a protocol change, and an unrelated valid task.
+    sqlx::query(r#"INSERT INTO learning_tasks(project_id,bundle_id,task_id,"group",input,grader,source,admission,added_revision)
+        VALUES($1,$2,'valid','valid','"question"','{"type":"exact","expected":"answer"}','console','admitted',1),
+              ($1,$2,'stored-bad','stored-bad','"question"','{"type":"retired-grader"}','console','pending',1)"#)
+        .bind(&f.project).bind(f.bundle).execute(db).await.unwrap();
+    // Counters say a row awaits conversion, but no row is pending.
+    let import = Uuid::new_v4();
+    sqlx::query("INSERT INTO learning_task_imports(id,project_id,bundle_id,source,digest,author,format,row_count) VALUES($1,$2,$3,'tickets.csv','digest','author','rows',1)")
+        .bind(import).bind(&f.project).bind(f.bundle).execute(db).await.unwrap();
+    let acquire = json!({"executor":Fixture::identity()});
+    for _ in 0..2 {
+        let trial = f
+            .ok("POST", "/tasks/valid/try", "writer", None, Value::Null)
+            .await["trialId"]
+            .clone();
+        let (status, lease) = post(&f.internal(), "", &f.token, acquire.clone()).await;
+        assert_eq!(status, 200, "{lease}");
+        let leased: Uuid = sqlx::query_scalar("SELECT trial_id FROM learning_rollouts WHERE id=$1")
+            .bind(
+                lease["rolloutId"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(json!(leased), trial);
+    }
+    let task: (String, Option<String>, Option<Uuid>) = sqlx::query_as(
+        "SELECT admission,admission_reason,admission_trial FROM learning_tasks WHERE task_id='stored-bad'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        task,
+        ("set-aside".into(), Some("check-failed".into()), None)
+    );
+    let failure: Option<String> =
+        sqlx::query_scalar("SELECT failure FROM learning_task_imports WHERE id=$1")
+            .bind(import)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(failure.as_deref(), Some("Conversion failed"));
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM learning_trials WHERE kind IN ('admission','conversion')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(queued, 0);
+}

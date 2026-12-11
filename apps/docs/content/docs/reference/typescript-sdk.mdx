@@ -58,7 +58,7 @@ On each call, `acclimate.job(bundleName, options)` lists bundles in the workspac
 | Option | Value |
 | --- | --- |
 | `channel` or `versionId` | Exactly one. `versionId` reruns a job on the version it first used. |
-| `reporter` | Optional receipt reporter from `createReceiptReporter` |
+| `reporter` | Optional receipt reporter from `createReceiptReporter`. One built for another workspace or connection throws `AcclimateUsageError` before anything is requested |
 | `offline` | Optional `{ pinnedVersionId }` for [offline fallback](#cache-and-offline-fallback). Pass it with the same `versionId`. |
 | `maxCacheBytes` | Optional cache trim limit, default 20 MiB (at most 1 GiB) |
 
@@ -107,7 +107,7 @@ Leave `sessionToken` unset. It exists for the console's own server. The client r
 | `destination` | A new temporary directory | Directory for the job's files (when `materialize` is `true`) |
 | `offline` | `false` | `{ pinnedVersionId }` allows the [offline fallback](#cache-and-offline-fallback) |
 | `maxCacheBytes` | 20 MiB | Size the cache is trimmed to, at most 1 GiB |
-| `reporter` | None | A receipt reporter from `createReceiptReporter` |
+| `reporter` | None | A receipt reporter from `createReceiptReporter`. One built for another workspace or connection throws `AcclimateUsageError` before anything is requested |
 
 | Returned member | What it is |
 | --- | --- |

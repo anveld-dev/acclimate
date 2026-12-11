@@ -251,6 +251,8 @@ const prepared = await prepareNativeFiles(delivery, {
 
 The native repository starter runs a coding agent on a frozen copy of an existing repository and keeps its edits as a patch. It is a library that your application calls: `runRepositoryJob` in `repository-job.mjs` runs one job with an adapter from `harnesses.mjs`. The adapters set explicit sandbox and tool defaults, and `isolatedEnvironment` gives each job a home that holds only the agent's login.
 
+Grading runs outside the agent's sandbox. The default grader runs the repository's protected tests under Node's permission model, so test code can read and write only the grading directory and cannot start processes. Node 22 and 24 do not block network access there, and no Node version blocks signals. For tests that need dependencies, a shell or no network on those versions, use the container runner the starter's README describes.
+
 1. Extract `acclimate-native-repository-starter-<version>.tgz` from the release files, which `npm run pack:verify` builds from a source checkout. See [Install the SDKs](/docs/get-started/install).
 2. Install the SDK and your plugin into the starter as its README shows, then run the checks.
 

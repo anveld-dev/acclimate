@@ -4,7 +4,7 @@ import { describeLearning, selectedModels } from '../lib/central-learning';
 import { useModelProvider } from './use-model-provider';
 import { useBackgroundRefresh } from './use-background-refresh';
 import type { LearningRound, LearningLoop, LearningRoundSummary } from '@anveld/acclimate-sdk';
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, RotateCw } from 'lucide-react';
 import { bundleHref } from '../navigation';
 import {
@@ -53,6 +53,35 @@ export function learningTab(search: Record<string, unknown>): LearningTab {
 }
 
 type ReadyState = Extract<LearningState, { ok: true }>;
+
+const PROGRESS_POLL_MIN = 3000;
+const PROGRESS_POLL_MAX = 30000;
+
+/**
+ * The next progress poll delay. Polls back off while nothing changes, so an idle or stalled round
+ * costs few reads, and return to the shortest delay when more rollouts are scored, so an active
+ * round stays responsive.
+ */
+export function nextProgressPollDelay(
+  delay: number,
+  previousScored: number | undefined,
+  scored: number | undefined,
+): number {
+  if (scored !== undefined && previousScored !== undefined && scored !== previousScored)
+    return PROGRESS_POLL_MIN;
+  return Math.min(PROGRESS_POLL_MAX, delay * 2);
+}
+
+/** The status message after a learning command succeeds, or none for commands without one. */
+export function learningCommandNotice(
+  command: CentralCommand,
+  message?: string,
+): string | undefined {
+  if (command.action === 'rollback') return message ?? 'Rollback request completed.';
+  if (command.action === 'configure') return 'Learning settings saved.';
+  if (command.action === 'unblock') return 'Version unblocked. Future rounds may adopt it again.';
+  return undefined;
+}
 
 /** The loop's state as a badge: running, waiting, paused, stopped or not set up. */
 function loopBadge(loop: LearningLoop | null): { label: string; tone: StatusTone } {
@@ -224,6 +253,13 @@ export function BundleLearning({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const noticeRef = useRef<HTMLParagraphElement>(null);
+  const focusNotice = useRef(false);
+  useEffect(() => {
+    if (!notice || !focusNotice.current) return;
+    focusNotice.current = false;
+    noticeRef.current?.focus();
+  }, [notice]);
   const { provider, error: providerError } = useModelProvider(scope.workspaceId);
   const [selectedTask, setTask] = useState('');
   const [selectedJudge, setJudge] = useState('');
@@ -233,14 +269,22 @@ export function BundleLearning({
     scored: number;
     total: number;
   }>();
-  const [delay, setDelay] = useState(3000);
+  const [delay, setDelay] = useState(PROGRESS_POLL_MIN);
   const roundId = loop?.activeRound?.id;
   useEffect(() => {
-    setDelay(3000);
+    setDelay(PROGRESS_POLL_MIN);
     setLiveProgress(undefined);
   }, [roundId, loop?.status]);
   useBackgroundRefresh(
     async () => {
+      const previousScored = (
+        liveProgress && liveProgress.round === roundId
+          ? liveProgress
+          : state.ok
+            ? state.progress
+            : null
+      )?.scored;
+      let scored: number | undefined;
       try {
         if (roundId) {
           const round = await learningRequest<LearningRound>({
@@ -248,6 +292,7 @@ export function BundleLearning({
             action: 'evidence',
             id: roundId,
           });
+          scored = round.progress?.scored;
           if (round.progress) setLiveProgress({ round: roundId, ...round.progress });
           if (round.state !== loop?.activeRound?.state) await refresh();
         } else {
@@ -262,7 +307,7 @@ export function BundleLearning({
             await refresh();
         }
       } finally {
-        setDelay((n) => Math.min(30000, n * 2));
+        setDelay((n) => nextProgressPollDelay(n, previousScored, scored));
       }
     },
     {
@@ -296,7 +341,11 @@ export function BundleLearning({
     try {
       const result = await learningRequest<{ message?: string }>({ ...scope, ...command });
       await refresh();
-      if (command.action === 'rollback') setNotice(result.message ?? 'Rollback request completed.');
+      const message = learningCommandNotice(command, result.message);
+      if (message) setNotice(message);
+      // The unblocked row disappears with its trigger, so focus moves to the outcome instead of
+      // falling back to the page.
+      if (command.action === 'unblock') focusNotice.current = true;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save learning settings.');
     } finally {
@@ -887,7 +936,7 @@ export function BundleLearning({
         </p>
       )}
       {notice && (
-        <p role="status" className="text-sm">
+        <p ref={noticeRef} role="status" tabIndex={-1} className="text-sm">
           {notice}
         </p>
       )}

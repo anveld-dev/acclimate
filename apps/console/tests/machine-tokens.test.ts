@@ -16,6 +16,7 @@ import { parseHtml } from './html-query';
 const id = '12345678-1234-4234-8234-123456789012';
 const env = {
   ...consoleEnvironment,
+  CONSOLE_ALLOW_EDITS: 'true',
   CONSOLE_SERVICE_TOKEN: 'transport-fixture',
   CONSOLE_SESSION_TOKEN: 'session-fixture',
 };

@@ -29,22 +29,40 @@ Run `node smoke.mjs` from the extracted starter. It stages a fixed one-file payl
 
 The starter is a library: your application calls it. Freeze the source with `freezeSourceInventory`, then call `runRepositoryJob` from `repository-job.mjs` with the plugin's `prepare` from `installedHarness(name)` in `harnesses.mjs` and a `runHarness` that runs the matching adapter (`runCodexTask`, `runClaudeTask`, `runPiTask` or `runCursorTask`), for example in its own process group with `runInProcessGroup` from `harness-process.mjs`. Grade the retained result with `gradeRepositoryTests`.
 
+## Grade the retained result
+
+`gradeRepositoryTests` copies the frozen source and the retained solution files into a fresh temporary directory and calls your `runTests` there. The protected tests come from the frozen source, so an agent that edited its copy of a test is graded against the original.
+
+Grading runs code the agent wrote, outside the agent's sandbox. The default runner, `nodeTestRunner({ testFiles, timeoutMs })`, runs `node --test` under Node's permission model as your user:
+
+- Reads and writes are limited to the grading directory. Tests cannot import packages from outside it.
+- Child processes, worker threads, native addons, WASI and the inspector are refused. All test files therefore run in one process (test isolation `none`) and share globals and module state.
+- Network access is refused on Node 25 and later. Node 22 and 24 have no network permission, so the tests and the code they import can reach the network there.
+- A timeout or cancellation kills the whole process group. Memory and CPU are not limited before the timeout.
+- It cannot stop the code from signalling your other processes or from changing other files in the grading directory, such as a test file that has not loaded yet, which affects only this grade.
+
+When your tests need dependencies, a shell or no network on Node 22 or 24, pass `containerTestRunner` from `container-grader.mjs` as `runTests`. It runs your command in a digest-pinned image with no network, a read-only root file system and only the grading directory mounted.
+
 The `jobs`, `check-bundle` and `inventory` commands in `native.mjs` read a private `native.json` beside it. Put the absolute `stateRoot` and `sourceRoot` there. `check-bundle` checks a payload against the agent SDK named by `"harness"` (or each one in `"harnesses"`), Codex by default.
 
 ## Durable jobs and recovery
 
-The calling application creates `context.privateJobDirectory/binding.json`. Before launch, the helper verifies that binding, writes owner-only `job.json` outside the disposable workspace, records the canonical workspace and ownership marker, and fsyncs `launchIntent`. It updates acknowledged handle, confirmed stop, retained-result and cleaned facts only after each event. `job.json` contains private paths/handles; public diagnostic output should use only the opaque job ID.
+The calling application creates `context.privateJobDirectory/binding.json`. Before launch, the helper verifies that binding, takes the job's lease, writes owner-only `job.json` outside the disposable workspace, records the canonical workspace with its inode and birth time and those of its parent, and fsyncs `launchIntent`. It updates acknowledged handle, confirmed stop, retained-result and cleaned facts only after each event. `job.json` contains private paths/handles; public diagnostic output should use only the opaque job ID.
+
+The lease is `lease.json` in the private job directory. It names the worker's process ID and that process's start time, so a reused process ID never passes for the original worker. The worker creates it before its first `job.json` write and removes it after its last, and cleanup must take it before removing anything. A second worker for the same job directory is refused.
 
 Use the local `jobs` commands to find and recover jobs. Their output contains private paths and handles:
 
 ```sh
-node native.mjs jobs list                        # every job: state, harness, case, failure.json
+node native.mjs jobs list                        # every job: state, lease, harness, case, failure.json
 node native.mjs jobs inspect JOB_ID              # the job record, process group status and failure.json
 node native.mjs jobs cleanup JOB_ID --confirm-stopped
 ```
 
-`cleanup` refuses while the job's recorded process group still exists, and `--confirm-stopped` is your statement that any external provider job also stopped. The library functions remain available: `inspectNativeJob(privateJobDirectory)` and `cleanupQuarantinedJob`, which requires an explicit termination-verification callback and validates the persistent parent and workspace ownership marker before deletion. The callback must actually establish original worker/external-job termination. PID reuse, age, an old heartbeat and a copied volume do not establish it. Recover against one authoritative physical volume; two restored copies with equal pathnames do not share kernel locks.
+`jobs list` reports `running` while a live process holds the lease, whatever the job's facts say. Otherwise a job is `quarantined` (launched, stop not confirmed), `retained`, `interrupted` (stopped before results were retained) or `cleaned`. A lease held on another host, or one whose holder cannot be checked, counts as running.
 
-Cleanup saves a durable deletion intent before removing the owned tree. If the worker dies after deletion but before recording completion, explicit recovery can finish that record after termination verification. A missing workspace without that prior intent remains an ownership error.
+`cleanup` refuses while a live process holds the lease or the job's recorded process group still exists, and `--confirm-stopped` is your statement that any external provider job also stopped. The library functions remain available: `inspectNativeJob(privateJobDirectory)` and `cleanupQuarantinedJob`, which requires an explicit termination-verification callback. The callback must actually establish that the agent and any external job stopped. PID reuse, age, an old heartbeat and a copied volume do not establish it.
+
+Cleanup proves ownership from `job.json`, never from files inside the workspace: the workspace parent and the workspace must be the directories recorded at prepare time (same inode and, where the file system records it, birth time). An agent can delete files, change modes or lock subdirectories in its workspace without blocking cleanup; cleanup restores owner access to every directory without following symlinks, then removes the tree. A workspace that no longer exists under the recorded parent is already clean, so cleanup is safe to repeat and finishes a removal that stopped partway. A different directory at the recorded path, or a replaced parent such as a restored copy of the state volume, is an ownership error and nothing is removed. Recover against the original state volume. Job records written by earlier releases have no recorded identity and still need their workspace marker, `.acclimate/native-job-owner.json`.
 
 The owner-only artifact directory stores the complete `result.patch`, `output.json`, retained solution files and their manifest. The calling application receives hashes, sizes, declared-file changes, a protected-change count, undeclared changes, a failure summary (reason, code and the private `failure.json` path) when there was one, an opaque job reference and up to 64 KiB of agent output. Larger outputs stay private and the inline `result` becomes null. The private output limit is 8 MiB. Review retained evidence in the private state directory.

@@ -224,7 +224,8 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/install-postgres
-      - run: scripts/cargo-agent test --locked -p acclimate-executor -p acclimate-provider-address
+      # rust_tests.py runs acclimate-provider-address with the service suite.
+      - run: scripts/cargo-agent test --locked -p acclimate-executor
       - run: python scripts/productization/rust_tests.py --pg-bin /usr/lib/postgresql/16/bin
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()

@@ -463,3 +463,131 @@ async fn membership_for_an_unknown_user_is_not_found_and_not_an_outage() {
             .unwrap();
     assert_eq!(members, 1);
 }
+
+/// Mail is configured but never sent: no invitation worker runs in this process.
+fn mail_app(db: &sqlx::PgPool, project: &str) -> axum::Router {
+    let mut access = Arc::try_unwrap(common::access()).ok().unwrap();
+    access.mail = acclimate_service::mail::MailConfig::from_vars(|name| {
+        match name {
+            "ACCLIMATE_SMTP_HOST" => Some("localhost"),
+            "ACCLIMATE_SMTP_TLS" => Some("none"),
+            "ACCLIMATE_SMTP_FROM" => Some("fixture@example.test"),
+            "ACCLIMATE_CONSOLE_ORIGIN" => Some("https://fixture.example"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    })
+    .unwrap();
+    assert!(access.mail.is_some());
+    router(AppState {
+        access: Arc::new(access),
+        runtime: Arc::new(acclimate_service::RuntimeStatus::new()),
+        optimizer: None,
+        provider_key: None,
+        provider_http_hosts: Arc::from(""),
+        db: db.clone(),
+        grants: Arc::new(vec![Grant {
+            token: "access-fixture".into(),
+            principal_id: "access-fixture".into(),
+            project_id: project.into(),
+            rights: vec!["read".into()],
+        }]),
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn an_expired_invitation_no_longer_blocks_inviting_the_address() {
+    let (db, _, p) = fixture().await;
+    let app = mail_app(&db, &p);
+    let (_, admin) = user(&db, &p, Some("admin")).await;
+    let path = format!("/v1/workspaces/{p}/invitations");
+    let invite = |email: &str, role: &str| {
+        let (app, path, admin) = (app.clone(), path.clone(), admin.clone());
+        let body = json!({"email":email,"role":role});
+        async move {
+            let key = Uuid::new_v4().to_string();
+            call(&app, "POST", &path, Some(&admin), &key, body).await
+        }
+    };
+    let expire = |id: &Value| {
+        let id: Uuid = id.as_str().unwrap().parse().unwrap();
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "UPDATE workspace_invitations SET expires_at=now()-interval '1 day' WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    let (status, first) = invite("expired@example.com", "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // A live pending invitation is returned again and queues no second mail.
+    let (status, again) = invite("expired@example.com", "viewer").await;
+    assert_eq!((status, &again["id"]), (StatusCode::OK, &first["id"]));
+    expire(&first["id"]).await;
+    // An expired one is closed and replaced, even when the role changes.
+    let (status, fresh) = invite("expired@example.com", "editor").await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_ne!(fresh["id"], first["id"]);
+    assert_eq!(
+        (&fresh["status"], &fresh["deliveryStatus"], &fresh["role"]),
+        (&json!("pending"), &json!("queued"), &json!("editor"))
+    );
+    let closed: String = sqlx::query_scalar("SELECT status FROM workspace_invitations WHERE id=$1")
+        .bind(first["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(closed, "revoked");
+
+    // An invitation that expired while still queued can be resent.
+    expire(&fresh["id"]).await;
+    let resend = format!("{path}/{}/resend", fresh["id"].as_str().unwrap());
+    let (status, resent) = call(&app, "POST", &resend, Some(&admin), "resend", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{resent}");
+    assert_eq!(resent["deliveryStatus"], "queued");
+    let live: bool =
+        sqlx::query_scalar("SELECT expires_at>now() FROM workspace_invitations WHERE id=$1")
+            .bind(fresh["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(live);
+
+    // Expired invitations do not count toward the 200 pending invitations a workspace may hold.
+    let creator: Uuid = sqlx::query_scalar("SELECT created_by FROM workspace_invitations LIMIT 1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workspace_invitations(id,project_id,email,role,created_by,expires_at) SELECT gen_random_uuid(),$1,'old-'||i||'@example.com','viewer',$2,now()-interval '1 day' FROM generate_series(1,200) i")
+        .bind(&p)
+        .bind(creator)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (status, reply) = invite("another@example.com", "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    // The invited person cannot accept an expired invitation.
+    let (status, reply) = invite("joiner@example.com", "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    expire(&reply["id"]).await;
+    let joiner = Uuid::new_v4();
+    let secret = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,issuer,subject,email,email_verified) VALUES($1,$2,$3,'joiner@example.com',true)")
+        .bind(joiner)
+        .bind(common::ISSUER)
+        .bind(joiner.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO browser_sessions(id,user_id,secret_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')").bind(Uuid::new_v4()).bind(joiner).bind(format!("sha256:{}",hex::encode(Sha256::digest(secret.as_bytes())))).execute(&db).await.unwrap();
+    let accept = format!("/v1/invitations/{}/accept", reply["id"].as_str().unwrap());
+    let (status, refused) = call(&app, "POST", &accept, Some(&secret), "accept", json!({})).await;
+    assert_eq!(status, StatusCode::GONE, "{refused}");
+    db.close().await;
+}

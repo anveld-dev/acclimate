@@ -11,8 +11,19 @@ export interface DeliveryObservation {
   source: DeliveryReceiptRequest['source'];
   downloaded: boolean;
 }
+/** Where a delivery reads from: the selection's workspace and bundle, and the client's connection. */
+export interface DeliveryScope {
+  workspaceId: string;
+  bundleId: string;
+  connectionId?: string;
+}
 export interface DeliveryObserver {
   observeDelivery(observation: DeliveryObservation): void | Promise<void>;
+  /**
+   * Called before a delivery resolves anything. Throw an `AcclimateUsageError` when
+   * this observer cannot report for that scope; the error reaches the caller.
+   */
+  checkDeliveryScope?(scope: DeliveryScope): void;
 }
 export interface DeliveryReporter extends DeliveryObserver {
   reportPrepared?(version: VerifiedVersion): unknown;
@@ -63,6 +74,18 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
   }
   function reportStage(verified: VerifiedVersion, stage: DeliveryReceiptRequest['stage']) {
     return queueReceipt(createStageReceipt(verified, stage));
+  }
+  function checkDeliveryScope({ workspaceId, connectionId }: DeliveryScope): void {
+    if (workspaceId !== options.workspaceId)
+      throw new AcclimateUsageError(
+        `This receipt reporter is for workspace ${options.workspaceId}, but the delivery reads workspace ${workspaceId}. Create the reporter with the delivery's workspaceId.`,
+        'reporter',
+      );
+    if (connectionId !== undefined && connectionId.toLowerCase() !== options.connectionId.toLowerCase())
+      throw new AcclimateUsageError(
+        `This receipt reporter is for connection ${options.connectionId}, but the client delivers for connection ${connectionId}. Create the reporter with the client's connectionId.`,
+        'reporter',
+      );
   }
   function observeDelivery({ selection, version: verified, source, downloaded }: DeliveryObservation): void {
     if (
@@ -165,6 +188,7 @@ export function createReceiptReporter(options: ReceiptReporterOptions) {
   return {
     enqueue,
     flush,
+    checkDeliveryScope,
     observeDelivery,
     reportPrepared: (verified: VerifiedVersion) => reportStage(verified, 'prepared') !== null,
     reportStarted: (verified: VerifiedVersion) => reportStage(verified, 'started') !== null,

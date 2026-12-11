@@ -144,7 +144,7 @@ The service can use any PostgreSQL server it can reach. CI tests PostgreSQL 16, 
 | Topic | Requirement |
 | --- | --- |
 | Database and role | An empty database owned by the service's role, with no extension. The service manages its tables at startup. Tests run it as a superuser, so a non-superuser owner is untested. |
-| Connections | At most 10 from the service |
+| Connections | Up to 33 from the service: a pool of 32 and one dedicated connection that holds the ownership lock. While the service replaces a lost ownership connection, the old backend can stay open briefly, so allow 34. |
 | TLS | Add `sslmode=require` to `DATABASE_URL`, or `sslmode=verify-full` with `sslrootcert=<path>` for a private CA, mounted into the service container |
 | Pooling | Direct, or a pooler in session mode. Transaction or statement pooling, as in PgBouncer, breaks the advisory lock that keeps one service per database. |
 | Backups | Your provider's backups, or [Other PostgreSQL servers](/docs/operate/backup-and-restore#other-postgresql-servers) |

@@ -1,5 +1,5 @@
 import { consoleClient } from './console-client';
-import { allPages } from './listing';
+import { allPages, CHANNEL_READ_CONCURRENCY, mapConcurrent } from './listing';
 import { ApiError } from '@anveld/acclimate-sdk';
 import type {
   AcclimateClient,
@@ -12,6 +12,7 @@ import type {
 import { requireSession, actorScope, type Environment } from './selection';
 import { reportFailure } from './failure-log';
 import { isScopeIdentifier, isUuid } from '../lib/identifiers';
+import { EDITS_DISABLED, editsEnabled } from './access-core';
 
 export type IntegrationCommand =
   | { action: 'create'; displayName: string; key: string }
@@ -114,7 +115,7 @@ async function workspaceContext(env: Environment, workspaceId: string, fetcher: 
     workspaceId,
     project,
     integrations,
-    canManage: admin && env.CONSOLE_ALLOW_EDITS === 'true',
+    canManage: admin && editsEnabled(env),
   };
 }
 async function readReceiptPage(client: AcclimateClient, integration: Connection, cursor?: string) {
@@ -143,8 +144,7 @@ export async function integrationCommand(
   )
     return { ok: false, message: 'Invalid integration action.' };
   const mutating = input.action !== 'receipts';
-  if (mutating && env.CONSOLE_ALLOW_EDITS !== 'true')
-    return { ok: false, message: 'Editing is disabled for this console.' };
+  if (mutating && !editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   if (mutating && (!('key' in input) || !isUuid(input.key)))
     return { ok: false, message: 'Invalid operation ID.' };
   try {
@@ -304,8 +304,10 @@ export async function readConnectionsState(
             : null,
         ]),
       );
-    const bundles = await Promise.all(
-      summaries.map(async (bundle) => ({
+    const bundles = await mapConcurrent(
+      summaries,
+      CHANNEL_READ_CONCURRENCY,
+      async (bundle) => ({
         id: bundle.id,
         name: bundle.name,
         compatibilityTarget: bundle.compatibilityTarget,
@@ -313,7 +315,7 @@ export async function readConnectionsState(
           (cursor) => c.client.listChannels(c.workspaceId, bundle.id, { limit: 100, cursor }),
           MAX_LISTING_PAGES,
         ),
-      })),
+      }),
     );
     const integration = input.connectionId
       ? c.integrations.find((item) => item.id === input.connectionId)

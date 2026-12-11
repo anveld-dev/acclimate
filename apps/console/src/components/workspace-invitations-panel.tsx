@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { MailOpen, MoreHorizontal } from 'lucide-react';
 import type { Invitation, InvitationCommand } from '../server/invitation-core';
 import { Panel } from './panel';
@@ -20,6 +21,7 @@ export function WorkspaceInvitationsPanel({
   pending,
   roleName,
   onInvite,
+  onRevoke,
 }: {
   workspaceId: string;
   invitations: Invitation[];
@@ -28,7 +30,10 @@ export function WorkspaceInvitationsPanel({
   pending: boolean;
   roleName: (role: string | null) => string;
   onInvite: (command: InvitationCommand) => void;
+  /** Asks to confirm revoking; focus returns to the row's action trigger. */
+  onRevoke: (invitation: Invitation, trigger: HTMLElement | null) => void;
 }) {
+  const triggers = useRef(new Map<string, HTMLButtonElement>());
   return (
     <>
       {invitationError && <p role="alert">{invitationError}</p>}
@@ -111,6 +116,10 @@ export function WorkspaceInvitationsPanel({
                           variant="ghost"
                           size="icon"
                           disabled={pending}
+                          ref={(node) => {
+                            if (node) triggers.current.set(invitation.id, node);
+                            else triggers.current.delete(invitation.id);
+                          }}
                           aria-label={`Invitation actions for ${invitation.email}`}
                         >
                           <MoreHorizontal aria-hidden="true" />
@@ -121,7 +130,10 @@ export function WorkspaceInvitationsPanel({
                           disabled={
                             !mailAvailable ||
                             pending ||
-                            ['queued', 'sending'].includes(invitation.deliveryStatus)
+                            invitation.deliveryStatus === 'sending' ||
+                            // A queued invitation can be resent once it has expired.
+                            (invitation.deliveryStatus === 'queued' &&
+                              Date.parse(invitation.expiresAt) > Date.now())
                           }
                           onSelect={() =>
                             onInvite({ kind: 'resend', workspaceId, id: invitation.id })
@@ -133,7 +145,7 @@ export function WorkspaceInvitationsPanel({
                           className="text-destructive"
                           disabled={pending}
                           onSelect={() =>
-                            onInvite({ kind: 'revoke', workspaceId, id: invitation.id })
+                            onRevoke(invitation, triggers.current.get(invitation.id) ?? null)
                           }
                         >
                           Revoke invitation

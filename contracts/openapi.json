@@ -2754,7 +2754,7 @@
       },
       "post": {
         "operationId": "createWorkspaceInvitation",
-        "description": "Create or idempotently return a pending workspace invitation by email and role.",
+        "description": "Create or idempotently return a pending workspace invitation by email and role. A pending invitation for the same email that has expired is revoked and replaced by a new one, whatever its role. Expired invitations do not count toward the limit of 200 pending invitations.",
         "parameters": [
           {
             "name": "workspaceId",
@@ -2862,7 +2862,7 @@
     "/v1/workspaces/{workspaceId}/invitations/{invite}/resend": {
       "post": {
         "operationId": "resendWorkspaceInvitation",
-        "description": "Re-queue email delivery for a pending workspace invitation and extend its expiry.",
+        "description": "Re-queue email delivery for a pending workspace invitation that was sent, could not be sent, or expired before it was sent, and extend its expiry.",
         "parameters": [
           {
             "name": "workspaceId",

@@ -10,9 +10,9 @@ One loop runs per workspace and bundle. It follows the SIM paper (arXiv 2611.188
 | State | What happens |
 | --- | --- |
 | `scoring_incumbent` | The channel's current version is scored on the evolve tasks, five rollouts per task. Skipped when its scores can be [reused](#reusing-scores). |
-| `proposing` | Five optimizer calls, one per sample. Each sees the same input and none sees a sibling's output. |
+| `proposing` | Five optimizer calls, one per sample, queued together and run [concurrently](#optimizer). Each sees the same input and none sees a sibling's output. The results are recorded in sample order, whatever order the calls finish in. |
 | `screening` | A scanner checks each candidate's text for secrets and personal data. Then one optimizer call marks each candidate `evaluate` or `skip`. |
-| `evaluating` | Each surviving candidate becomes a bundle version and is scored on the same evolve tasks. |
+| `evaluating` | Each surviving candidate becomes a bundle version and is scored on the same evolve tasks, one candidate after another in sample order. |
 | `selecting` | One optimizer call adopts one evaluated candidate or keeps the incumbent. |
 | `scoring_held_out` | The version now at the channel head is scored on the held-out tasks. |
 | `completed`, `failed`, `stopped` | Terminal. |
@@ -40,7 +40,9 @@ One configured model makes the `propose`, `screen` and `select` calls. The servi
 
 The optimizer stays configured per deployment, and its credentials stay in the service. The executor and the gateway never hold them. The task model and judge model are chosen per loop from the workspace's model provider and are reached only through the [gateway](executor.md).
 
-Each call is a durable row keyed by round, kind and sample. A claim re-renders the input and checks it against the stored digests of the input, the memory and the history, then checks the pinned model and effort. Model I/O happens outside any transaction. An orphaned call is retried up to three claims. Within a claim the client makes up to three attempts on 429, 5xx, connection errors and timeouts, waiting 5 and then 30 seconds, or the provider's `Retry-After` when that is longer, up to ten minutes. It allows one retry for malformed output.
+Each call is a durable row keyed by round, kind and sample. A claim re-renders the input and checks it against the stored digests of the input, the memory and the history, then checks the pinned model and effort. Model I/O happens outside any transaction. An orphaned call is retried up to three claims. A claim's reply is written only while the call is still running under that claim, so a reply that arrives after the round failed or was stopped changes nothing.
+
+**Concurrency.** The five proposals of a round run at the same time. The worker runs at most four optimizer calls at once, all to the one configured provider, and at most three for one workspace, so one round cannot hold every slot while another workspace's round waits. It takes queued calls round-robin across rounds. Five proposals therefore take about two call durations rather than five. A context overflow from any proposal fails the round at once, because all five share the input, and the round's queued calls are cancelled. Screen and select are one call each. Candidate evaluations still run one after another: each is five rollouts of every evolve task, which already fills the executors at the default concurrency. Within a claim the client makes up to three attempts on 429, 5xx, connection errors and timeouts, waiting 5 and then 30 seconds, or the provider's `Retry-After` when that is longer, up to ten minutes. It allows one retry for malformed output.
 
 **Input.** One renderer builds all three inputs. The data sits inside `<untrusted-data>` with angle brackets escaped.
 
@@ -49,7 +51,7 @@ Each call is a durable row keyed by round, kind and sample. A claim re-renders t
 | `setting` | Pinned `{domain, benchmark, policyModel}`. The service sets `policyModel` to the loop's task model. |
 | `harness` | The incumbent bundle payload, with its version and digest |
 | `feedback` | The incumbent's evolve score, `meanTaskTokens`, empirical `noiseBand`, `bestScore`, `passingCaseIds`, `failingCaseIds`, and per-task input, pass count, mean score and five rollouts with their gateway logs. An `exact` task with a failing rollout also carries its expected answer, because an exact-match failure has no judge reasons to learn from. |
-| `regularization` | Stall detection (`stalled`), `untriedKinds` (`instruction`/`skill`/`memory`), `pruneCandidates` (file kinds whose recent adopted edits yielded non-positive score change), and the eight most recent `rejectedDirections`: screened-out samples, and evaluated candidates that their round's decision did not adopt (`below-noise-floor`, `token-cost-exceeded`, `not-selected`, or the selector's reason for keeping the incumbent). A round that failed or was stopped before its decision lists only its screened-out samples and the candidates a guardrail ruled out, because nobody judged the rest. A `channel-moved` round lists none. |
+| `regularization` | Stall detection (`stalled`), `untriedKinds` (`instruction`/`skill`/`memory`), `pruneCandidates` (file kinds that have had an edit adopted, where no evaluated edit to that kind in the last four completed rounds scored above its round's incumbent), and the eight most recent `rejectedDirections`: screened-out samples, and evaluated candidates that their round's decision did not adopt (`below-noise-floor`, `token-cost-exceeded`, `not-selected`, or the selector's reason for keeping the incumbent). A round that failed or was stopped before its decision lists only its screened-out samples and the candidates a guardrail ruled out, because nobody judged the rest. A `channel-moved` round lists none. |
 | `history` | Earlier rounds with the same setting, as summaries without raw rollouts |
 | `improvementMemory` | The full memory at the pinned revision |
 | `candidates` | Screen and select only |
@@ -99,11 +101,11 @@ A running loop with no active round starts one when any of these holds:
 | Start or resume | The first round after Start, or after an operator resumes a paused loop |
 | After an adoption | The previous round adopted. The new incumbent may have more to gain. |
 | Task set changed | Admitted evolve tasks added, edited or retired since the last round's pinned revision number at least 5, or 10% of the live evolve set if that is larger |
-| One retry | The previous round adopted nothing and the one before it was not also a non-adopting round on the same task revision. |
+| One retry | The previous round adopted nothing and was not itself a retry, or it failed. A failed round reached no decision, so it is always run again. The `failed-rounds` pause and the provider wait bound those repeats. |
 
 A change to held-out tasks alone does not start a round. An adoption that lacks a matching parent score measures the parent in the same round.
 
-**Idle.** After two consecutive rounds that adopt nothing, with no task change between them, the loop idles. Its status stays `running` and its `waiting` field reads `no-new-evidence`. It wakes without any action on the next task-set trigger.
+**Idle.** When a retry adopts nothing and does not fail, the loop idles. A smaller task edit than the task-set trigger needs does not earn another retry. Its status stays `running` and its `waiting` field reads `no-new-evidence`. It wakes without any action on the next task-set trigger.
 
 **Daily cap.** Each bundle has `maxRoundsPerDay`, set in the console, default 4, counted over a rolling 24 hours. A `provider-unavailable` round does not count. A triggered round over the cap waits with `waiting: daily-cap` and starts when the window allows. The loop reports that time as `nextRoundAt`, and while idle it reports `evolveTasksNeeded`, the evolve changes still needed to wake it.
 

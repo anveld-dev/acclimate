@@ -8,7 +8,7 @@ import ssl
 import subprocess
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 
 def ensure_venv_python(min_version, venv_dir, hint, *, require_module=None, script=None):
@@ -24,23 +24,25 @@ def ensure_venv_python(min_version, venv_dir, hint, *, require_module=None, scri
     sys.exit(hint)
 
 
-def wait_url(url, timeout=30, headers=None, *, ca=None, process=None, interval=0.2):
+def wait_url(url, timeout=30, *, ca=None, process=None, name='Owned process'):
     """Poll an HTTP(S) URL until 2xx, or fail early if process exits or deadline passes."""
     deadline = time.monotonic() + timeout
     context = ssl.create_default_context(cafile=str(ca)) if ca else None
-    request = Request(url, headers=headers) if headers else url
-    while time.monotonic() < deadline:
+
+    def check_running():
         if process is not None and process.poll() is not None:
-            raise RuntimeError('Owned process exited before readiness')
+            raise RuntimeError(f'{name} exited with status {process.returncode} before readiness')
+
+    while time.monotonic() < deadline:
+        check_running()
         try:
-            with urlopen(request, timeout=2, context=context) as response:
+            with urlopen(url, timeout=2, context=context) as response:
                 if 200 <= response.status < 300:
                     return
         except OSError:
-            if process is not None and process.poll() is not None:
-                raise RuntimeError('Owned process exited before readiness')
-            time.sleep(interval)
-    raise RuntimeError('Owned process readiness timed out')
+            check_running()
+            time.sleep(0.2)
+    raise RuntimeError(f'{name} was not ready in time')
 
 
 def stop_process_group(proc, timeout=5):
@@ -133,8 +135,14 @@ class ConsoleProcess:
                 start_new_session=True,
             )
             wait_url(self.ready_url, timeout=self.timeout, ca=self.ca, process=self.process)
-        except BaseException:
+        except BaseException as error:
             self.close()
+            if isinstance(error, RuntimeError) and self.log_path is not None:
+                # Readiness errors only say that the console stopped or stalled; its log says why.
+                from scripts.testing.diagnostics import env_secrets, log_tail
+                lines = log_tail(self.log_path, env_secrets(self.env))
+                if lines:
+                    raise RuntimeError(f'{error}. Last lines of the console log, redacted:\n{lines}') from error
             raise
         return self
 

@@ -24,20 +24,30 @@ function Landing() {
         <p role="alert">{access?.message || 'The connection will retry automatically.'}</p>
       </div>
     );
+  // An operator on a read-only console cannot create or adopt a workspace here, so the page says
+  // why instead of offering a form the server refuses.
+  const readOnlyOperator = access.canCreateWorkspace && !access.editsEnabled;
   return (
     <div className="workspace-onboarding w-full max-w-xl space-y-5 rounded-xl border bg-card p-5 sm:p-8">
       <PageTitle
-        title={access.canCreateWorkspace ? 'Create a workspace' : 'No workspace access yet'}
+        title={
+          readOnlyOperator
+            ? 'No workspaces yet'
+            : access.canCreateWorkspace
+              ? 'Create a workspace'
+              : 'No workspace access yet'
+        }
         description={
-          access.canCreateWorkspace
-            ? 'Choose a name for the workspace where your team will manage bundles.'
-            : 'Ask a workspace administrator to add your account.'
+          readOnlyOperator
+            ? 'This console is read-only.'
+            : access.canCreateWorkspace
+              ? 'Choose a name for the workspace where your team will manage bundles.'
+              : 'Ask a workspace administrator to add your account.'
         }
       />
       <div className="max-w-lg">
         <WorkspaceCreate
           access={access}
-          showHeading={false}
           onCreated={(id) => void router.navigate(consoleDestination(workspaceHref(id)))}
         />
       </div>

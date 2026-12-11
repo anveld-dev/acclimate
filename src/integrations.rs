@@ -1,10 +1,11 @@
 //! Opt-in application observations; integration credentials never grant project access.
 const CONNECTION_HEADER: &str = "x-acclimate-connection-id";
+use crate::extract::{Path, Query};
 use crate::{ApiResult, AppState, auth, db, err, path};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     response::Response,
     routing::{get, post},
@@ -98,7 +99,7 @@ async fn create(
         &p,
         auth::Policy::WorkspaceAdminOrMachineWritePromote,
     )?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{p}/connections");
     let mut command =
         match crate::commands::begin_admin_mutation(&s, &a, &p, &route, &h, &body).await? {
@@ -614,8 +615,8 @@ async fn receive(
     if b.channel.as_ref().is_some_and(|c| c != &channel) {
         return Err(denied("channel is not the connection's channel"));
     }
-    let body = serde_json::to_value(&b).map_err(db)?;
-    let fingerprint = crate::digest(&serde_json::to_vec(&body).map_err(db)?);
+    let body = serde_json::to_value(&b).map_err(crate::internal)?;
+    let fingerprint = crate::digest(&serde_json::to_vec(&body).map_err(crate::internal)?);
     let mut tx = s.db.begin().await.map_err(db)?;
     let token = h.bearer().unwrap_or("");
     let still_valid=sqlx::query("SELECT c.id FROM integration_credentials c JOIN integrations i ON i.id=c.integration_id AND i.project_id=c.project_id WHERE c.secret_hash=$1 AND c.revoked_at IS NULL AND i.enabled AND i.id=$2 AND i.project_id=$3 AND c.kind='receipt-write' FOR SHARE OF c,i")

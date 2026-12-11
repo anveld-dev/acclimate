@@ -16,19 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from sandbox import build_test_image, docker, requires_docker
+from sandbox import build_test_image, docker, requires_docker, unavailable
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/productization"))
 from qualify import Harness, port
-from executor.tests.worker import start_worker
-
-
-def encryption_key_for(harness):
-    """One key for the life of a database. The service refuses to start with a different one."""
-    if not hasattr(harness, "provider_encryption_key"):
-        harness.provider_encryption_key = secrets.token_hex(32)
-    return harness.provider_encryption_key
+from executor.tests.worker import save_logs, start_worker
 
 
 @requires_docker
@@ -42,20 +35,25 @@ class CentralLearning(unittest.TestCase):
             (bin_dir / name).is_file()
             for name in ("initdb", "pg_ctl", "psql", "pg_dump")
         ):
-            raise unittest.SkipTest("PostgreSQL server tools unavailable (set PG_BIN)")
+            unavailable("PostgreSQL server tools unavailable (set PG_BIN)")
         cls.h = Harness(bin_dir)
         cls.addClassCleanup(cls.h.close)
         try:
+            cls.start_fixture()
+        except unittest.SkipTest:
+            raise
+        except BaseException:
+            # The class cleanup runs after this error is reported; keep the fixture logs then.
+            cls.h.failed = True
+            raise
+
+    @classmethod
+    def start_fixture(cls):
+        try:
             cls.h.start_database()
         except subprocess.CalledProcessError as error:
-            raise unittest.SkipTest(
-                "Private PostgreSQL cluster unavailable: " + error.stderr
-            ) from error
-        service = ROOT / "target/debug/acclimate-service"
-        skip_build = os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") == "1" or (
-            "--skip-build" in sys.argv and service.is_file()
-        )
-        if not skip_build:
+            unavailable("Private PostgreSQL cluster unavailable: " + str(error))
+        if os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") != "1":
             subprocess.run(["scripts/cargo-agent", "build", "--bin", "acclimate-service"], check=True)
         executor_build = os.environ.get("ACCLIMATE_TEST_EXECUTOR_BUILD") or "combined-test"
         cls.runner = build_test_image(
@@ -71,6 +69,14 @@ class CentralLearning(unittest.TestCase):
             env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE",
         )
         cls.database = cls.h.env["DATABASE_URL"]
+
+    def run(self, result=None):
+        # The class fixture closes after the last test, so record a failure for its logs here.
+        before = len(result.failures) + len(result.errors) if result is not None else 0
+        outcome = super().run(result)
+        if result is not None and len(result.failures) + len(result.errors) > before:
+            self.h.failed = True
+        return outcome
 
     def exercise(self, failure):
         h = self.h
@@ -274,7 +280,11 @@ class CentralLearning(unittest.TestCase):
                 "volume=" + volume,
             ).splitlines()
 
+        h.add_secrets(token, key)
+
         def cleanup():
+            for worker in workers:
+                save_logs(worker, h.dir)
             for container in workers + containers():
                 subprocess.run(["docker", "rm", "-f", container], capture_output=True)
 
@@ -369,10 +379,18 @@ class CentralLearning(unittest.TestCase):
             time.sleep(0.5)
         rows = json.loads(h.sql("SELECT json_agg(l) FROM learning_rollouts l"))
         if failure:
-            failed = [r for r in rows if r["status"] == "failed" and r["attempts"] == 2]
-            self.assertEqual(len(failed), 1, rows)
-            self.assertEqual(failed[0]["error_code"], "gateway-upstream")
-            self.assertIsNone(failed[0]["score"])
+            failed = {r["id"]: r for r in rows if r["status"] == "failed" and r["attempts"] == 2}
+            first, second = list(calls)[:2]
+            # The first rollout's upstream answers 502 on every attempt and fails the evaluation.
+            self.assertIn(first, failed, rows)
+            self.assertEqual(failed[first]["error_code"], "gateway-upstream")
+            self.assertIsNone(failed[first]["score"])
+            # The second one's reply lacks token usage. Its own failure is recorded too when the
+            # executor finishes it before the worker settles the failed evaluation.
+            for other in set(failed) - {first}:
+                self.assertEqual(other, second, rows)
+                self.assertEqual(failed[other]["error_code"], "provider-rejected")
+                self.assertIsNone(failed[other]["score"])
             self.assertTrue(all(r["status"] in ("scored", "failed", "cancelled") for r in rows))
             self.assertEqual(
                 h.sql(f"SELECT status FROM learning_evaluations WHERE id='{data['evaluation']}'"),
@@ -523,6 +541,13 @@ class CentralLearning(unittest.TestCase):
     def test_service_runs_two_rounds(self):
         h = Harness(os.environ["PG_BIN"] if os.environ.get("PG_BIN") else Path(shutil.which("initdb")).parent)
         self.addCleanup(h.close)
+        try:
+            self.service_runs_two_rounds(h)
+        except BaseException:
+            h.failed = True
+            raise
+
+    def service_runs_two_rounds(self, h):
         h.start_database()
         provider_key = secrets.token_hex(24)
         probe_gate = threading.Event()
@@ -579,7 +604,7 @@ class CentralLearning(unittest.TestCase):
         internal = port()
         h.env.update(ACCLIMATE_INTERNAL_BIND=f"0.0.0.0:{internal}",
                      ACCLIMATE_PROVIDER_HTTP_HOSTS="host.docker.internal",
-                     ACCLIMATE_PROVIDER_ENCRYPTION_KEY=encryption_key_for(h),
+                     ACCLIMATE_PROVIDER_ENCRYPTION_KEY=h.provider_key(),
                      ACCLIMATE_MODEL="optimizer", ACCLIMATE_MODEL_TOKEN=provider_key,
                      ACCLIMATE_MODEL_ENDPOINT=f"http://127.0.0.1:{upstream.server_port}/v1/chat/completions")
         h.restart()
@@ -626,7 +651,8 @@ class CentralLearning(unittest.TestCase):
             )
             with urlopen(req) as response:
                 self.assertEqual(response.status, 200)
-        start_worker(self.addCleanup, self.runner, self.image, token, internal)
+        h.add_secrets(token, provider_key)
+        start_worker(self.addCleanup, self.runner, self.image, token, internal, log_dir=h.dir)
         deadline = time.monotonic() + 1200
         while True:
             state = h.call("GET", base)

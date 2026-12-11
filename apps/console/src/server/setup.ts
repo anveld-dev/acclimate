@@ -1,5 +1,5 @@
 import { consoleClient } from './console-client';
-import { allPages } from './listing';
+import { allPages, CHANNEL_READ_CONCURRENCY, mapConcurrent } from './listing';
 import { ApiError, validatePayload } from '@anveld/acclimate-sdk';
 import { isChannelName } from '../lib/identifiers';
 import { closeOperation, exactOperation, lookupOperation } from './exact-operation';
@@ -15,6 +15,7 @@ import {
   type BundleScope,
   type Environment,
 } from './selection';
+import { reportFailure } from './failure-log';
 
 const COMPATIBILITY_TARGETS = new Set<string>(['generic', 'codex', 'claude', 'pi', 'cursor']);
 const SETUP_BODY_KEYS = new Set([
@@ -53,8 +54,11 @@ export function setupClient(env: Environment, fetcher: typeof fetch = fetch) {
   requireSession(env);
   return consoleClient(env, fetcher);
 }
-export function setupError(error: unknown) {
+export function setupError(error: unknown, context = 'setup') {
   if (error instanceof SessionRequiredError) return error.message;
+  // A rejected or conflicting request is an answer for the person, not a fault.
+  if (!(error instanceof ApiError && [400, 409, 413, 422].includes(error.status)))
+    reportFailure(error, context);
   if (error instanceof ApiError && [401, 403].includes(error.status))
     return 'Access denied. Sign in or ask your workspace administrator for access.';
   return 'Could not confirm the service response. Current state is unknown. Refresh to retry; check Releases before repeating a creation.';
@@ -72,26 +76,29 @@ export async function listSetup(
     const selectedProject = projects.some((p) => p.id === env.CONSOLE_WORKSPACE)
       ? env.CONSOLE_WORKSPACE
       : projects[0]?.id;
-    const channels = (
-      await Promise.all(
-        projects
-          .filter((p) => !workspaceOnly || p.id === selectedProject)
-          .map(async (project) => {
-            const bundles = await allPages((cursor) =>
-              client.listBundles(project.id, { limit: 100, cursor }),
-            );
-            return Promise.all(
-              bundles.map(async (bundle) => ({
-                workspaceId: project.id,
-                bundle,
-                channels: await allPages((cursor) =>
-                  client.listChannels(project.id, bundle.id, { limit: 100, cursor }),
-                ),
-              })),
-            );
-          }),
-      )
-    ).flat();
+    // One listing per workspace, then one per bundle: bound both so a refresh of a large
+    // workspace does not open a request for every bundle at once.
+    const listed = await mapConcurrent(
+      projects.filter((p) => !workspaceOnly || p.id === selectedProject),
+      CHANNEL_READ_CONCURRENCY,
+      async (project) => ({
+        workspaceId: project.id,
+        bundles: await allPages((cursor) => client.listBundles(project.id, { limit: 100, cursor })),
+      }),
+    );
+    const channels = await mapConcurrent(
+      listed.flatMap(({ workspaceId, bundles }) =>
+        bundles.map((bundle) => ({ workspaceId, bundle })),
+      ),
+      CHANNEL_READ_CONCURRENCY,
+      async ({ workspaceId, bundle }) => ({
+        workspaceId,
+        bundle,
+        channels: await allPages((cursor) =>
+          client.listChannels(workspaceId, bundle.id, { limit: 100, cursor }),
+        ),
+      }),
+    );
     return {
       ok: true as const,
       actorScope: actorScope(env),
@@ -109,7 +116,7 @@ export async function listSetup(
       requiresSignIn:
         error instanceof SessionRequiredError ||
         (error instanceof ApiError && error.status === 401),
-      message: setupError(error),
+      message: setupError(error, 'setup.list'),
     };
   }
 }
@@ -137,11 +144,7 @@ function validateSetupBody(value: unknown) {
       !COMPATIBILITY_TARGETS.has(record.compatibilityTarget))
   )
     throw new Error('Invalid setup request.');
-  if (
-    typeof record.reason !== 'string' ||
-    !record.reason.trim() ||
-    record.reason.length > 1100
-  )
+  if (typeof record.reason !== 'string' || !record.reason.trim() || record.reason.length > 1100)
     throw new Error('Invalid setup request.');
   validatePayload(record.payload);
 }
@@ -237,7 +240,8 @@ export function setupFailure(error: unknown) {
   return {
     ok: false as const,
     closed: false as const,
-    message: error instanceof SetupValidationError ? error.message : setupError(error),
+    message:
+      error instanceof SetupValidationError ? error.message : setupError(error, 'setup.create'),
     uncertain: !definitive,
   };
 }

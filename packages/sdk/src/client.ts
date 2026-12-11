@@ -17,9 +17,6 @@ import type {
   LearningTaskRequest, LearningTaskEdit, LearningTaskPage, LearningTaskReceipt, LearningTaskRevision, LearningTrialReceipt, LearningTrial, LearningImport, LearningImportSummary, LearningTaskConfirmation, LearningTaskRecheck, BlockedLearningVersion, LearningUsage, LearningRollback, ModelProvider, ModelProviderRequest,
 } from './types.js';
 
-export { ApiError } from './errors.js';
-export type { ApiErrorCode } from './errors.js';
-
 export interface ClientOptions {
   baseUrl: string;
   token: string;

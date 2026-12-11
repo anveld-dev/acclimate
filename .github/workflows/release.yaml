@@ -10,8 +10,8 @@ on:
         default: true
       publish-registries:
         description: >-
-          Run only the npm and PyPI jobs, for an existing tag or a registry retry.
-          Select the release tag and clear dry-run.
+          Run only the npm and PyPI jobs, publishing the assets of the tag's existing
+          GitHub Release. Select the release tag and clear dry-run.
         type: boolean
         default: false
 
@@ -227,8 +227,10 @@ jobs:
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "$GITHUB_REF_NAME" "${release_args[@]}"
 
-  # Tag releases publish to the registries after the GitHub Release is ready.
-  # A registry-only dispatch can retry publishing without rebuilding images.
+  # Tag releases publish to the registries after the GitHub Release is ready, from the
+  # artifacts that release attached. A registry-only dispatch retries publishing without
+  # rebuilding images, from the assets of the existing GitHub Release, checked against the
+  # SHA256SUMS attached to that release.
   npm:
     needs: [package, release]
     if: >-
@@ -251,9 +253,26 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm install --global npm@11.21.3 --ignore-scripts
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.package.outputs.registries != 'true'
         with:
           name: acclimate-release-${{ needs.package.outputs.version }}
           path: release-assets
+      # A registry-only run publishes the assets already attached to the GitHub Release, so
+      # npm and PyPI receive the same bytes. Its own rebuild only checks the tag still builds.
+      - name: Download the GitHub Release assets
+        if: needs.package.outputs.registries == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+          # The release job of this workflow creates the release with GITHUB_TOKEN. Refuse a
+          # draft, or an asset that a person uploaded or replaced later.
+          producers=$(jq -r '[.author.login, .assets[].uploader.login] | unique | join(",")' <<< "$release")
+          if [[ "$(jq -r '.draft' <<< "$release")" != false || "$producers" != 'github-actions[bot]' ]]; then
+            echo "Release $GITHUB_REF_NAME was not created only by this workflow (uploaded by: $producers)" >&2
+            exit 1
+          fi
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir release-assets
       - name: Verify and publish npm packages
         working-directory: release-assets
         shell: bash
@@ -302,9 +321,26 @@ jobs:
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.package.outputs.registries != 'true'
         with:
           name: acclimate-release-${{ needs.package.outputs.version }}
           path: release-assets
+      # A registry-only run publishes the assets already attached to the GitHub Release, so
+      # npm and PyPI receive the same bytes. Its own rebuild only checks the tag still builds.
+      - name: Download the GitHub Release assets
+        if: needs.package.outputs.registries == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+          # The release job of this workflow creates the release with GITHUB_TOKEN. Refuse a
+          # draft, or an asset that a person uploaded or replaced later.
+          producers=$(jq -r '[.author.login, .assets[].uploader.login] | unique | join(",")' <<< "$release")
+          if [[ "$(jq -r '.draft' <<< "$release")" != false || "$producers" != 'github-actions[bot]' ]]; then
+            echo "Release $GITHUB_REF_NAME was not created only by this workflow (uploaded by: $producers)" >&2
+            exit 1
+          fi
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir release-assets
       - name: Verify the wheel
         env:
           VERSION: ${{ needs.package.outputs.version }}

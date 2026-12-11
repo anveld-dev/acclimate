@@ -7,6 +7,7 @@ pub use provider::{KeyMismatch, ProviderKey, reset_provider_keys};
 pub mod trials;
 pub use crate::learning::evaluations::queue::queue_evaluation;
 
+use crate::extract::Path;
 use crate::{ApiResult, commands, db, digest, err};
 use acclimate_executor_protocol::{
     CHAT_HARNESS, HEARTBEAT_SECONDS, HeartbeatResponse, JUDGE_MAX_TOKENS, Job, LEASE_TTL_SECONDS,
@@ -15,7 +16,7 @@ use acclimate_executor_protocol::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -131,11 +132,13 @@ pub(crate) async fn expire_leases<'a>(
     Ok(())
 }
 async fn claim(s: &Service, hash: &str, executor: &Value) -> ApiResult<Option<LeaseResponse>> {
-    let _permit = s
-        .runtime
-        .claim_permit()
-        .await
-        .ok_or_else(|| db("ownership unavailable"))?;
+    let _permit = s.runtime.claim_permit().await.ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Service is not leasing work",
+        )
+    })?;
     let mut tx = s.pool.begin().await.map_err(db)?;
     let owner: Uuid = sqlx::query_scalar(
         "SELECT id FROM executor_credentials WHERE token_hash=$1 AND revoked_at IS NULL FOR SHARE",
@@ -151,7 +154,10 @@ async fn claim(s: &Service, hash: &str, executor: &Value) -> ApiResult<Option<Le
         return Ok(Some(doc));
     }
     crate::learning::trial_work::dispatch(&mut tx, executor).await?;
-    let row = sqlx::query("SELECT l.id,l.input,l.grader,t.kind,v.project_id,convert_from(v.payload,'UTF8')::jsonb AS bundle,p.base_url,p.encrypted_key,coalesce(r.runtime,t.runtime) AS runtime
+    // The stored bundle is parsed here and not cast to `jsonb` in the query: a payload PostgreSQL
+    // cannot cast, such as one holding `\u0000`, would fail the statement and with it every claim.
+    let (row, bundle) = loop {
+        let row = sqlx::query("SELECT l.id,l.input,l.grader,t.kind,v.project_id,v.payload,p.base_url,p.encrypted_key,coalesce(r.runtime,t.runtime) AS runtime
         FROM learning_rollouts l LEFT JOIN learning_evaluations e ON e.id=l.evaluation_id LEFT JOIN learning_rounds r ON r.id=e.round_id
         LEFT JOIN learning_trials t ON t.id=l.trial_id JOIN versions v ON v.id=coalesce(e.version_id,t.version_id)
         JOIN workspace_model_providers p ON p.project_id=v.project_id
@@ -163,9 +169,30 @@ async fn claim(s: &Service, hash: &str, executor: &Value) -> ApiResult<Option<Le
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-    let Some(row) = row else {
-        tx.commit().await.map_err(db)?;
-        return Ok(None);
+        let Some(row) = row else {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        };
+        // Only a rollout carries the bundle to the executor.
+        if matches!(
+            row.get::<Option<String>, _>("kind").as_deref(),
+            Some("admission" | "conversion")
+        ) {
+            break (row, Value::Null);
+        }
+        match serde_json::from_slice::<Value>(&row.get::<Vec<u8>, _>("payload")) {
+            Ok(bundle) => break (row, bundle),
+            Err(error) => {
+                // Fail this rollout alone and offer the executor the next one.
+                let id: Uuid = row.get("id");
+                eprintln!("rollout {id} failed: its stored bundle version cannot be read: {error}");
+                sqlx::query("UPDATE learning_rollouts SET status='failed',error_code='invalid-bundle',error_message='The stored bundle version cannot be read',lease_token_hash=NULL WHERE id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            }
+        }
     };
     let id: Uuid = row.get("id");
     let project: String = row.get("project_id");
@@ -219,7 +246,7 @@ async fn claim(s: &Service, hash: &str, executor: &Value) -> ApiResult<Option<Le
         },
         _ => Job::Rollout {
             harness: CHAT_HARNESS.into(),
-            bundle: row.get::<Value, _>("bundle"),
+            bundle,
             input,
             task_model: runtime["taskModel"].as_str().unwrap_or_default().to_owned(),
         },
@@ -318,13 +345,36 @@ pub(super) fn invalid() -> crate::ApiErr {
         "Invalid rollout report",
     )
 }
+/// Replaces each NUL character in an executor report with U+FFFD. Model output may hold NUL,
+/// which PostgreSQL stores in neither `text` nor `jsonb`, and a rejected report would fail the
+/// rollout as an executor error.
+pub(super) fn storable(value: Value) -> Value {
+    fn text(text: String) -> String {
+        if text.contains('\0') {
+            text.replace('\0', "\u{fffd}")
+        } else {
+            text
+        }
+    }
+    match value {
+        Value::String(value) => Value::String(text(value)),
+        Value::Array(values) => Value::Array(values.into_iter().map(storable).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (text(key), storable(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
 async fn output(
     State(s): State<Service>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<OutputResponse>> {
-    let req: OutputReport = serde_json::from_value(body).map_err(|_| invalid())?;
+    let req: OutputReport = serde_json::from_value(storable(body)).map_err(|_| invalid())?;
     let token_hash = token(&headers)?;
     let mut tx = s.pool.begin().await.map_err(db)?;
     let row = lock_active_lease(&mut tx, id, &token_hash).await?;

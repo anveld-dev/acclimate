@@ -153,7 +153,7 @@ class World:
         if getattr(self, "mailpit", None): return
         from scripts.testing.mail import MailpitFixture
         self.mailpit = MailpitFixture(self.h.dir)
-        self.h.env.update(ACCLIMATE_SMTP_HOST="127.0.0.1", ACCLIMATE_SMTP_PORT=str(self.mailpit.smtp_port), ACCLIMATE_SMTP_TLS="none", ACCLIMATE_SMTP_FROM="Acclimate <noreply@acclimate.local>", ACCLIMATE_CONSOLE_ORIGIN="https://console.fixture.invalid")
+        self.h.env.update(self.mailpit.smtp_env())
         if restart:
             self.h.restart()
 

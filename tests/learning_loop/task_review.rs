@@ -374,3 +374,26 @@ async fn a_failed_trial_reports_its_error_code() {
         json!({"code":"cancelled"})
     );
 }
+
+/// A task's input and grader are stored as `jsonb`, which cannot hold `\u0000`.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn a_task_with_a_nul_character_is_invalid_content_and_not_an_outage() {
+    let f = Fixture::new().await;
+    f.enroll().await;
+    for body in [
+        json!({"input":"a\u{0}b","grader":{"type":"exact","expected":"x"}}),
+        json!({"input":"ab","grader":{"type":"exact","expected":"x\u{0}"}}),
+    ] {
+        let (status, reply) = f.req("POST", "/tasks", "writer", None, body).await;
+        assert_eq!(status, 400, "{reply}");
+        assert_eq!(reply["error"]["code"], "invalid_content");
+    }
+    let tasks: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM learning_tasks)+(SELECT count(*) FROM learning_held_out_tasks)",
+    )
+    .fetch_one(&f.state.db)
+    .await
+    .unwrap();
+    assert_eq!(tasks, 0);
+}

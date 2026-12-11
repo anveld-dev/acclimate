@@ -16,3 +16,34 @@ export async function allPages<T>(
     seen.add(cursor);
   }
 }
+
+/** How many channel listings one page read keeps in flight against the service. */
+export const CHANNEL_READ_CONCURRENCY = 8;
+
+/**
+ * Maps `items` with at most `limit` calls in flight, keeping results in input order. After the
+ * first rejection no further call starts and the returned promise rejects with that error.
+ */
+export async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  map: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!Number.isInteger(limit) || limit < 1) throw new RangeError('Invalid concurrency limit');
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await map(items[index], index);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}

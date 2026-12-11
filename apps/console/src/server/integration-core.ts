@@ -1,5 +1,5 @@
 import { consoleClient } from './console-client';
-import { allPages } from './listing';
+import { allPages, CHANNEL_READ_CONCURRENCY, mapConcurrent } from './listing';
 import { ApiError } from '@anveld/acclimate-sdk';
 import type {
   AcclimateClient,
@@ -10,7 +10,9 @@ import type {
   Page,
 } from '@anveld/acclimate-sdk';
 import { requireSession, actorScope, type Environment } from './selection';
+import { reportFailure } from './failure-log';
 import { isScopeIdentifier, isUuid } from '../lib/identifiers';
+import { EDITS_DISABLED, editsEnabled } from './access-core';
 
 export type IntegrationCommand =
   | { action: 'create'; displayName: string; key: string }
@@ -39,7 +41,7 @@ export type IntegrationResult =
     };
 // Preserve the terminal page allowed after 1000 continuation cursors.
 const MAX_LISTING_PAGES = 1001;
-function failure(error?: unknown): IntegrationResult {
+function failure(error: unknown, context: string): IntegrationResult {
   if (error instanceof ApiError && error.code === 'credential_already_issued')
     return {
       ok: false,
@@ -47,6 +49,7 @@ function failure(error?: unknown): IntegrationResult {
         'This credential was already issued. Its secret is unavailable. Confirm revocation before creating a replacement.',
       issuedCredential: issuedMetadata(error.details),
     };
+  reportFailure(error, context);
   return {
     ok: false,
     message:
@@ -90,7 +93,7 @@ async function context(env: Environment, fetcher: typeof fetch) {
 }
 async function workspaceContext(env: Environment, workspaceId: string, fetcher: typeof fetch) {
   requireSession(env);
-  if (!isScopeIdentifier(workspaceId) || !env.CONSOLE_SERVICE_TOKEN) throw Error('Select a workspace');
+  if (!isScopeIdentifier(workspaceId)) throw Error('Select a workspace');
   const client = consoleClient(env, fetcher);
   const projects = await allPages(
     (cursor) => client.listWorkspaces({ limit: 100, cursor }),
@@ -112,7 +115,7 @@ async function workspaceContext(env: Environment, workspaceId: string, fetcher: 
     workspaceId,
     project,
     integrations,
-    canManage: admin && env.CONSOLE_ALLOW_EDITS === 'true',
+    canManage: admin && editsEnabled(env),
   };
 }
 async function readReceiptPage(client: AcclimateClient, integration: Connection, cursor?: string) {
@@ -141,8 +144,7 @@ export async function integrationCommand(
   )
     return { ok: false, message: 'Invalid integration action.' };
   const mutating = input.action !== 'receipts';
-  if (mutating && env.CONSOLE_ALLOW_EDITS !== 'true')
-    return { ok: false, message: 'Editing is disabled for this console.' };
+  if (mutating && !editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   if (mutating && (!('key' in input) || !isUuid(input.key)))
     return { ok: false, message: 'Invalid operation ID.' };
   try {
@@ -209,7 +211,7 @@ export async function integrationCommand(
     }
     return { ok: true };
   } catch (error) {
-    return failure(error);
+    return failure(error, 'connections.command');
   }
 }
 
@@ -302,8 +304,10 @@ export async function readConnectionsState(
             : null,
         ]),
       );
-    const bundles = await Promise.all(
-      summaries.map(async (bundle) => ({
+    const bundles = await mapConcurrent(
+      summaries,
+      CHANNEL_READ_CONCURRENCY,
+      async (bundle) => ({
         id: bundle.id,
         name: bundle.name,
         compatibilityTarget: bundle.compatibilityTarget,
@@ -311,7 +315,7 @@ export async function readConnectionsState(
           (cursor) => c.client.listChannels(c.workspaceId, bundle.id, { limit: 100, cursor }),
           MAX_LISTING_PAGES,
         ),
-      })),
+      }),
     );
     const integration = input.connectionId
       ? c.integrations.find((item) => item.id === input.connectionId)
@@ -352,7 +356,7 @@ export async function readConnectionsState(
       },
     };
   } catch (error) {
-    const result = failure(error);
+    const result = failure(error, 'connections.state');
     return { ok: false, message: result.ok ? 'Connections unavailable.' : result.message };
   }
 }

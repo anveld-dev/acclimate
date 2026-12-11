@@ -23,15 +23,25 @@ The console requires:
 - `CONSOLE_SERVICE_URL`: private API endpoint.
 - `CONSOLE_SERVICE_TOKEN` and `CONSOLE_LOGIN_TOKEN`: match the separate Rust credentials.
 - `CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_CLIENT_SECRET`: real identity provider configuration.
-- `CONSOLE_ALLOW_EDITS=true` to enable bundle creation, channel release, learning and administrative writes.
+- `CONSOLE_ALLOW_EDITS=true` to enable writes: bundle creation, channel release, connections, learning and imports, workspace creation and adoption, memberships, invitations and machine tokens. Without it the console is read-only and refuses each write with "Editing is disabled for this console." An invitee can still accept an invitation that an administrator already sent.
 
 Remove `ACCLIMATE_MODE` and `CONSOLE_MODE`; they are rejected. Internal URLs and authority credentials never belong in SDK recipes. Forwarding headers do not establish identity or override the canonical public origin.
 
 Operators may create a workspace or explicitly adopt an existing workspace with no memberships. Adoption requires review of the exact workspace, verified identity and reason; history never regrants a removed role. Workspace admins manage verified members. There is no first-visitor admin. Account holds your verified user ID and sign-out. Sign-out must confirm revocation before clearing its cookie; transport errors do not count as success.
 
-OIDC uses the installed `openid-client` authorization-code flow with PKCE, state and nonce. Login transactions are bounded, process-local and expire after five minutes: run one console instance. Sessions retain the eight-hour policy; no refresh-token store is added. Migration 0013 requires fresh login while preserving stored users, memberships, content and machine credentials.
+OIDC uses the installed `openid-client` authorization-code flow with PKCE, state and nonce. A login transaction is sealed in the browser's flow cookie for five minutes, so starting a sign-in stores nothing on the server. Each process remembers the callbacks it has handled, up to a bound, and refuses a replay before any exchange. Run one console instance; a replay that reaches another instance, or arrives after a restart, is stopped only by the provider's single-use authorization code. Provider metadata is fetched once and refreshed after fifteen minutes or a failed code exchange. Sessions retain the eight-hour policy; no refresh-token store is added. Migration 0013 requires fresh login while preserving stored users, memberships, content and machine credentials.
 
 The [production plan](https://github.com/anveld-dev/acclimate/blob/ab0d8d3b5ba7fd33a468d6526edcd5d87cb722ef/docs/architecture/production-only/plan.md) records scope and the [shipping evidence](https://github.com/anveld-dev/acclimate/blob/ab0d8d3b5ba7fd33a468d6526edcd5d87cb722ef/docs/architecture/production-only/evidence.md) separates isolated acceptance from real-provider/public HTTPS and container qualification.
+
+## Failure lines
+
+The browser receives a generic sentence when a request fails for a reason the person cannot act on. The cause goes to stderr as one line:
+
+```text
+console_failure context=learning.start name=ApiError code=unavailable status=503 request_id=4f0c…
+```
+
+`request_id` matches the service's own `request_id=` line. A line carries the error name, code, status, request ID and the names of nested causes. It never carries an error message, token, cookie, request body or setting value. Sign-in prompts, denied access and missing items are not failures and write no line.
 
 ## Check it
 

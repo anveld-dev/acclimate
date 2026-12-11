@@ -35,6 +35,7 @@ export type {
   DeliveryObservation,
   DeliveryObserver,
   DeliveryReporter,
+  DeliveryScope,
 } from './reporting.js';
 export { compatibilityIssues, assertCompatible } from './compatibility.js';
 export type { CompatibilityIssue } from './compatibility.js';

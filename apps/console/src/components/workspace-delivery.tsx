@@ -9,6 +9,27 @@ import { readDeliveryObservations } from '../server/delivery-observations-action
 import type { DeliveryObservationsResult } from '../server/delivery-observations-core';
 import { DeliveryApp } from './delivery-app';
 
+/**
+ * Combines a refreshed first page with the list on screen. Until the user loads more, the refresh
+ * replaces the list. After that it updates loaded apps in place by id, appends apps it adds (such
+ * as a linked app from a later page) and keeps the loaded continuation cursor, so a refresh does
+ * not discard pages the user loaded. A different workspace or a failed read replaces the list.
+ */
+export function mergeDeliveryRefresh(
+  previous: DeliveryObservationsResult,
+  next: DeliveryObservationsResult,
+  loadedMore: boolean,
+): DeliveryObservationsResult {
+  if (!loadedMore || !previous.ok || !next.ok || previous.workspaceId !== next.workspaceId)
+    return next;
+  const items = new Map(previous.page.items.map((item) => [item.id, item]));
+  for (const item of next.page.items) items.set(item.id, item);
+  return {
+    ...next,
+    page: { items: [...items.values()], nextCursor: previous.page.nextCursor },
+  };
+}
+
 export function WorkspaceDelivery({
   workspaceId,
   initial,
@@ -26,11 +47,22 @@ export function WorkspaceDelivery({
   const [refresh, setRefresh] = useState(0);
   const scopeVersionRef = useRef(0);
   const requestSequenceRef = useRef(0);
+  const scopeWorkspaceRef = useRef(workspaceId);
+  // Set once the user loads a further page; a refresh then keeps the pages already loaded.
+  const loadedMoreRef = useRef(false);
   useEffect(() => {
-    scopeVersionRef.current += 1;
-    setResult(initial);
-    setError('');
-    setBusy(false);
+    if (scopeWorkspaceRef.current !== workspaceId) {
+      scopeWorkspaceRef.current = workspaceId;
+      scopeVersionRef.current += 1;
+      loadedMoreRef.current = false;
+      setResult(initial);
+      setError('');
+      setBusy(false);
+      return;
+    }
+    // Loader refreshes (a ?connection= link or the shell's periodic read) keep loaded pages.
+    setResult((previous) => mergeDeliveryRefresh(previous, initial, loadedMoreRef.current));
+    if (initial.ok) setError('');
   }, [initial, workspaceId]);
   useEffect(
     () => () => {
@@ -49,14 +81,18 @@ export function WorkspaceDelivery({
         data: { workspaceId, cursor, connectionId: cursor ? undefined : initialAppId },
       });
       if (scopeVersion !== scopeVersionRef.current || sequence !== requestSequenceRef.current) return;
-      setResult((previous) => {
-        if (!cursor || !previous.ok || !next.ok || previous.workspaceId !== next.workspaceId)
-          return next;
-        const items = new Map(previous.page.items.map((item) => [item.id, item]));
-        for (const item of next.page.items) items.set(item.id, item);
-        return { ...next, page: { ...next.page, items: [...items.values()] } };
-      });
-      if (!cursor) setRefresh((value) => value + 1);
+      if (!cursor) {
+        setResult((previous) => mergeDeliveryRefresh(previous, next, loadedMoreRef.current));
+        setRefresh((value) => value + 1);
+      } else {
+        setResult((previous) => {
+          if (!previous.ok || !next.ok || previous.workspaceId !== next.workspaceId) return next;
+          const items = new Map(previous.page.items.map((item) => [item.id, item]));
+          for (const item of next.page.items) items.set(item.id, item);
+          return { ...next, page: { ...next.page, items: [...items.values()] } };
+        });
+        if (next.ok) loadedMoreRef.current = true;
+      }
     } catch {
       if (scopeVersion === scopeVersionRef.current && sequence === requestSequenceRef.current) {
         setError('Delivery observations could not be refreshed. Current delivery is unknown.');
@@ -79,7 +115,7 @@ export function WorkspaceDelivery({
       }, undefined);
   const home = workspaceHref(workspaceId, 'delivery');
   return (
-    <section className="workspace-delivery delivery-console space-y-4">
+    <section className="workspace-delivery space-y-4">
       <PageTitle
         title="Delivery"
         description="Compare the version an app reported with its current channel release."

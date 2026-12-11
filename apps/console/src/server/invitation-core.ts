@@ -1,4 +1,10 @@
-import { AccessServiceError, accessTransport } from './access-core';
+import {
+  AccessServiceError,
+  accessTransport,
+  EDITS_DISABLED,
+  editsEnabled,
+  reportAccessFailure,
+} from './access-core';
 import type { Environment } from './selection';
 import { isUuid, isWorkspaceId } from '../lib/identifiers';
 export type Invitation = {
@@ -43,8 +49,11 @@ export async function invitationCommand(
 ): Promise<InvitationResult> {
   if (!input || !['list', 'create', 'resend', 'revoke', 'preview', 'accept'].includes(input.kind))
     return { ok: false, message: 'Invalid invitation action.' };
-  if ('id' in input && !isUuid(input.id))
-    return { ok: false, message: 'Invalid invitation link.' };
+  // Issuing, resending and revoking are administrator writes. Accepting stays available: the
+  // invitee completes a grant an administrator already made.
+  if (['create', 'resend', 'revoke'].includes(input.kind) && !editsEnabled(env))
+    return { ok: false, message: EDITS_DISABLED };
+  if ('id' in input && !isUuid(input.id)) return { ok: false, message: 'Invalid invitation link.' };
   if ('workspaceId' in input && !isWorkspaceId(input.workspaceId))
     return { ok: false, message: 'Invalid workspace.' };
   try {
@@ -74,14 +83,16 @@ export async function invitationCommand(
       };
     return { ok: false, message: 'Invalid invitation action.' };
   } catch (error) {
+    if (
+      error instanceof AccessServiceError &&
+      INVITATION_ERROR_CODES.has(error.code) &&
+      error.message
+    )
+      return { ok: false, message: error.message };
+    reportAccessFailure(error, `invitation.${input.kind}`);
     return {
       ok: false,
-      message:
-        error instanceof AccessServiceError &&
-        INVITATION_ERROR_CODES.has(error.code) &&
-        error.message
-          ? error.message
-          : 'Could not confirm this invitation. Check your account and try again.',
+      message: 'Could not confirm this invitation. Check your account and try again.',
     };
   }
 }

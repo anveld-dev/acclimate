@@ -144,7 +144,7 @@ The service can use any PostgreSQL server it can reach. CI tests PostgreSQL 16, 
 | Topic | Requirement |
 | --- | --- |
 | Database and role | An empty database owned by the service's role, with no extension. The service manages its tables at startup. Tests run it as a superuser, so a non-superuser owner is untested. |
-| Connections | At most 10 from the service |
+| Connections | Up to 33 from the service: a pool of 32 and one dedicated connection that holds the ownership lock. While the service replaces a lost ownership connection, the old backend can stay open briefly, so allow 34. |
 | TLS | Add `sslmode=require` to `DATABASE_URL`, or `sslmode=verify-full` with `sslrootcert=<path>` for a private CA, mounted into the service container |
 | Pooling | Direct, or a pooler in session mode. Transaction or statement pooling, as in PgBouncer, breaks the advisory lock that keeps one service per database. |
 | Backups | Your provider's backups, or [Other PostgreSQL servers](/docs/operate/backup-and-restore#other-postgresql-servers) |
@@ -185,7 +185,7 @@ docker compose exec postgres psql -U acclimate -d acclimate -c '\password acclim
 | Limit | What it means |
 | --- | --- |
 | One service process per database | No replicas. The service holds a PostgreSQL advisory lock, so a second process stops at startup and one that loses the lock exits with status 75. |
-| One console process | Sign-ins in progress live in memory for 5 minutes, so a restart sends people mid-sign-in to **Sign in again** and a second process would fail sign-ins that return to the other. Sessions are in the database and survive restarts. |
+| One console process | A sign-in in progress is held in a sealed browser cookie for 5 minutes and survives a restart. Each process remembers the callbacks it has handled so it can refuse a replay, and that memory is per process. Sessions are in the database and survive restarts. |
 | One host | Each database lives in one local Docker volume, with no replication or failover. |
 | Recovery point | Your last [dump](/docs/operate/backup-and-restore) |
 

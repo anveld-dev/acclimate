@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import json
+import math
+import random
 import re
 import socket
+import time
 from typing import IO, Any
 import urllib.error
 import urllib.parse
@@ -25,6 +30,12 @@ _TRANSPORT_EXCEPTIONS = (
     ConnectionError,
     OSError,
 )
+_MAX_RETRY_DELAY_MS = 2_000
+_RETRY_AFTER_SECONDS_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+# Looked up at call time so tests can observe backoff without waiting.
+_sleep = time.sleep
+_random = random.random
+_now = time.time
 
 
 @dataclass(frozen=True)
@@ -272,6 +283,39 @@ def decode_response(
     )
 
 
+def parse_retry_after_ms(header: str | None) -> float:
+    """Milliseconds a ``Retry-After`` header asks for: delta-seconds or an HTTP date, else 0."""
+    if not isinstance(header, str) or not header:
+        return 0.0
+    trimmed = header.strip()
+    try:
+        if _RETRY_AFTER_SECONDS_RE.fullmatch(trimmed):
+            return max(0.0, float(trimmed) * 1000)
+        target = parsedate_to_datetime(trimmed)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        return max(0.0, (target.timestamp() - _now()) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def retry_delay_seconds(attempt: int, retry_after: str | None, timeout: float) -> float:
+    """Seconds to wait before resending after failed attempt ``attempt`` (0-based).
+
+    The TypeScript client's backoff: 50 ms doubling per attempt, plus up to as much
+    again in jitter, raised to ``Retry-After`` when that is longer, then capped at
+    2 seconds and at the request timeout.
+    """
+    base = 50 * 2.0**attempt
+    jitter = math.floor(_random() * base)
+    delay_ms = min(
+        max(base + jitter, parse_retry_after_ms(retry_after)),
+        _MAX_RETRY_DELAY_MS,
+        timeout * 1000,
+    )
+    return delay_ms / 1000
+
+
 def execute_request(
     *,
     base_url: str,
@@ -297,7 +341,11 @@ def execute_request(
     content_type: str = "application/json",
     optional_key: bool = False,
 ) -> Any:
-    """Validate, encode, execute with retries, and parse one HTTP request."""
+    """Validate, encode, execute with retries, and parse one HTTP request.
+
+    Only a mutation sent with an idempotency key is resent, after a transport failure,
+    HTTP 429 or HTTP 5xx, waiting ``retry_delay_seconds`` between attempts.
+    """
     mutation = method != "GET"
     if mutation and not (optional_key and key is None) and (
         not isinstance(key, str) or not _IDEMPOTENCY_KEY_RE.fullmatch(key)
@@ -350,7 +398,12 @@ def execute_request(
             if status == 304:
                 return None, _header(response.headers, "ETag"), True
             if not 200 <= status < 300:
-                if mutation and status >= 500 and attempt < max_attempts:
+                if (status == 429 or status >= 500) and attempt < max_attempts:
+                    _sleep(
+                        retry_delay_seconds(
+                            attempt, _header(response.headers, "Retry-After"), timeout
+                        )
+                    )
                     continue
                 raise parse_api_error(status, content, request_id)
             return decode_response(
@@ -365,4 +418,5 @@ def execute_request(
                 if isinstance(e, TransportError):
                     raise
                 raise transport_error(base_url, e) from e
+            _sleep(retry_delay_seconds(attempt, None, timeout))
     raise AssertionError("unreachable")

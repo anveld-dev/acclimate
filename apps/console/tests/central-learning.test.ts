@@ -8,11 +8,11 @@ import {
   selectedModels,
   pendingTaskReads,
 } from '../src/lib/central-learning';
-import { TaskEditor } from '../src/components/learning-tasks';
+import { TaskEditor } from '../src/components/task-editor';
 import { streamImport } from '../src/server/stream-import';
 import { RolloutEvidence } from '../src/components/learning-evidence';
-import { centralRequest } from '../src/server/central-core';
-import { consoleEnvironment } from './console-fixture';
+import { centralRequest, centralResult } from '../src/server/central-core';
+import { consoleEnvironment, reportedFailures } from './console-fixture';
 import { parseHtml } from './html-query';
 const env = { ...consoleEnvironment, CONSOLE_ALLOW_EDITS: 'true' };
 const scope = { workspaceId: 'example', bundleId: 'bundle' };
@@ -53,6 +53,7 @@ test('learning actions require a person and scope all routes', async () => {
 test('cards expose provenance, admission and held-out criteria confirmation to editors', () => {
   const card = {
     taskId: 'card',
+    group: 'card',
     addedRevision: 2,
     input: 'Question',
     grader: { type: 'criteria' as const, criteria: ['Be specific'] },
@@ -226,6 +227,7 @@ test('each unconfirmed held-out card has a confirm action, and another card’s 
       createElement(TaskEditor, {
         card: {
           taskId: 'two',
+          group: 'two',
           addedRevision: 1,
           source: 'console',
           input: 'hello',
@@ -260,4 +262,135 @@ test('failure causes, new codes and short task IDs read plainly', () => {
   assert.equal(describeLearning('duplicate'), 'This row matches a task that already exists.');
   assert.match(describeLearning('no-admissible-candidates'), /score floor and token budget/);
   assert.match(describeLearning('provider-unavailable'), /ten minutes/);
+});
+
+test('learning action failures keep the service address and raw errors on the server', async () => {
+  const internal = { ...env, CONSOLE_SERVICE_URL: 'http://service:3000' };
+  const generic =
+    'Could not complete the learning request. Refresh to check the current state before trying again.';
+  const failed = async (
+    data: Parameters<typeof centralResult>[1],
+    fetcher?: typeof fetch,
+    environment = internal,
+  ) => {
+    reportedFailures.length = 0;
+    const result = await centralResult(environment, data, fetcher);
+    assert.equal(result.ok, false);
+    const message = result.ok ? '' : result.message;
+    assert.doesNotMatch(message, /service:3000|http:|Acclimate service|private-detail/);
+    return message;
+  };
+  const loop = { ...scope, action: 'loop' as const };
+  // Unreachable service: the SDK's TransportError names the base URL.
+  assert.equal(
+    await failed(loop, async () => {
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(Error('private-detail'), { code: 'ECONNREFUSED' }),
+      });
+    }),
+    generic,
+  );
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=learning.loop name=TransportError code=transport.unreachable cause=TypeError/Error:ECONNREFUSED',
+  ]);
+  // Slow service.
+  assert.equal(
+    await failed(loop, async () => {
+      throw new DOMException('private-detail', 'TimeoutError');
+    }),
+    generic,
+  );
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=learning.loop name=TransportError code=transport.timeout cause=TimeoutError',
+  ]);
+  // SDK usage errors and console configuration errors describe internals.
+  assert.equal(await failed({ ...scope, action: 'trial', id: '..' }), generic);
+  assert.match(reportedFailures[0], /context=learning\.trial name=AcclimateUsageError/);
+  assert.equal(await failed(loop, undefined, { ...internal, CONSOLE_SERVICE_URL: '' }), generic);
+  assert.equal(reportedFailures.length, 1);
+  // Service faults and answers from outside the service contract carry the request ID to the log.
+  assert.equal(
+    await failed(loop, async () =>
+      Response.json(
+        { error: { code: 'unavailable', message: 'private-detail', requestId: 'req-7' } },
+        { status: 503 },
+      ),
+    ),
+    generic,
+  );
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=learning.loop name=ApiError code=unavailable status=503 request_id=req-7',
+  ]);
+  assert.equal(
+    await failed(loop, async () => new Response('<html>private-detail</html>', { status: 404 })),
+    generic,
+  );
+  assert.match(reportedFailures[0], /code=http_error status=404/);
+  assert.match(
+    await failed({ ...scope, action: 'provider' }, async () => {
+      throw new TypeError('fetch failed');
+    }),
+    /^Could not confirm the workspace model provider\./,
+  );
+});
+
+test('learning action answers a person can act on reach the browser and are not reported', async () => {
+  reportedFailures.length = 0;
+  const answer = (status: number, code: string, message: string) => async () =>
+    Response.json({ error: { code, message, requestId: 'req-1' } }, { status });
+  const message = async (...args: Parameters<typeof centralResult>) => {
+    const result = await centralResult(...args);
+    assert.equal(result.ok, false);
+    return result.ok ? '' : result.message;
+  };
+  const start = { ...scope, action: 'start' as const };
+  for (const [status, code, text] of [
+    [400, 'invalid_content', 'Choose a task model.'],
+    [404, 'not_found', 'Learning loop not found'],
+    [409, 'tasks-required', 'Add tasks before starting.'],
+    [413, 'payload_too_large', 'The task is too large.'],
+  ] as const)
+    assert.equal(await message(env, start, answer(status, code, text)), text);
+  for (const [status, code, text] of [
+    [401, 'invalid_session', 'Sign in to access your workspaces.'],
+    [403, 'denied', 'Access denied. Check your workspace access.'],
+  ] as const)
+    assert.equal(await message(env, start, answer(status, code, 'private-detail')), text);
+  assert.equal(
+    await message({ ...env, CONSOLE_ALLOW_EDITS: 'false' }, start),
+    'Console edits are disabled.',
+  );
+  assert.equal(
+    await message({ ...env, CONSOLE_SESSION_TOKEN: '' }, start),
+    'Sign in to access your workspaces.',
+  );
+  assert.match(
+    await message(env, start, answer(409, 'optimizer-required', 'private-detail')),
+    /no optimizer model/,
+  );
+  assert.equal(
+    await message(
+      env,
+      {
+        ...scope,
+        action: 'saveProvider',
+        body: { baseUrl: 'https://p.example', allowedModels: [] },
+      },
+      answer(400, 'invalid_content', 'Add a model.'),
+    ),
+    'Check the provider settings. Add a model.',
+  );
+  assert.deepEqual(reportedFailures, []);
+  // A 401 that is not an expired session means the console's own service credential was refused.
+  assert.equal(
+    await message(env, start, answer(401, 'unauthenticated', 'private-detail')),
+    'Access denied. Check your workspace access.',
+  );
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=learning.start name=ApiError code=unauthenticated status=401 request_id=req-1',
+  ]);
+  const saved = await centralResult(env, { ...scope, action: 'usage' }, async () =>
+    Response.json({ items: [] }),
+  );
+  assert.deepEqual(saved, { ok: true, value: { items: [] } });
 });

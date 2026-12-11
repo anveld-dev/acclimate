@@ -1,5 +1,5 @@
 import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
-import { ChevronDown, ChevronUp, LogOut, UserRound } from 'lucide-react';
+import { ChevronUp, LogOut, UserRound } from 'lucide-react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
@@ -12,13 +12,11 @@ import { signInHref } from '../lib/return-destination';
 export function AccountMenu({
   access,
   returnTo,
-  compact = false,
   iconOnly = false,
   suppressTooltip = false,
 }: {
   access: AccessState;
   returnTo?: string;
-  compact?: boolean;
   iconOnly?: boolean;
   suppressTooltip?: boolean;
 }) {
@@ -56,10 +54,8 @@ export function AccountMenu({
       <Button
         asChild
         variant="outline"
-        size={iconOnly ? 'icon' : compact ? 'sm' : 'default'}
-        className={
-          iconOnly ? 'workspace-rail-control' : compact ? 'justify-start' : 'w-full justify-start'
-        }
+        size={iconOnly ? 'icon' : 'default'}
+        className={iconOnly ? 'workspace-rail-control' : 'w-full justify-start'}
       >
         <a href={signInHref(returnTo)} aria-label="Sign in">
           {iconOnly && <UserRound aria-hidden="true" className="size-[18px]" />}
@@ -85,32 +81,23 @@ export function AccountMenu({
       <Button
         ref={returnFocusRef}
         variant="ghost"
-        size={iconOnly ? 'icon' : compact ? 'sm' : 'default'}
-        className={
-          iconOnly
-            ? 'workspace-account-trigger workspace-rail-control'
-            : compact
-              ? 'workspace-account-trigger justify-start gap-2'
-              : 'h-10 w-full justify-start gap-3'
-        }
+        size={iconOnly ? 'icon' : 'default'}
+        className={iconOnly ? 'workspace-rail-control' : 'h-10 w-full justify-start gap-3'}
         aria-label="Account"
       >
         <span
           className={
             iconOnly
               ? 'workspace-rail-account-icon'
-              : `flex shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary ${compact ? 'size-6' : 'size-7'}`
+              : 'flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary'
           }
         >
           <UserRound aria-hidden="true" className={iconOnly ? 'size-[18px]' : 'size-4'} />
         </span>
         <span className={iconOnly ? 'sr-only workspace-rail-label' : undefined}>Account</span>
-        {!iconOnly &&
-          (compact ? (
-            <ChevronDown aria-hidden="true" className="size-3.5 text-muted-foreground" />
-          ) : (
-            <ChevronUp aria-hidden="true" className="ml-auto size-3.5 text-muted-foreground" />
-          ))}
+        {!iconOnly && (
+          <ChevronUp aria-hidden="true" className="ml-auto size-3.5 text-muted-foreground" />
+        )}
       </Button>
     </PopoverTrigger>
   );
@@ -156,29 +143,29 @@ export function AccountMenu({
         <Disclosure className="account-details">
           <DisclosureTrigger className="account-details-trigger">Sign-in details</DisclosureTrigger>
           <DisclosureContent>
-            <dl className="account-details-list">
-              <div className="account-details-row">
+            <dl>
+              <div>
                 <dt>User ID</dt>
                 <dd>
-                  <code tabIndex={0} className="account-details-value break-all select-all">
+                  <code tabIndex={0} className="break-all select-all">
                     {access.identity.userId}
                   </code>
                   <CopyButton value={access.identity.userId} label="Copy ID" iconOnly />
                 </dd>
               </div>
-              <div className="account-details-row">
+              <div>
                 <dt>Subject</dt>
                 <dd>
-                  <code tabIndex={0} className="account-details-value break-all select-all">
+                  <code tabIndex={0} className="break-all select-all">
                     {access.identity.subject}
                   </code>
                   <CopyButton value={access.identity.subject} label="Copy subject" iconOnly />
                 </dd>
               </div>
-              <div className="account-details-row">
+              <div>
                 <dt>Issuer</dt>
                 <dd>
-                  <code tabIndex={0} className="account-details-value break-all select-all">
+                  <code tabIndex={0} className="break-all select-all">
                     {access.identity.issuer}
                   </code>
                   <CopyButton value={access.identity.issuer} label="Copy issuer" iconOnly />

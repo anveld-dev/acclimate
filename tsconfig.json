@@ -25,5 +25,5 @@
     "types": ["node"]
   },
   "include": ["packages/**/*.ts", "examples/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["examples/self-improvement-memory", "node_modules", "**/dist"]
+  "exclude": ["node_modules", "**/dist"]
 }

@@ -18,7 +18,10 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from acclimate import delivery
 from acclimate.pull import main
+
+from test_private_dir import _system_symlink_ancestor
 
 BUNDLE = "11111111-1111-4111-8111-111111111111"
 VERSION = "22222222-2222-4222-8222-222222222222"
@@ -238,6 +241,122 @@ class PullTests(unittest.TestCase):
         )
         self.assertEqual((status, json.loads(output)["error"]["code"]), (2, "usage.invalid_flag"))
         self.assertFalse((self.root / "nonexistent-target.json").exists())
+
+    def private_config(self, directory: Path) -> Path:
+        """A private copy of the config and its token file in ``directory``, named by paths through it."""
+        token = directory / "read-token"
+        token.write_text("PRIVATE_CANARY\n")
+        token.chmod(0o600)
+        config = directory / "pull.json"
+        config.write_text(json.dumps({**json.loads(self.config.read_text()), "tokenFile": str(token)}))
+        config.chmod(0o600)
+        return config
+
+    def pull_with(self, config: Path, out: str):
+        status, output, _ = self.invoke(
+            ["pull", "--config", str(config), "--bundle", BUNDLE, "--out", str(self.root / out)]
+        )
+        return status, json.loads(output)
+
+    def test_pull_reads_a_config_whose_path_crosses_a_system_symlink(self):
+        # macOS ships /tmp and /var (the parent of tempfile.gettempdir()) as root-owned symlinks.
+        bases = [
+            base for base in dict.fromkeys(("/tmp", tempfile.gettempdir()))
+            if os.path.isdir(base) and _system_symlink_ancestor(base)
+        ]
+        if not bases:
+            self.skipTest("this platform's temporary directories are not behind system symlinks")
+        for index, base in enumerate(bases):
+            with self.subTest(base=base):
+                # Not resolved: the config and its token file are named through the symlink.
+                directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=base)))
+                self.assertNotEqual(directory.resolve(), directory)
+                config = self.private_config(directory)
+                status, result = self.pull_with(config, f"system-{index}.json")
+                self.assertEqual((status, result.get("versionId")), (0, VERSION), result)
+
+                # Crossing the system symlink relaxes nothing else on the way to the file.
+                real = directory / "real"
+                real.mkdir(mode=0o700)
+                self.private_config(real)
+                os.symlink(real, directory / "linked")
+                os.symlink(config, directory / "linked.json")
+                for path in (directory / "linked" / "pull.json", directory / "linked.json"):
+                    with self.subTest(path=path.name, parent=path.parent.name):
+                        status, result = self.pull_with(path, f"refused-{index}.json")
+                        self.assertEqual((status, result["error"]["code"]), (1, "config.permissions"))
+                directory.chmod(0o755)
+                status, result = self.pull_with(config, f"refused-{index}.json")
+                self.assertEqual((status, result["error"]["code"]), (1, "config.permissions"))
+                directory.chmod(0o700)
+                self.assertFalse((self.root / f"refused-{index}.json").exists())
+
+    def test_pull_refuses_a_config_behind_a_symlink_this_user_created(self):
+        real = self.root / "real-conf"
+        real.mkdir(mode=0o700)
+        config = self.private_config(real)
+        os.symlink(real, self.root / "absolute")
+        os.symlink("real-conf", self.root / "relative")
+        os.symlink(config, real / "linked.json")
+        refused = [self.root / "absolute" / "pull.json", self.root / "relative" / "pull.json", real / "linked.json"]
+        # Root owns /tmp, but not a link this user drops into it.
+        if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+            dropped = Path("/tmp") / ("acclimate-user-link-" + os.urandom(8).hex())
+            os.symlink(real, dropped)
+            self.addCleanup(os.unlink, dropped)
+            refused.append(dropped / "pull.json")
+        for path in refused:
+            with self.subTest(path=str(path)):
+                status, result = self.pull_with(path, "refused.json")
+                self.assertEqual((status, result["error"]["code"]), (1, "config.permissions"))
+        # A token file behind such a link is refused as well.
+        config.write_text(json.dumps({
+            **json.loads(config.read_text()), "tokenFile": str(self.root / "absolute" / "read-token"),
+        }))
+        status, result = self.pull_with(config, "refused.json")
+        self.assertEqual((status, result["error"]["code"]), (1, "config.permissions"))
+        self.assertFalse((self.root / "refused.json").exists())
+
+    @unittest.skipIf(os.environ.get("ACCLIMATE_TEST_PULL_BIN"), "Patches the Python module")
+    def test_config_path_follows_system_symlinks_under_the_private_directory_rules(self):
+        from acclimate.pull import PullError, read_pull_config
+
+        def code(path: Path) -> str:
+            with self.assertRaises(PullError) as raised:
+                read_pull_config(str(path))
+            return raised.exception.detail["code"]
+
+        real = self.root / "real-conf"
+        real.mkdir(mode=0o700)
+        config = self.private_config(real)
+        holder = self.root / "holder"
+        holder.mkdir(mode=0o755)
+        os.symlink("../real-conf", holder / "link")
+        os.symlink(config, real / "linked.json")
+        through = holder / "link" / "pull.json"
+        self.assertEqual(code(through), "config.permissions")
+        # A path with ".." is read lexically, as the TypeScript command reads it.
+        self.assertEqual(read_pull_config(str(real / ".." / "real-conf" / "pull.json"))["token"], "PRIVATE_CANARY")
+
+        # Stand in for root: this user's links, in directories only this user can write, count as system links.
+        with patch.object(delivery, "_SYSTEM_UID", os.geteuid()), patch.object(delivery, "_runs_as_root", lambda: False):
+            self.assertEqual(read_pull_config(str(through))["token"], "PRIVATE_CANARY")
+            # The file itself is never a link, and its directory is still private to its owner.
+            self.assertEqual(code(real / "linked.json"), "config.permissions")
+            real.chmod(0o750)
+            self.assertEqual(code(through), "config.permissions")
+            real.chmod(0o700)
+            # A link in a directory that others can write could have been planted.
+            for mode in (0o777, 0o1777, 0o775):
+                holder.chmod(mode)
+                self.assertEqual(code(through), "config.permissions")
+            holder.chmod(0o755)
+            # A missing directory is reported, not created.
+            self.assertEqual(code(holder / "link" / "missing" / "pull.json"), "config.unreadable")
+            self.assertEqual(code(self.root / "missing" / "nested" / "pull.json"), "config.unreadable")
+            self.assertEqual(code(real / "missing.json"), "config.unreadable")
+            self.assertFalse((real / "missing").exists())
+            self.assertFalse((self.root / "missing").exists())
 
     def test_pull_explains_usage_and_service_refusals(self):
         status, output, _ = self.invoke(["pull", "--config", str(self.config), "--bundle", BUNDLE])

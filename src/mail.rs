@@ -26,7 +26,12 @@ pub fn normalize_email(value: &str) -> Option<String> {
 
 impl MailConfig {
     pub fn from_env() -> Result<Option<Self>, &'static str> {
-        let get = |name| std::env::var(name).ok();
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Reads the configuration through `get`, so a test can configure mail without changing the
+    /// process environment.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, &'static str> {
         let Some(host) = get("ACCLIMATE_SMTP_HOST") else {
             if [
                 "ACCLIMATE_SMTP_PORT",

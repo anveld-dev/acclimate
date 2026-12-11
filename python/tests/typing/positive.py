@@ -66,6 +66,7 @@ from acclimate import (
     BundleSetupRequest,
     Connection,
 )
+from acclimate.integrations import claude, langchain, openai_agents, pydantic_ai
 
 
 def release(client: AcclimateClient, request: CreateReleaseRequest) -> None:
@@ -137,6 +138,10 @@ def learning(client: AcclimateClient) -> None:
     assert_type(job.version, VerifiedVersion)
     assert_type(job.report_started(), DeliveryReceiptRequest | None)
     assert_type(job.prepare(), PreparedDelivery)
+    with langchain.prepare(job) as prepared_job:
+        assert_type(prepared_job, langchain.PreparedLangChainVersion)
+        assert_type(prepared_job.report_started(), DeliveryReceiptRequest | None)
+    assert_type(claude.prepare(job), claude.PreparedClaudeVersion)
     loop = client.get_learning_loop("p", "b")
     assert_type(loop, LearningLoop)
     assert_type(loop["status"], LearningLoopStatus)
@@ -188,3 +193,6 @@ async def async_usage(
     assert_type(async_job, AsyncJob)
     assert_type(async_job.report_started(), DeliveryReceiptRequest | None)
     assert_type(await async_job.prepare(), AsyncPreparedDelivery)
+    async with pydantic_ai.prepare(async_job) as prepared_async_job:
+        assert_type(prepared_async_job, pydantic_ai.PreparedPydanticAiVersion)
+    assert_type(openai_agents.prepare(async_job), openai_agents.PreparedOpenAiAgentsVersion)

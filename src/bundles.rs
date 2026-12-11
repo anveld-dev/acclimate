@@ -38,6 +38,10 @@ pub fn validate_payload(p: &BundlePayload) -> Result<(), String> {
         if f.text.len() > 262144 {
             return Err("File text exceeds 256KiB".into());
         }
+        // PostgreSQL stores NUL in neither `text` nor `jsonb`, where evaluation reads the files.
+        if f.text.contains('\0') {
+            return Err("File text contains a NUL character".into());
+        }
         total += f.text.len();
         let lower = path.to_ascii_lowercase();
         if !paths.insert(lower) {
@@ -58,6 +62,7 @@ pub fn validate_payload(p: &BundlePayload) -> Result<(), String> {
     Ok(())
 }
 
+use crate::extract::Path;
 use crate::{
     ApiResult, AppState, Bundle, CreateVersionRequest, PromoteRequest, VersionMetadata, db, err,
     path,
@@ -65,7 +70,7 @@ use crate::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
@@ -109,7 +114,7 @@ pub(crate) async fn create_bundle(
             "Invalid name",
         ));
     }
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{project}/bundles");
     let mut command =
         match crate::commands::begin_mutation(&s, &a, &project, &route, &h, &body).await? {
@@ -161,7 +166,7 @@ pub(crate) async fn create_version(
     validate_payload(&req.payload)
         .map_err(|e| crate::err(StatusCode::BAD_REQUEST, "invalid_content", e))?;
     let payload = crate::encode_payload(&req.payload)?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{project}/bundles/{bundle}/versions");
     let mut command =
         match crate::commands::begin_mutation(&s, &a, &project, &route, &h, &body).await? {
@@ -266,7 +271,7 @@ pub(crate) async fn create_setup(
     let a = crate::auth::actor(&h, &s, &p, "write")?;
     crate::auth::actor(&h, &s, &p, "promote")?;
     let req: Setup = serde_json::from_slice(&body).map_err(|_| invalid())?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{p}/bundle-setups");
     let mut cmd = match crate::commands::begin_mutation(&s, &a, &p, &route, &h, &body).await? {
         crate::commands::MutationStart::Execute(command) => command,
@@ -311,6 +316,22 @@ pub(crate) async fn create_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn payload_rejects_nul_in_file_text() {
+        let payload = |text: &str| BundlePayload {
+            schema_version: 1,
+            files: vec![crate::BundleFile {
+                path: "guide.md".into(),
+                kind: "instruction".into(),
+                text: text.into(),
+            }],
+        };
+        assert_eq!(validate_payload(&payload("a\tb\nc")), Ok(()));
+        assert_eq!(
+            validate_payload(&payload("a\0b")),
+            Err("File text contains a NUL character".into())
+        );
+    }
     #[test]
     fn labels_reject_paths_urls_controls_and_excess_bytes() {
         for s in [

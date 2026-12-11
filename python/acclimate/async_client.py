@@ -842,6 +842,9 @@ class AsyncJob:
     def report_started(self) -> DeliveryReceiptRequest | None:
         return self._job.report_started()
 
+    def _notify_prepared(self) -> None:
+        self._job._notify_prepared()
+
     def cleanup_sync(self) -> None:
         self._job.cleanup()
 

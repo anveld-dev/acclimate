@@ -4,7 +4,6 @@
   "categories": { "correctness": "off" },
   "options": { "typeAware": true },
   "ignorePatterns": [
-    "docs/site/**",
     "packages/vendor/**",
     "apps/console/src/routeTree.gen.ts",
     "apps/keycloak-theme/src/kc.gen.tsx",

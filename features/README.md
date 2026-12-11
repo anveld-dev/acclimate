@@ -57,7 +57,7 @@ For local parallel runs, `npm run test:bdd -- --parallel` runs `console.feature`
 
 The reviewed [inventory](../scripts/bdd/inventory.json) records 100 behaviors and 125 scenario variants. Every expected variant must run and pass. A missing, skipped, undefined or failing variant leaves that behavior uncovered. The coverage checker has its own regression tests.
 
-After a run, open `artifacts/bdd/coverage.md`. Machine results are in `coverage.json`, `results.json` and `junit/`. Browser failures save screenshots and Playwright traces in `failures/`; these contain disposable fixture data and should still be treated as private. To inspect a trace: `.venv-bdd/bin/playwright show-trace artifacts/bdd/failures/<name>.zip`.
+After a run, open `artifacts/bdd/coverage.md`. Machine results are in `coverage.json`, `results.json` and `junit/`. Browser failures save screenshots and Playwright traces in `failures/`; these contain disposable fixture data and should still be treated as private. To inspect a trace: `.venv-bdd/bin/playwright show-trace artifacts/bdd/failures/<name>.zip`. To write the evidence elsewhere, pass `--output` a new or empty directory. The runner marks the directory with `.acclimate-bdd-output`, clears its previous results on the next run and refuses any other non-empty directory.
 
 When adding a user action, add its scenario and a stable ID, then deliberately update the inventory's name, source, lane and expected case count. Don't regenerate the inventory as part of a test run: that could silently accept deleted coverage.
 

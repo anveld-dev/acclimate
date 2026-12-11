@@ -176,7 +176,8 @@ impl ProviderKey {
         .bind(sealed)
         .execute(&mut **tx)
         .await
-        .map_err(|e| Error::other(format!("provider update failed: {e}")))?;
+        // Kept as the database error so the caller can tell unstorable text from an outage.
+        .map_err(Error::other)?;
         Ok(())
     }
 

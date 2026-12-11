@@ -81,7 +81,7 @@ In this order. Each gets its own design note before work starts.
 
 ## The W1 experiment
 
-`examples/self-improvement-memory/` holds the driver for a paper-sized test of the SIM paper's transfer claim. Its full plan is [`experiment.md`](../../../examples/self-improvement-memory/experiment.md), next to the driver. `freeze.py` reads that file by path (`SPEC`) and hashes it. The plan describes the experiment on the removed app-side loop, so the port rewrites it before any paid run.
+The W1 experiment is a paper-sized test of the SIM paper's transfer claim. Its full plan is [`experiment.md`](../../../examples/self-improvement-memory/experiment.md). The driver, fixtures and tests were written for the removed app-side loop and stopped compiling, so they were removed from the tree; they are in git history at commit [`3923d3c8`](https://github.com/anveld-dev/acclimate/tree/3923d3c8c998d66672bb3ea0e64d8e13c2b91a58/examples/self-improvement-memory). The plan describes the experiment on that loop as well, so the port rewrites it before any paid run.
 
 What the experiment is:
 
@@ -92,7 +92,7 @@ What the experiment is:
 - **Secondary claims.** Harness Transfer beats Cold Start (T2), and Full SIM keeps its source-model performance within 3 points (T3).
 - **Shape.** Ten rounds and five candidates per run, five rollouts per task, every rollout scored. The plan sets n = 10 blocks, with a power analysis and a measured noise estimate.
 - **Statistics and stops.** Paired comparisons by block, descriptive mechanism metrics (predicted versus fixed tasks, memory reuse), integrity rules with SQL checks, and stop conditions. All were fixed before any run.
-- **Status.** Tooling and model-free tests were completed on the app-side loop and do not run on this build. The paid pilot and the paper-sized runs have not started.
+- **Status.** Tooling and model-free tests were completed on the app-side loop and removed with the driver. The paid pilot and the paper-sized runs have not started.
 
 What the port must preserve:
 
@@ -103,4 +103,4 @@ What the port must preserve:
 - The check that no experiment label reaches the delivered harness.
 - Scheduling that does not distort a run: the experiment needs exactly ten rounds per run, so the daily cap and the idle rule must be set or bypassed in a way the plan records.
 
-What changes: W1's grader needs Python packages and a check script, so the port waits for item 1 above. The driver stops running an evaluator and becomes an API client. Cross-model measurement may need a table of its own. Decide at port time whether ordinary loops on separate bundles are enough.
+What changes: W1's grader needs Python packages and a check script, so the port waits for item 1 above. The driver is rebuilt from the removed one as an API client and no longer runs an evaluator. Cross-model measurement may need a table of its own. Decide at port time whether ordinary loops on separate bundles are enough.

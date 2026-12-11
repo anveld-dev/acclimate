@@ -64,14 +64,32 @@ function fixture(content = bytes, role = 'admin', versionDigest = resolution.ver
   return { calls, fetcher };
 }
 
-test('unconfigured console makes no network request and returns only missing variable names', async () => {
-  const result = await readChannel({}, async () => {
-    throw new Error('Unexpected request');
-  });
-  assert.deepEqual(result, {
-    status: 'setup',
-    missing: ['CONSOLE_SERVICE_TOKEN', 'CONSOLE_WORKSPACE', 'CONSOLE_BUNDLE'],
-  });
+test('a whitespace-only identifier is sent like any other and gets the service refusal', async () => {
+  // Such an identifier is a valid scope, but names nothing. These are the service's own answers.
+  for (const [blank, path, status, code, message] of [
+    [
+      { CONSOLE_WORKSPACE: '\u00a0' },
+      '/v1/workspaces/%C2%A0/bundles/bundle/channels/stable',
+      403,
+      'denied',
+      'Access denied. Sign in or ask your workspace administrator for access.',
+    ],
+    [
+      { CONSOLE_BUNDLE: '\u2003' },
+      '/v1/workspaces/demo/bundles/%E2%80%83/channels/stable',
+      400,
+      'invalid_content',
+      'Could not read the service. Check the connection and server configuration, then retry.',
+    ],
+  ] as const) {
+    const requested: string[] = [];
+    const result = await readChannel({ ...env, ...blank }, async (input) => {
+      requested.push(new URL(String(input)).pathname);
+      return Response.json({ error: { code, message: 'private-detail' } }, { status });
+    });
+    assert.deepEqual(result, { status: 'error', lastSuccessfulRead: undefined, message });
+    assert.deepEqual(requested, [path]);
+  }
 });
 
 test('loads a pinned channel payload and bounded history without exposing service credentials', async () => {
@@ -81,11 +99,7 @@ test('loads a pinned channel payload and bounded history without exposing servic
   if (result.status !== 'ready') return;
   assert.deepEqual(result.payload, payload);
   assert.equal(result.compatibilityTarget, 'codex');
-  assert.deepEqual(result.source, {
-    kind: 'configured-bundle',
-    storage: 'postgresql',
-    isWorkingTree: false,
-  });
+  assert.deepEqual(result.source, { kind: 'configured-bundle' });
   assert.deepEqual(result.resolution, resolution);
   assert.equal(calls.length, 3);
   assert.ok(calls.some((url) => url.endsWith('/versions/version/payload')));
@@ -132,20 +146,6 @@ test('unexpected failures do not serialize raw errors or token-bearing URLs', as
   });
   assert.equal(result.status, 'error');
   assert.ok(!JSON.stringify(result).includes(env.CONSOLE_SERVICE_TOKEN));
-});
-
-test('environment labels cannot classify legacy content as an example', async () => {
-  const result = await readChannel(
-    { ...env, CONSOLE_DATA_SOURCE: 'seeded-example' },
-    fixture().fetcher,
-  );
-  assert.equal(result.status, 'ready');
-  if (result.status === 'ready')
-    assert.deepEqual(result.source, {
-      kind: 'configured-bundle',
-      storage: 'postgresql',
-      isWorkingTree: false,
-    });
 });
 
 test('historical bundles keep their stored example origin and published content', async () => {

@@ -3,10 +3,8 @@
   "compilerOptions": {
     "noEmit": false,
     "declaration": true,
-    "sourceMap": true,
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["packages/*/src/**/*.ts"],
-  "exclude": ["**/tests/**"]
+  "include": ["packages/*/src/**/*.ts"]
 }

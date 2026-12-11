@@ -44,10 +44,14 @@ class SecureServer:
         self.ca_path = self.cert_path
         self.server = ThreadingHTTPServer((bind, 0), handler)
         self.server.daemon_threads = True
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(self.cert_path, self.key_path)
-        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
-        self.base = self.origin = self.url = 'https://'+host+':' + str(self.server.server_port)
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.cert_path, self.key_path)
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        except BaseException:
+            self.server.server_close()
+            raise
+        self.base = 'https://'+host+':' + str(self.server.server_port)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 

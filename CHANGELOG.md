@@ -24,6 +24,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The service answers 400 `invalid_content` for a bundle file, name or other text that holds a NUL character, and for a path or query parameter that does not parse. These were a 503 and a plain-text 400. Adding a membership for a user who has never signed in is now 404 `not_found`, not 503.
+- A learning rollout whose stored bundle version cannot be read fails with the new code `invalid-bundle` and no longer blocks other executor leases. NUL characters in executor-reported model output are stored as U+FFFD.
+- `rejectedDirections` in the optimizer context no longer lists a candidate from a failed or stopped round unless the screener or a guardrail had already ruled it out.
+- Python SDK retries of keyed mutations now wait with jittered exponential backoff, retry HTTP 429 and honour `Retry-After`, as the TypeScript SDK does.
+- Both SDKs accept a cache directory, destination or pull `--config` file on a path through a symlink only root could have created, such as `/tmp` on macOS. Symlinks anyone else could have created are still refused, and a process running as root follows only links held directly in `/`. TypeScript `prepare` results now report the canonical directory.
+- `job()` with `offline` now works when the service is unreachable, in both SDKs, once an earlier job with the same cache directory has found the bundle by that name.
+- Python framework integrations accept a `Job` or `AsyncJob`, and raise `UsageError` for an input they do not recognise. A Python job reports `prepared` once, however often it is staged or handed to an integration.
+- TypeScript `Workspace.role` is typed with the membership roles (`viewer`, `editor`, `admin`, `operator`). `Connection.credentials`, `LearningLoop.optimizerConfigured`, `LearningTask.group` and `LearningRoundSummary.progress`, `reverted`, `confirmedParentScore` and `confirmedAdoptionScore` are required in both SDKs, as in the OpenAPI contract.
+- Console sign-in keeps an in-progress sign-in in a sealed browser cookie instead of server memory, so anonymous requests can no longer exhaust it and it survives a restart. Cancelling at the identity provider shows the **Sign in again** page with a 400.
+- Console server actions return a general message for unexpected failures and write the cause to stderr as a `console_failure` line with the service request ID. They no longer return the SDK's raw error text.
+- A receipt reporter built for another workspace or connection now throws `AcclimateUsageError` from TypeScript `prepare`, `resolveAndCache` and `job()` instead of silently dropping every receipt. Python `prepare`, `resolve_and_cache` and `job()` now raise `UsageError` with field `reporter` the same way, before any request, and also check the workspace when the client has no `connection_id`.
+- `CONSOLE_ALLOW_EDITS` now also covers machine tokens, memberships, invitations and workspace creation and adoption. A read-only console refuses them; accepting an invitation still works.
+- Executor leasing continues when one admission task or task import cannot be queued: that task is set aside with `check-failed`, or the import fails with `Conversion failed`.
+- An expired invitation no longer blocks inviting the same address again, and an expired invitation still waiting to be sent can be resent.
+- The provider address check applies the IPv4 rules to IPv4 addresses embedded in IPv6 (NAT64, 6to4 and IPv4-translated forms).
+- The executor's gateway limits a call's completion to the remaining token budget and refuses a call when too little budget is left.
+- A learning round runs its five proposal calls at once, at most three per workspace. Migration `0031_parallel_proposals.sql` allows this.
+- The native repository starter grades under Node's permission model, holds a lease on each running job, and proves a job directory's ownership from its own records, so `jobs list` shows `running` jobs and cleanup survives an agent that changed its workspace.
+- Published npm packages no longer include source maps. The maps pointed at source files that are not in the packages.
 - Migration `0029_durable_command_requests.sql` drops the unused `legacy_fingerprint` and `legacy_normalized` columns from `durable_commands`.
 - `POST /v1/workspaces/{workspaceId}/bundles` now returns `origin` and `sourceLabel`, as bundle listings and bundle setups already did. The OpenAPI `Bundle` schema and the Python `Bundle` type mark both as required.
 - The error logged when the service loses its singleton database lock now reads "service singleton ownership lost". The exit code is still 75.

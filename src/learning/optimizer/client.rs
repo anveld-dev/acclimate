@@ -393,21 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_tokens_falls_back_to_prompt_plus_completion() {
-        assert_eq!(usage_tokens(&json!({"usage": {"total_tokens": 42}})), 42);
-        assert_eq!(
-            usage_tokens(&json!({"usage": {"prompt_tokens": 11, "completion_tokens": 19}})),
-            30
-        );
-        assert_eq!(usage_tokens(&json!({"usage": {"prompt_tokens": 15}})), 15);
-        assert_eq!(
-            usage_tokens(&json!({"usage": {"prompt_tokens": -1, "completion_tokens": 10}})),
-            0
-        );
-        assert_eq!(usage_tokens(&json!({})), 0);
-    }
-
-    #[test]
     fn parse_retry_after_handles_trimmed_seconds_and_http_dates() {
         let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT")
             .unwrap()

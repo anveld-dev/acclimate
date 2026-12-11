@@ -75,8 +75,31 @@ pub async fn send_json(
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-    )
+    (status, response_json(status, &bytes))
+}
+
+/// Decodes a response body for assertions. An empty success body is `Null`. Any other body must
+/// be JSON, and an error status must carry the error envelope, so a framework's plain-text
+/// rejection fails the test instead of reading as `Null`.
+#[track_caller]
+pub fn response_json(status: axum::http::StatusCode, bytes: &[u8]) -> serde_json::Value {
+    let error = status.is_client_error() || status.is_server_error();
+    if bytes.is_empty() && !error {
+        return serde_json::Value::Null;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        panic!(
+            "{status} response body is not JSON: {:?}",
+            String::from_utf8_lossy(bytes)
+        )
+    };
+    if error {
+        for field in ["code", "message", "requestId"] {
+            assert!(
+                body["error"][field].as_str().is_some_and(|v| !v.is_empty()),
+                "{status} response lacks error.{field}: {body}"
+            );
+        }
+    }
+    body
 }

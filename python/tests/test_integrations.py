@@ -1,3 +1,4 @@
+from types import MappingProxyType
 import asyncio
 import json
 import os
@@ -8,22 +9,26 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-try:
-    from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
-except ImportError:
-    from tests._fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
+from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
 from acclimate import (
+    Acclimate,
     AcclimateClient,
+    AsyncAcclimate,
     AsyncAcclimateClient,
     DeliveryError,
     DeliveryReporter,
+    Job,
     SkillLookup,
+    UsageError,
     extract_bundle_skills,
     render_bundle_prompt,
     system_prompt,
     telemetry_attributes,
 )
+from acclimate import delivery
 from acclimate.integrations import claude, langchain, openai_agents, pydantic_ai
+
+from test_private_dir import _system_symlink_ancestor
 
 
 def _verified_bundle() -> dict:
@@ -132,6 +137,82 @@ class IntegrationsTest(unittest.TestCase):
         bad_skill["payload"]["files"][1]["text"] = "---\nname: wrong\ndescription: oops\n---\nbody"
         with self.assertRaises(DeliveryError):
             claude.prepare(bad_skill)
+
+    def assert_overlay_refused(self, base_dir: Path | str) -> None:
+        with self.assertRaises(DeliveryError) as refused:
+            claude.prepare(_verified_bundle(), base_dir=base_dir)
+        self.assertEqual(refused.exception.code, "invalid_overlay")
+        self.assertIn("symlink", str(refused.exception))
+
+    def test_claude_overlay_base_dir_may_cross_a_system_symlink(self) -> None:
+        # macOS ships /tmp and /var (the parent of tempfile.gettempdir()) as root-owned symlinks.
+        bases = [
+            base for base in dict.fromkeys(("/tmp", tempfile.gettempdir()))
+            if os.path.isdir(base) and _system_symlink_ancestor(base)
+        ]
+        if not bases:
+            self.skipTest("this platform's temporary directories are not behind system symlinks")
+        for base in bases:
+            with self.subTest(base=base):
+                # Not resolved: base_dir is named through the symlink.
+                project = Path(self.enterContext(tempfile.TemporaryDirectory(dir=base)))
+                self.assertNotEqual(project.resolve(), project)
+                (project / ".mcp.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+                with claude.prepare(_verified_bundle(), base_dir=project) as prepared:
+                    self.assertEqual([file["path"] for file in prepared.overlay_files], [".mcp.json"])
+                    self.assertEqual(
+                        Path(prepared.cwd, ".mcp.json").read_text(encoding="utf-8"), '{"mcpServers":{}}'
+                    )
+
+                # Crossing the system symlink relaxes nothing below it.
+                (project / "checkout").mkdir()
+                (project / "checkout" / ".mcp.json").write_text("{}", encoding="utf-8")
+                os.symlink(project / "checkout", project / "linked")
+                self.assert_overlay_refused(project / "linked")
+                os.symlink(project / "checkout" / ".mcp.json", project / "checkout" / ".claude")
+                self.assert_overlay_refused(project / "checkout")
+
+    def test_claude_overlay_base_dir_refuses_a_symlink_this_user_created(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "real" / "project").mkdir(parents=True)
+        (root / "real" / "project" / ".mcp.json").write_text("{}", encoding="utf-8")
+        os.symlink(root / "real", root / "absolute")
+        os.symlink("real", root / "relative")
+        os.symlink("project", root / "real" / "final")
+        refused = [root / "absolute" / "project", root / "relative" / "project", root / "real" / "final"]
+        # Root owns /tmp, but not a link this user drops into it.
+        if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+            dropped = Path("/tmp") / ("acclimate-user-link-" + os.urandom(8).hex())
+            os.symlink(root / "real", dropped)
+            self.addCleanup(os.unlink, dropped)
+            refused.append(dropped / "project")
+        for base_dir in refused:
+            with self.subTest(base_dir=str(base_dir)):
+                self.assert_overlay_refused(base_dir)
+
+    def test_claude_overlay_base_dir_follows_system_symlinks_only(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "real" / "project").mkdir(parents=True)
+        (root / "real" / "project" / ".mcp.json").write_text("{}", encoding="utf-8")
+        (root / "holder").mkdir(mode=0o755)
+        os.symlink("../real", root / "holder" / "link")
+        through = root / "holder" / "link" / "project"
+        # Stand in for root: this user's links, in directories only this user can write, count as system links.
+        with patch.object(delivery, "_SYSTEM_UID", os.geteuid()), patch.object(delivery, "_runs_as_root", lambda: False):
+            with claude.prepare(_verified_bundle(), base_dir=through) as prepared:
+                self.assertEqual([file["path"] for file in prepared.overlay_files], [".mcp.json"])
+            # A link in a directory that others can write could have been planted.
+            for mode in (0o777, 0o1777, 0o775):
+                (root / "holder").chmod(mode)
+                self.assert_overlay_refused(through)
+            (root / "holder").chmod(0o755)
+            # The files to copy are still never symlinks, whoever owns them.
+            os.symlink(".mcp.json", root / "real" / "project" / ".claude")
+            self.assert_overlay_refused(through)
+            # A missing base_dir is reported, not created.
+            with self.assertRaises(FileNotFoundError):
+                claude.prepare(_verified_bundle(), base_dir=root / "holder" / "link" / "missing")
+            self.assertFalse((root / "real" / "missing").exists())
 
     def test_openai_agents_integration(self) -> None:
         verified = _verified_bundle()
@@ -361,6 +442,156 @@ class IntegrationsTest(unittest.TestCase):
                 release_concurrent.assert_called_once_with()
             finally:
                 reporter.close()
+
+    def test_integrations_accept_jobs_with_receipts_and_cleanup(self) -> None:
+        verified = _verified_bundle()
+        raw_payload = canonical_payload_bytes(verified["payload"])
+        digest = payload_sha256(raw_payload)
+        verified["version"]["digest"] = digest
+        verified["resolution"]["version"]["digest"] = digest
+        events: list[dict] = []
+
+        def handle(method: str, raw_path: str, headers: dict[str, str], body: bytes):
+            path = path_only(raw_path)
+            if path.endswith("/receipts") and method == "POST":
+                events.append(json.loads(body))
+                return 200, {}
+            if path.endswith("/bundles"):
+                return 200, {"items": [{"id": "bun-int", "name": "support"}], "nextCursor": None}
+            if path.endswith("/channels/stable"):
+                return 200, verified["resolution"]
+            if path.endswith("/payload"):
+                return 200, raw_payload
+            return 200, verified["version"]
+
+        def stages() -> list[str]:
+            return [event["stage"] for event in events]
+
+        modules = (
+            ("claude", claude),
+            ("langchain", langchain),
+            ("openai_agents", openai_agents),
+            ("pydantic_ai", pydantic_ai),
+        )
+        conn = "a7100000-0000-4000-8000-000000000001"
+        with serve_fake_http(handle) as server, tempfile.TemporaryDirectory() as tmp:
+            options = {
+                "cache_dir": Path(os.path.realpath(tmp)) / "cache",
+                "scope": "app",
+                "connection_id": conn,
+            }
+            sdk = Acclimate(server.url, "ws-1", "tok", **options)
+            async_sdk = AsyncAcclimate(server.url, "ws-1", "tok", **options)
+            reporter = DeliveryReporter(sdk.client, "ws-1", conn)
+            try:
+                # 1. A Job goes straight into every integration and keeps its receipts.
+                for name, mod in modules:
+                    with self.subTest(integration=name, mode="job"):
+                        events.clear()
+                        job = sdk.job("support", reporter=reporter)
+                        with mod.prepare(job) as prepared:
+                            self.assertEqual(prepared.version_id, "ver-int-1")
+                            self.assertEqual(prepared.digest, digest)
+                            started = prepared.report_started()
+                            self.assertIsNotNone(started)
+                            self.assertEqual(started["stage"], "started")
+                            # The job and its prepared version share one start receipt.
+                            self.assertEqual(prepared.report_started(), started)
+                            self.assertEqual(job.report_started(), started)
+                        # Preparing the same job again reports nothing new.
+                        with mod.prepare(job) as again:
+                            self.assertEqual(again.report_started(), started)
+                        self.assertTrue(reporter.wait(2))
+                        self.assertEqual(stages().count("prepared"), 1)
+                        self.assertEqual(stages().count("started"), 1)
+                        self.assertEqual(stages()[-2:], ["prepared", "started"])
+                        self.assertEqual(events[-1]["eventId"], started["eventId"])
+                        # Cleaning up the prepared version leaves the job usable.
+                        with job.prepare() as staged:
+                            self.assertEqual(staged.report_started(), started)
+                        # Staging the job as well reports nothing new.
+                        self.assertTrue(reporter.wait(2))
+                        self.assertEqual(stages().count("prepared"), 1)
+                        self.assertEqual(stages().count("started"), 1)
+
+                # 2. An AsyncJob is wired the same way.
+                async def check_async() -> None:
+                    for name, mod in modules:
+                        with self.subTest(integration=name, mode="async_job"):
+                            events.clear()
+                            job = await async_sdk.job("support", reporter=reporter)
+                            async with mod.prepare(job) as prepared:
+                                started = prepared.report_started()
+                                self.assertIsNotNone(started)
+                                self.assertEqual(job.report_started(), started)
+                            async with mod.prepare(job) as again:
+                                self.assertEqual(again.report_started(), started)
+                            self.assertTrue(reporter.wait(2))
+                            self.assertEqual(stages().count("prepared"), 1)
+                            self.assertEqual(stages().count("started"), 1)
+
+                asyncio.run(check_async())
+
+                # 3. LangChain end to end: the callback handler reports the job's start once.
+                events.clear()
+                job = sdk.job("support", reporter=reporter)
+                with langchain.prepare(job) as prepared:
+                    self.assertEqual(prepared.system_message, ("system", job.system_prompt))
+                    self.assertEqual(prepared.metadata, telemetry_attributes(job))
+                    self.assertIn("acclimate:channel:stable", prepared.tags)
+                    handler = prepared.runnable_config()["callbacks"][0]
+                    self.assertTrue(reporter.wait(2))
+                    self.assertNotIn("started", stages())
+                    handler.on_chain_start()
+                    handler.on_chat_model_start()
+                    handler.on_llm_start()
+                    list_fn, read_fn = prepared.skill_tools()
+                    self.assertEqual(list_fn()[0]["name"], "triage")
+                    self.assertEqual(read_fn("triage", "rubric.md"), "P0 = outage.")
+                self.assertTrue(reporter.wait(2))
+                self.assertEqual(stages(), ["resolved", "verified", "prepared", "started"])
+
+                # 4. A failed prepare leaves the job intact, and a job without a reporter works.
+                quiet = sdk.job("support")
+                for name, mod in modules:
+                    with self.subTest(integration=name, mode="job_failure"):
+                        with self.assertRaises(DeliveryError):
+                            mod.prepare(quiet, approved_memory_paths=["memory/does-not-exist.md"])
+                        with mod.prepare(quiet) as prepared:
+                            self.assertIsNone(prepared.report_started())
+                            self.assertEqual(prepared.version_id, "ver-int-1")
+            finally:
+                reporter.close()
+
+    def test_integrations_keep_a_custom_binding_and_reject_unknown_inputs(self) -> None:
+        # A hand-built Job keeps its binding even though ``job.version`` is a copy.
+        binding = Mock()
+        binding.report_started.return_value = {"eventId": "one-start", "stage": "started"}
+        job = Job(_verified_bundle(), binding=binding)
+        with pydantic_ai.prepare(job) as prepared:
+            binding.report_prepared.assert_called_once_with()
+            binding.report_started.assert_not_called()
+            prepared.instructions()
+            prepared.instructions()
+            self.assertEqual(prepared.report_started()["eventId"], "one-start")
+        with openai_agents.prepare(job) as prepared:
+            prepared.instructions()
+        binding.report_prepared.assert_called_once_with()
+        binding.report_started.assert_called_once_with()
+
+        for name, mod in (
+            ("claude", claude),
+            ("langchain", langchain),
+            ("openai_agents", openai_agents),
+            ("pydantic_ai", pydantic_ai),
+        ):
+            # A mapping that is not a verified version is refused too, before any helper reads it.
+            for bad in (object(), None, "ver-int-1", ["ver-int-1"], Job, {}, {"payload": {}}, MappingProxyType({})):
+                with self.subTest(integration=name, source=bad):
+                    with self.assertRaises(UsageError) as err:
+                        mod.prepare(bad)
+                    self.assertEqual(err.exception.field, "source")
+                    self.assertEqual(err.exception.code, "usage.invalid_argument")
 
 
 if __name__ == "__main__":

@@ -295,7 +295,6 @@ void [claude(bundle).then(claudeSessionOptions), pi(bundle).then(p => createPiRe
           packages: publicMetadata.artifacts,
           starters,
           prerequisites: publicMetadata.prerequisites,
-          capabilities: publicMetadata.capabilities,
           nativePeers: publicMetadata.nativePeers,
           runtime: {
             node: process.version,

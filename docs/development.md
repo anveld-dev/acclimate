@@ -77,11 +77,11 @@ npm run example:codex -- --live "$TASK"
 
 The explicit --live flag authorizes a paid Luna turn using the official Codex SDK and existing app authentication. The app fetches a fresh channel mapping, verifies/caches immutable bytes, prepares native files, then starts a fresh read-only session. Only `gpt-6-luna` and `gpt-5.6-luna` are accepted; the default is `gpt-6-luna`. The service never receives Codex credentials. The example requests cancellation after 110 seconds; an SDK error does not prove external termination. Successful completion cleans the prepared inputs, while unconfirmed execution retains them and reports uncertainty. Use the [native repository starter](../examples/native-repository/README.md) for persistent private job locators and explicit quarantine recovery. No new live-provider termination guarantee is claimed.
 
-The cache uses `ACCLIMATE_CACHE` or `~/.cache/acclimate`. Its root must be private and have no symlink ancestors; choose a canonical path if your machine uses symlinked home or temp directories. `ACCLIMATE_SCOPE` must identify the authenticated application identity consistently; never reuse it across unrelated principals. Refresh does not modify active sessions.
+The cache uses `ACCLIMATE_CACHE` or `~/.cache/acclimate`. Its root must be private. A symlink on the way to it is followed only when root alone could have created it, such as `/tmp` on macOS; any other symlink is refused. `ACCLIMATE_SCOPE` must identify the authenticated application identity consistently; never reuse it across unrelated principals. Refresh does not modify active sessions.
 
 `npm run build:packages` emits JavaScript and type declarations under `dist/`. `npm run build` builds both the packages and web console. To build one tarball, run `npm run build:packages`, create `artifacts/`, and use `npm pack --workspace @anveld/acclimate-sdk --pack-destination artifacts`. Repeat for each plugin you use. Install the SDK and plugin tarballs from the same build in the external application. `npm run pack:verify` builds and retains the tarballs, the Python wheel, SHA256SUMS and a manifest under `artifacts/releases/<version>/` after checking isolated consumers. For another run, choose a new directory with `npm run pack:verify -- --output /new/private/release`. Preparation-only imports work without native peers.
 
-The release workflow attaches the verified SDK, plugin and starter artifacts to a GitHub Release and publishes the container images to GitHub Container Registry. It then requests approval for the npm and PyPI jobs. A registry-only dispatch can retry publication for an existing release tag. See the [maintainer release instructions](releasing.md).
+The release workflow attaches the verified SDK, plugin and starter artifacts to a GitHub Release and publishes the container images to GitHub Container Registry. It then requests approval for the npm and PyPI jobs. A registry-only dispatch can retry publication of an existing GitHub Release from the files attached to it. See the [maintainer release instructions](releasing.md).
 
 The independent package imports are `@anveld/acclimate-sdk` and `@anveld/acclimate-{codex,claude,pi,cursor,ai-sdk,openai-agents,langchain}-plugin`. SDK-dependent helpers use `@anveld/acclimate-claude-plugin/native`, `@anveld/acclimate-pi-plugin/native`, and `@anveld/acclimate-cursor-plugin/native`. Install the optional native SDK used by the application. The checked versions are Claude Agent SDK `0.3.325`, `@earendil-works/pi-coding-agent` `1.5.2`, and `@cursor/sdk` `1.3.1`. See the [framework adapter reference](https://acclimate.anveld.dev/docs/reference/typescript-sdk#framework-adapters) for the in-process SDK versions and examples.
 
@@ -105,6 +105,7 @@ npm run build
 npm run pack:verify
 npm run test:native-starter   # after npm run build:packages
 npm run test:local
+npm run test:scripts            # every scripts/**/test_*.py unit test; needs behave and the Docker CLI
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 python3 scripts/check-python-package.py
 cargo fmt --all --check

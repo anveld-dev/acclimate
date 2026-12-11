@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import {
-  freezePending,
   freezePendingExact,
   loadPending,
   forgetPending,
@@ -141,18 +140,21 @@ test('changed exact bytes cannot adopt an existing receipt', async () => {
 
 test('forgetting and expiry preserve uncertainty while account changes cannot reuse text', () => {
   const storage = new MemoryStorage();
-  freezePending(storage, scope, path, body, key);
+  freezePendingExact(storage, scope, path, JSON.stringify(body), key);
   assert.equal(loadPending(storage, { ...scope, actorScope: 'other-account' }), null);
   const forgotten = forgetPending(storage, scope)!;
   assert.equal(forgotten.body, undefined);
   assert.equal(forgotten.key, key);
-  assert.throws(() => freezePending(storage, scope, path, body, key), /Resolve/);
+  assert.throws(
+    () => freezePendingExact(storage, scope, path, JSON.stringify(body), key),
+    /Resolve/,
+  );
   resolvePending(storage, scope);
-  freezePending(storage, scope, path, body, key);
+  freezePendingExact(storage, scope, path, JSON.stringify(body), key);
   clearPendingOperations(storage, false);
   assert.equal(loadPending(storage, scope)?.body, undefined);
   resolvePending(storage, scope);
-  freezePending(storage, scope, path, body, key);
+  freezePendingExact(storage, scope, path, JSON.stringify(body), key);
   const slot = storage.key(0)!;
   const expired = JSON.parse(storage.getItem(slot)!);
   expired.createdAt = Date.now() - 25 * 3600000;
@@ -168,7 +170,10 @@ test('storage quota failures prevent submission and retain a metadata-only recov
     if (++writes === 2) throw Error('quota');
     original(k, v);
   };
-  assert.throws(() => freezePending(storage, scope, path, body, key), /quota/);
+  assert.throws(
+    () => freezePendingExact(storage, scope, path, JSON.stringify(body), key),
+    /quota/,
+  );
   assert.equal(loadPending(storage, scope)?.key, key);
   assert.equal(loadPending(storage, scope)?.body, undefined);
 });

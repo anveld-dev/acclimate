@@ -1,6 +1,8 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { DeliveryError } from './errors.js';
+import { ensurePrivateDirectory } from './private-fs.js';
 
 /** A failure the `acclimate` command reports with a stable `code`. */
 export class CliError extends Error {
@@ -19,12 +21,31 @@ const permissions = () =>
   });
 const schema = () => new CliError('config.schema', 'The pull config is not valid.', { field: '--config' });
 
+/**
+ * Read a file only its owner can read, in a directory only the current user can access.
+ *
+ * A symlink on the way to the directory is refused unless only root could have created it, as
+ * with `/tmp` on macOS: `ensurePrivateDirectory` applies the rule of the cache directory. The file
+ * itself is never a symlink.
+ */
 async function readPrivateText(filename: string, limit: number) {
   const file = path.resolve(filename);
-  const parent = await lstat(path.dirname(file));
-  if (file !== (await realpath(file)) || parent.mode & 0o077 || parent.uid !== process.getuid?.())
+  const real = await realpath(file);
+  // Reading a config creates nothing: a directory that has gone missing fails as unreadable.
+  const directory = await ensurePrivateDirectory(path.dirname(file), 'unsafe_destination', {
+    create: false,
+  }).catch((error: unknown) => {
+    throw error instanceof DeliveryError ? permissions() : error;
+  });
+  // `directory` is canonical, so the file's own name is the only part that could still be a link.
+  const canonical = path.join(directory, path.basename(file));
+  const parent = await lstat(directory);
+  if (real !== canonical || parent.mode & 0o077 || parent.uid !== process.getuid?.())
     throw permissions();
-  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await open(
+    canonical,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.mode & 0o077 || stat.uid !== parent.uid || stat.size > limit)

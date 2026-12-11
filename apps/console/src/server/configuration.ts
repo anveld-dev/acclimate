@@ -6,14 +6,25 @@ export type ConsoleConfiguration = {
   serviceUrl: string;
   publicApiUrl: string;
 };
+/** Names the setting at fault in `code`; never carries its value. */
+export class ConsoleConfigurationError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ConsoleConfigurationError';
+  }
+}
 function address(env: ConsoleEnvironment, name: string, https: boolean, originOnly = false) {
   const raw = env[name];
-  if (!raw?.trim()) throw new Error(`Missing required console configuration: ${name}.`);
+  if (!raw?.trim())
+    throw new ConsoleConfigurationError(name, `Missing required console configuration: ${name}.`);
   let value: URL;
   try {
     value = new URL(raw);
   } catch {
-    throw new Error(`Invalid console configuration: ${name}.`);
+    throw new ConsoleConfigurationError(name, `Invalid console configuration: ${name}.`);
   }
   if (
     !value.host ||
@@ -26,13 +37,14 @@ function address(env: ConsoleEnvironment, name: string, https: boolean, originOn
     (originOnly && value.origin !== raw) ||
     (!originOnly && value.pathname !== '/' && name !== 'CONSOLE_OIDC_ISSUER')
   )
-    throw new Error(`Invalid console configuration: ${name}.`);
+    throw new ConsoleConfigurationError(name, `Invalid console configuration: ${name}.`);
   return name === 'CONSOLE_OIDC_ISSUER' ? raw : raw.replace(/\/$/, '');
 }
 export function rejectObsoleteConsoleModes(env: ConsoleEnvironment) {
   for (const name of ['CONSOLE_MODE', 'ACCLIMATE_MODE']) {
     if (env[name] !== undefined)
-      throw new Error(
+      throw new ConsoleConfigurationError(
+        name,
         `${name} is obsolete. Remove mode configuration and configure production OIDC identity.`,
       );
   }
@@ -50,10 +62,16 @@ export function assertConsoleConfiguration(env: ConsoleEnvironment): ConsoleConf
     'CONSOLE_SERVICE_TOKEN',
   ]) {
     if (!env[name]?.trim() || /[\r\n]/.test(env[name]!))
-      throw new Error(`Missing or invalid required console configuration: ${name}.`);
+      throw new ConsoleConfigurationError(
+        name,
+        `Missing or invalid required console configuration: ${name}.`,
+      );
   }
   if (env.CONSOLE_LOGIN_TOKEN === env.CONSOLE_SERVICE_TOKEN)
-    throw new Error('Console login and service credentials must be distinct.');
+    throw new ConsoleConfigurationError(
+      'CONSOLE_LOGIN_TOKEN',
+      'Console login and service credentials must be distinct.',
+    );
   return { origin, issuer, serviceUrl, publicApiUrl };
 }
 /** Trust only the configured public Host; Forwarded and X-Forwarded-* are ignored. */

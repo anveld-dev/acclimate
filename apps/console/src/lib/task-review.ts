@@ -1,5 +1,5 @@
 import type { LearningImportSummary, LearningTaskConfirmation } from '@anveld/acclimate-sdk';
-import { describeLearning, type TaskCard } from './central-learning';
+import type { TaskCard } from './central-learning';
 
 export type TaskReviewCommand =
   | { action: 'confirm'; taskIds: string[] }
@@ -99,6 +99,8 @@ const trialErrors: Record<string, string> = {
     'The executor could not start a sandbox. Ask the operator to check the executor host, then try again.',
   executor:
     'The executor stopped before finishing. Ask the operator to check the executor, then try again.',
+  'invalid-bundle':
+    'The stored bundle version could not be read. Release a new version of the bundle, then try again.',
   cancelled:
     'The trial was cancelled because the provider settings or the executor changed. Try again.',
 };
@@ -109,11 +111,3 @@ export function describeTrialError(code?: string | null) {
 
 export const scoreText = (score?: number) =>
   typeof score === 'number' ? 'Score ' + (Math.round(score * 1000) / 1000).toFixed(3) : '';
-
-export function describeImportReason(reason: string) {
-  return describeLearning(reason);
-}
-
-export function describeAdmissionReason(reason: string) {
-  return describeLearning(reason);
-}

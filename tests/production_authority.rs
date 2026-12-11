@@ -25,11 +25,17 @@ async fn call(
     if let Some(session) = session {
         request = request.header("x-acclimate-session", session);
     }
-    // Supplied trusted headers must have no effect.
+    // Identity comes only from the verified session or bearer token. These headers
+    // carried it between middleware and handlers in earlier releases, so every
+    // request here claims one and none of the expected outcomes may change.
     request = request
         .header("x-acclimate-trusted-user", Uuid::new_v4().to_string())
         .header("x-acclimate-trusted-session", Uuid::new_v4().to_string())
-        .header("x-acclimate-trusted-role", "admin");
+        .header("x-acclimate-trusted-role", "admin")
+        .header(
+            "x-acclimate-trusted-machine",
+            r#"{"id":"00000000-0000-0000-0000-000000000000","project_id":"a","principal_id":"machine:spoof","rights":["read","write","promote"]}"#,
+        );
     let response = app
         .clone()
         .oneshot(request.body(Body::from(body.to_string())).unwrap())
@@ -37,7 +43,7 @@ async fn call(
         .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    (status, common::response_json(status, &body))
 }
 fn state(db: sqlx::PgPool, project: String) -> AppState {
     let grants = vec![Grant {

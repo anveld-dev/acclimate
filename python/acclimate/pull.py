@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from .errors import AcclimateError, ApiError
 from ._jobs import _bundle_ids_named
 from .client import AcclimateClient, _default_cache_dir, _token_scope
-from .delivery import resolve_and_cache
+from .delivery import DeliveryError, _NotADirectory, _private_dir, resolve_and_cache
 
 USAGE = "pull --bundle <name or id> --out <file> [--channel <name>] [--config <file>]"
 _UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -183,27 +183,36 @@ def pull_payload(
 
 
 def _private_text(filename: str, limit: int) -> str:
-    path = Path(filename).absolute()
+    """Read a file only its owner can read, in a directory only the current user can access.
+
+    A symlink on the way to the directory is refused unless only root could have created it,
+    as with ``/tmp`` on macOS: ``_private_dir`` applies the rule of the cache directory. The
+    file itself is never a symlink. Nothing is created.
+    """
+    unreadable = PullError("config.unreadable", f"Cannot read {filename}.", field="--config")
+    directory, name = os.path.split(os.path.abspath(filename))
     try:
-        parent = path.parent.lstat()
-        resolved = path.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError):
-        raise PullError("config.unreadable", f"Cannot read {filename}.", field="--config") from None
-    if (
-        not stat.S_ISDIR(parent.st_mode)
-        or resolved != path
-        or parent.st_mode & 0o077
-        or parent.st_uid != os.geteuid()
-    ):
-        raise _permissions()
+        parent_fd = _private_dir(directory, create=False)
+    except (FileNotFoundError, _NotADirectory):
+        raise unreadable from None
+    except DeliveryError as error:
+        if error.code == "unsupported_platform":
+            raise
+        raise _permissions() from None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-    except FileNotFoundError:
-        raise PullError("config.unreadable", f"Cannot read {filename}.", field="--config") from None
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise _permissions() from None
-        raise
+        parent = os.fstat(parent_fd)
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd
+            )
+        except FileNotFoundError:
+            raise unreadable from None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise _permissions() from None
+            raise
+    finally:
+        os.close(parent_fd)
     fd_owned = True
     try:
         with os.fdopen(fd, "rb") as stream:

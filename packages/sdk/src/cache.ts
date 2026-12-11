@@ -9,7 +9,7 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { AcclimateClient } from './client.js';
 import { ensurePrivateDirectory } from './private-fs.js';
 import type {
@@ -28,7 +28,10 @@ export interface CachePolicy {
   cacheDir: string;
   offline?: OfflinePolicy;
   maxCacheBytes?: number;
-  /** Optional app reporting; observer errors never affect delivery. */
+  /**
+   * Optional app reporting. A reporter whose scope does not match the delivery is
+   * refused with `AcclimateUsageError`; other observer errors never affect delivery.
+   */
   reporter?: DeliveryObserver;
 }
 const MAX_PAYLOAD = 1024 * 1024;
@@ -103,6 +106,14 @@ function isTransportFailure(error: unknown): boolean {
           (error.name === 'AbortError' || error.name === 'TimeoutError'));
 }
 
+/**
+ * An outage as a bundle-name lookup sees it: no answer arrived, or a proxy answered for a stopped
+ * service. A `TypeError` here is a malformed listing, which is an answer, so it does not count.
+ */
+export function isOutage(error: unknown): boolean {
+  return !(error instanceof TypeError) && isTransportFailure(error);
+}
+
 export async function resolveAndCache(
   client: AcclimateClient,
   selection: Selection,
@@ -133,10 +144,18 @@ export async function resolveAndCache(
     );
   if (typeof policy.cacheDir !== 'string' || !policy.cacheDir)
     throw new AcclimateUsageError('cacheDir is required', 'cacheDir');
-  await ensurePrivateDirectory(policy.cacheDir, 'unsafe_cache');
+  // A reporter for another scope would drop every receipt silently: a caller bug, so it throws.
+  policy.reporter?.checkDeliveryScope?.({
+    workspaceId: selection.workspaceId,
+    bundleId: selection.bundleId,
+    ...(client.connectionId ? { connectionId: client.connectionId } : {}),
+  });
+  // The canonical path: every entry below is read and written without crossing a symlink.
+  const cacheRoot = await ensurePrivateDirectory(policy.cacheDir, 'unsafe_cache');
+  let mapDir: string | undefined;
   if ('channel' in selection) {
-    const mapDir = join(
-      resolve(policy.cacheDir),
+    mapDir = join(
+      cacheRoot,
       keyFor(client, [
         selection.workspaceId,
         selection.bundleId,
@@ -202,7 +221,7 @@ export async function resolveAndCache(
       if (!permitted || !isTransportFailure(error)) throw error;
       const index = await loadEntry(
         join(
-          resolve(policy.cacheDir),
+          cacheRoot,
           keyFor(client, [
             selection.workspaceId,
             selection.bundleId,
@@ -225,7 +244,7 @@ export async function resolveAndCache(
       'Version metadata ID does not match requested version',
     );
   const entryDir = join(
-    resolve(policy.cacheDir),
+    cacheRoot,
     keyFor(client, [selection.workspaceId, selection.bundleId, version.id, version.digest]),
   );
   let downloaded = false;
@@ -257,15 +276,16 @@ export async function resolveAndCache(
       cachedAt: now,
     });
   }
-  if (!pinnedOffline)
-    await saveEntry(
-      join(
-        resolve(policy.cacheDir),
-        keyFor(client, [selection.workspaceId, selection.bundleId, 'version', version.id]),
-      ),
-      { version, cachedAt: now },
-    );
-  await evict(resolve(policy.cacheDir), policy.maxCacheBytes ?? 20 * 1024 * 1024, entryDir);
+  const indexDir = join(
+    cacheRoot,
+    keyFor(client, [selection.workspaceId, selection.bundleId, 'version', version.id]),
+  );
+  if (!pinnedOffline) await saveEntry(indexDir, { version, cachedAt: now });
+  // A later pinned offline read needs the payload and its version index, and the next channel
+  // read revalidates against the mapping, so eviction leaves this read's own entries in place.
+  const keep = new Set([entryDir, indexDir]);
+  if (mapDir) keep.add(mapDir);
+  await evict(cacheRoot, policy.maxCacheBytes ?? 20 * 1024 * 1024, keep);
   deepFreeze(version);
   deepFreeze(payload);
   if (resolution) deepFreeze(resolution);
@@ -298,6 +318,43 @@ export async function resolveAndCache(
   }
   return verified;
 }
+
+const bundleNameKey = (client: AcclimateClient, workspaceId: string, name: string) =>
+  keyFor(client, [workspaceId, 'bundle-name', name]);
+
+/**
+ * Record which bundle a name resolved to, beside the versions cached for it, so a pinned offline
+ * job can find its bundle without the service. Call it only with an ID the service returned for
+ * this name: just now, or as this same record read back during an outage.
+ */
+export async function rememberBundleName(
+  client: AcclimateClient,
+  cacheDir: string,
+  workspaceId: string,
+  name: string,
+  bundleId: string,
+): Promise<void> {
+  const root = await ensurePrivateDirectory(cacheDir, 'unsafe_cache');
+  await saveEntry(join(root, bundleNameKey(client, workspaceId, name)), {
+    name,
+    bundleId,
+    cachedAt: Date.now(),
+  });
+}
+
+/** The bundle ID last recorded for this name by `rememberBundleName`, if the cache still has it. */
+export async function recallBundleName(
+  client: AcclimateClient,
+  cacheDir: string,
+  workspaceId: string,
+  name: string,
+): Promise<string | undefined> {
+  const root = await ensurePrivateDirectory(cacheDir, 'unsafe_cache');
+  const entry = await loadEntry(join(root, bundleNameKey(client, workspaceId, name)));
+  return entry?.name === name && typeof entry.bundleId === 'string' && entry.bundleId
+    ? entry.bundleId
+    : undefined;
+}
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -320,7 +377,7 @@ async function saveEntry(dir: string, value: unknown): Promise<void> {
     throw e;
   }
 }
-async function evict(root: string, max: number, keep: string): Promise<void> {
+async function evict(root: string, max: number, keep: ReadonlySet<string>): Promise<void> {
   const entries = await readdir(root, { withFileTypes: true });
   const items: Array<{ path: string; size: number; time: number }> = [];
   let total = 0;
@@ -336,7 +393,7 @@ async function evict(root: string, max: number, keep: string): Promise<void> {
   items.sort((a, b) => a.time - b.time);
   for (const i of items) {
     if (total <= max) break;
-    if (i.path === keep) continue;
+    if (keep.has(i.path)) continue;
     await rm(i.path, { recursive: true, force: true });
     total -= i.size;
   }

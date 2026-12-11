@@ -3,80 +3,48 @@
 import argparse
 import json
 import os
-import secrets
 import shlex
 import shutil
 import ssl
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from scripts.local.bootstrap import (
-    ADMIN,
     ADOPTION_REASON,
-    API,
-    CA_BUNDLE_CANDIDATES,
-    CLIENT,
-    CONSOLE,
-    EXAMPLE_BUNDLE,
     EXAMPLE_CHANNEL,
-    EXAMPLE_PAYLOAD,
-    ISSUER,
-    KEYCLOAK,
     OPERATOR,
-    PRINCIPAL,
     PROJECT,
-    api,
     bootstrap_workspace,
     keycloak_operator,
     probe,
-    seed_example,
-    shell_value,
-    system_ca_bundle,
     write_application,
-    write_client_files as _bootstrap_write_client_files,
+    write_client_files,
     write_infrastructure,
 )
 from scripts.local.ports import (
-    AUTO_ATTEMPTS,
-    AUTO_PORTS,
     DEFAULT,
-    DEFAULT_MAIL_PORT,
-    DEFAULT_PORT,
-    Endpoints,
     current_endpoints,
-    derived_port,
-    port_free,
     save_endpoints,
     saved_endpoints,
     select_endpoints,
 )
 from scripts.local.provider import (
-    CONTAINER_HOST,
-    DERIVED_SETTINGS,
-    LEARNING_SETTINGS,
-    PROVIDER_SETTINGS,
-    PROVIDER_VERIFY_SECONDS,
-    Provider,
     SERVICE_BINARY,
-    apply_provider as _provider_apply_provider,
+    apply_provider,
     learning_settings,
-    mail_settings,
     provider_settings,
     save_provider,
     saved_provider,
 )
 from scripts.local.state import (
     ROOT,
-    SECRET_NAMES,
     credentials,
     directory,
     existing_file,
     locked_state,
     project_suffix,
-    write_env,
     write_file,
 )
 
@@ -85,102 +53,6 @@ RELEASE_IMAGES = dict(service='ghcr.io/anveld-dev/acclimate-service',
                       executor='ghcr.io/anveld-dev/acclimate-executor',
                       runner='ghcr.io/anveld-dev/acclimate-runner')
 EXECUTOR_START_SECONDS = 90
-
-__all__ = [
-    'ADMIN',
-    'ADOPTION_REASON',
-    'API',
-    'AUTO_ATTEMPTS',
-    'AUTO_PORTS',
-    'CA_BUNDLE_CANDIDATES',
-    'CLIENT',
-    'CONSOLE',
-    'CONTAINER_HOST',
-    'DEFAULT',
-    'DEFAULT_MAIL_PORT',
-    'DEFAULT_PORT',
-    'DERIVED_SETTINGS',
-    'EXAMPLE_BUNDLE',
-    'EXAMPLE_CHANNEL',
-    'EXAMPLE_PAYLOAD',
-    'EXECUTOR_START_SECONDS',
-    'Endpoints',
-    'HTTPError',
-    'ISSUER',
-    'KEYCLOAK',
-    'LEARNING_SETTINGS',
-    'OPERATOR',
-    'PRINCIPAL',
-    'PROJECT',
-    'PROVIDER_SETTINGS',
-    'PROVIDER_VERIFY_SECONDS',
-    'Provider',
-    'RELEASE_IMAGES',
-    'ROOT',
-    'SECRET_NAMES',
-    'SERVICE_BINARY',
-    'api',
-    'apply_provider',
-    'bootstrap_workspace',
-    'choose_source',
-    'compose',
-    'compose_command',
-    'credentials',
-    'current_endpoints',
-    'derived_port',
-    'directory',
-    'docker_running',
-    'down',
-    'executor_status',
-    'existing_file',
-    'image_environment',
-    'keycloak_operator',
-    'learning_settings',
-    'locked_state',
-    'mail_settings',
-    'main',
-    'port_free',
-    'prepare_images',
-    'probe',
-    'project_suffix',
-    'provider_settings',
-    'release_version',
-    'reset',
-    'save_endpoints',
-    'save_provider',
-    'saved_endpoints',
-    'saved_provider',
-    'saved_source',
-    'secrets',
-    'seed_example',
-    'select_endpoints',
-    'shell_value',
-    'stack_running',
-    'start_executor',
-    'subprocess',
-    'system_ca_bundle',
-    'time',
-    'up',
-    'write_application',
-    'write_client_files',
-    'write_env',
-    'write_file',
-    'write_infrastructure',
-]
-
-
-def apply_provider(root, state, ports, source, opener, token, provider):
-    """Give local-demo the model provider, then report what the executor's check found."""
-    return _provider_apply_provider(
-        root, state, ports, source, opener, token, provider, compose=compose,
-    )
-
-
-def write_client_files(state, ports, certificate, bundle, provider=None):
-    """Write a merged CA bundle and ready-to-source client variables."""
-    return _bootstrap_write_client_files(
-        state, ports, certificate, bundle, provider, ca_bundle=system_ca_bundle,
-    )
 
 
 def release_version(root):
@@ -406,7 +278,8 @@ def up(root, state, requested_source=None):
             write_file(state / 'workspace.json', (json.dumps(workspace) + '\n').encode())
     provider_status = None
     if provider is not None:
-        provider_status = apply_provider(root, state, ports, source, opener, values['runtime'], provider)
+        provider_status = apply_provider(root, state, ports, source, opener, values['runtime'], provider,
+                                         compose=compose)
     env, ca_source = write_client_files(state, ports, certificate, workspace.get('bundle'), provider)
     _print_summary(
         state, ports, ca, ca_source, learning, provider, provider_status,

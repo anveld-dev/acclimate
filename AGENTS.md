@@ -10,7 +10,7 @@ Run `npm run lint` from the repository root before handing off a change. Use a f
 | `npm run lint:python` | Python syntax, undefined names, duplicate definitions and common control-flow bugs |
 | `npm run lint:workflows` | GitHub Actions workflows and repository shell scripts |
 | `npm run lint:format` | JSON configuration, workspace manifests and workflow formatting |
-| `npm run lint:docs` | Built documentation links and generated source freshness |
+| `npm run lint:docs` | Relative links and heading anchors in the repository's Markdown, and the docs app's MDX frontmatter, navigation, links and assets |
 | `npm run lint:rust` | Rust formatting and Clippy across all targets |
 
 Run `npm run typecheck` and the relevant behavior tests for your change. See [development checks](docs/development.md#checks) for the integration suites.
@@ -18,7 +18,6 @@ Run `npm run typecheck` and the relevant behavior tests for your change. See [de
 - Await or return promises that affect request completion, storage, or cleanup. When starting intentional background work, handle rejection where the work starts.
 - Use public `@anveld` entries in the console and installable starters. Keep optional provider SDKs behind the plugin's native entry and use the installed-consumer checks when changing package exports.
 - Review React hook dependency warnings in the files you change. Existing warnings are advisory because those effects control request and recovery lifecycles.
-- Regenerate checked-in site exports when the docs check reports drift. Run `python3 scripts/build_docs.py` with the dependencies in `scripts/docs-requirements.txt` installed.
 
 ## Rust worktrees
 

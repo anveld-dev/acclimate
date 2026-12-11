@@ -242,7 +242,7 @@ async fn monitor(
             if regression(&p, &a).0 {
                 let restored = restore(tx, row, round.id, "service:learning-loop", None, true)
                     .await
-                    .map_err(|e| invariant(e.2))?;
+                    .map_err(|e| invariant(e.detail()))?;
                 alert["reverted"] = json!(restored);
                 sqlx::query("UPDATE learning_rounds SET reverted=$2 WHERE id=$1")
                     .bind(round.id)

@@ -1,21 +1,12 @@
 import { releaseRevision } from '../navigation';
 import { consoleClient } from './console-client';
 import { requireSession } from './selection';
+import { reportFailure } from './failure-log';
 import { DeliveryError, verifyPayloadBytes } from '@anveld/acclimate-sdk';
 import type { BundlePayload, ReleasePage, VersionMetadata } from '@anveld/acclimate-sdk';
 
 type Env = Record<string, string | undefined>;
 type Failure = { ok: false; message: string };
-
-function configuredClient(env: Env, fetcher: typeof fetch) {
-  if (
-    !env.CONSOLE_SERVICE_TOKEN?.trim() ||
-    !env.CONSOLE_WORKSPACE?.trim() ||
-    !env.CONSOLE_BUNDLE?.trim()
-  )
-    throw new Error('Missing configuration');
-  return consoleClient(env, fetcher);
-}
 
 export async function readVersion(
   env: Env,
@@ -31,13 +22,14 @@ export async function readVersion(
     return { ok: false, message: 'Choose a version to inspect.' };
   try {
     requireSession(env);
-    const client = configuredClient(env, fetcher);
+    const client = consoleClient(env, fetcher);
     const id = (input as { versionId: string }).versionId;
     const version = await client.getVersion(env.CONSOLE_WORKSPACE!, env.CONSOLE_BUNDLE!, id);
     const bytes = await client.getPayload(env.CONSOLE_WORKSPACE!, env.CONSOLE_BUNDLE!, id);
     const payload = verifyPayloadBytes(bytes, version.digest);
     return { ok: true, version, payload };
   } catch (error) {
+    reportFailure(error, 'release.version');
     if (error instanceof DeliveryError && error.code === 'digest_mismatch')
       return { ok: false, message: 'Content verification failed. No files were displayed.' };
     return { ok: false, message: 'Could not read this version. Check the connection and retry.' };
@@ -57,7 +49,7 @@ export async function readHistory(
     return { ok: false, message: 'Invalid history cursor.' };
   try {
     requireSession(env);
-    const client = configuredClient(env, fetcher);
+    const client = consoleClient(env, fetcher);
     const page = await client.listReleases(
       env.CONSOLE_WORKSPACE!,
       env.CONSOLE_BUNDLE!,
@@ -65,7 +57,8 @@ export async function readHistory(
       { limit: 20, beforeRevision: cursor },
     );
     return { ok: true, page };
-  } catch {
+  } catch (error) {
+    reportFailure(error, 'release.history');
     return {
       ok: false,
       message: 'Could not read release history. Check the connection and retry.',

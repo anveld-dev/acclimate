@@ -1,9 +1,10 @@
 //! Email addresses select invitation recipients; issuer + subject still identify accounts.
+use crate::extract::Path;
 use crate::{ApiResult, AppState, auth, db, err, workspaces::audit};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post},
 };
@@ -102,6 +103,14 @@ async fn create(
             "That email already belongs to a workspace member",
         ));
     }
+    // An expired invitation can no longer be accepted. Close it, so the address can be invited
+    // again and the old row counts neither as a duplicate nor toward the limit.
+    sqlx::query("UPDATE workspace_invitations SET status='revoked' WHERE project_id=$1 AND email=$2 AND status='pending' AND expires_at<=now()")
+        .bind(&project)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     if let Some(row) = sqlx::query(
         "SELECT * FROM workspace_invitations WHERE project_id=$1 AND email=$2 AND status='pending'",
     )
@@ -121,7 +130,7 @@ async fn create(
         return Ok(Json(item(&row))); // A repeated request never queues duplicate mail.
     }
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM workspace_invitations WHERE project_id=$1 AND status='pending'",
+        "SELECT count(*) FROM workspace_invitations WHERE project_id=$1 AND status='pending' AND expires_at>now()",
     )
     .bind(&project)
     .fetch_one(&mut *tx)
@@ -170,7 +179,7 @@ async fn resend(
     if s.access.mail.is_none() {
         return Err(unavailable());
     }
-    let row=sqlx::query("UPDATE workspace_invitations SET delivery_status='queued',attempts=0,next_attempt_at=now(),expires_at=now()+interval '7 days' WHERE project_id=$1 AND id=$2 AND status='pending' AND delivery_status IN ('sent','failed') AND next_attempt_at<=now() RETURNING *").bind(&project).bind(crate::path(&invite)?).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(|| err(StatusCode::CONFLICT,"resend_unavailable","Wait a minute before resending, and check the invitation is still pending"))?;
+    let row=sqlx::query("UPDATE workspace_invitations SET delivery_status='queued',attempts=0,next_attempt_at=now(),expires_at=now()+interval '7 days' WHERE project_id=$1 AND id=$2 AND status='pending' AND (delivery_status IN ('sent','failed') OR (delivery_status='queued' AND expires_at<=now())) AND next_attempt_at<=now() RETURNING *").bind(&project).bind(crate::path(&invite)?).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(|| err(StatusCode::CONFLICT,"resend_unavailable","Wait a minute before resending, and check the invitation is still pending"))?;
     audit(
         &mut tx,
         &project,

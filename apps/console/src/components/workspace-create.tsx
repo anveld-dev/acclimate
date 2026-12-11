@@ -1,5 +1,5 @@
 import { useId, useState } from 'react';
-import { ArrowRight, CheckCircle2, KeyRound } from 'lucide-react';
+import { ArrowRight, CheckCircle2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -19,15 +19,18 @@ function workspaceId(name: string) {
     .slice(0, 128);
 }
 
+/** Whether to offer New workspace: an operator on a console that allows edits. */
+export function offersWorkspaceCreation(access: AccessState | undefined): boolean {
+  return Boolean(access?.ok && access.canCreateWorkspace && access.editsEnabled);
+}
+
 export function WorkspaceCreate({
   access,
   onCreated,
-  showHeading = true,
   onPendingChange,
 }: {
   access: AccessState;
   onCreated?: (workspaceId: string) => void;
-  showHeading?: boolean;
   onPendingChange?: (pending: boolean) => void;
 }) {
   const fieldId = useId();
@@ -41,26 +44,19 @@ export function WorkspaceCreate({
   if (!access.canCreateWorkspace) {
     if (access.projects.length) return null;
     return (
-      <section className={showHeading ? 'workspace-panel space-y-5 p-6 sm:p-8' : undefined}>
-        {showHeading && (
-          <div className="flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
-            <KeyRound aria-hidden="true" className="size-5" />
-          </div>
-        )}
-        {showHeading && (
-          <div className="space-y-2">
-            <h2 className="text-lg font-semibold">You don't have a workspace yet</h2>
-            <p className="text-sm text-muted-foreground">
-              Ask a workspace administrator to invite your sign-in email.
-            </p>
-          </div>
-        )}
+      <section>
         <p className="text-sm text-muted-foreground">
           Open the invitation email and choose Join workspace after verifying your email.
         </p>
       </section>
     );
   }
+  if (!access.editsEnabled)
+    return (
+      <p className="text-sm text-muted-foreground">
+        Workspace creation is disabled for this console.
+      </p>
+    );
   async function create() {
     if (pending || created) return;
     if (id === '.' || id === '..') {
@@ -91,15 +87,7 @@ export function WorkspaceCreate({
   }
   return (
     <div className="space-y-5">
-      <section className={showHeading ? 'workspace-panel space-y-6 p-6 sm:p-8' : 'space-y-6'}>
-        {showHeading && (
-          <div className="space-y-2">
-            <h2 className="text-lg font-semibold">Create a workspace</h2>
-            <p className="text-sm text-muted-foreground">
-              A shared home for your bundles and team. You'll be its administrator.
-            </p>
-          </div>
-        )}
+      <section className="space-y-6">
         {created ? (
           <div className="space-y-4" role="status">
             <p className="flex items-center gap-2 font-medium">
@@ -114,7 +102,7 @@ export function WorkspaceCreate({
           </div>
         ) : (
           <form
-            className="workspace-create-form grid gap-5"
+            className="grid gap-5"
             aria-busy={pending}
             onSubmit={(event) => {
               event.preventDefault();

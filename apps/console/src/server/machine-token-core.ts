@@ -1,4 +1,11 @@
-import { accessDenied, AccessServiceError, accessTransport } from './access-core';
+import {
+  accessDenied,
+  AccessServiceError,
+  accessTransport,
+  EDITS_DISABLED,
+  editsEnabled,
+  reportAccessFailure,
+} from './access-core';
 import type { Environment } from './selection';
 import { MACHINE_TOKEN_RIGHTS, type MachineTokenRight } from '../lib/machine-token-rights';
 import { isUuid, isWorkspaceId } from '../lib/identifiers';
@@ -64,6 +71,8 @@ export async function machineTokenCommand(
   if (!input || !['list', 'issue', 'rotate', 'revoke'].includes(input.kind))
     return { ok: false, message: 'Invalid token action.' };
   if (!isWorkspaceId(input.workspaceId)) return { ok: false, message: 'Invalid workspace.' };
+  // A machine token can carry write and promote rights, so issuing one is a console write.
+  if (input.kind !== 'list' && !editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   if ('id' in input && !isUuid(input.id)) return { ok: false, message: 'Invalid token.' };
   if (
     input.kind === 'issue' &&
@@ -115,6 +124,7 @@ export async function machineTokenCommand(
       error.message
     )
       return { ok: false, message: error.message };
+    reportAccessFailure(error, `machine-token.${input.kind}`);
     const denied = accessDenied(error);
     return {
       ok: false,

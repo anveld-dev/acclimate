@@ -26,7 +26,6 @@ import {
   type SetupScope,
 } from './sdk-setup-snippets';
 
-export { UseInAnApp } from './use-in-an-app';
 
 /** A visible step marker; the accessible heading still reads "1. Install the SDK". */
 function StepNumber({ value }: { value: number }) {

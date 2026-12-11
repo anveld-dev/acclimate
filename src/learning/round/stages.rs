@@ -39,7 +39,11 @@ pub(super) async fn scoring_incumbent(
         }
         "scored" => {
             let pins = Pins::load(tx, round.id).await?;
-            optimizer::enqueue(tx, &pins, OptimizerKind::Propose, 1).await?;
+            // The samples share one input and none reads another's output, so all of them are
+            // queued together. The first renders the input and pins its digests for the rest.
+            for sample in 1..=CANDIDATES_PER_ROUND {
+                optimizer::enqueue(tx, &pins, OptimizerKind::Propose, sample).await?;
+            }
             sqlx::query(
                 "UPDATE learning_rounds SET state='proposing',incumbent_score=$2 WHERE id=$1",
             )
@@ -107,27 +111,82 @@ async fn blocked(tx: &mut Tx<'_>, round: &Pins, digest: &str) -> Result<bool, sq
         .await
 }
 
+/// Records finished proposals in sample order and moves to screening once every sample has one.
+/// The calls run concurrently, so a sample is recorded only after every lower sample is, whatever
+/// order the calls finish in.
 pub(super) async fn proposing(
     tx: &mut Tx<'_>,
     row: &LoopRow,
     round: &Pins,
 ) -> Result<(), sqlx::Error> {
-    let sample: i16 = sqlx::query_scalar(
-        "SELECT sample FROM learning_candidates WHERE round_id=$1 AND status='generating'",
+    // Every sample sends the same input, so one context overflow means the others overflow too.
+    let overflow: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM learning_optimizer_calls
+         WHERE round_id=$1 AND kind='propose' AND error_code='optimizer-context-too-large')",
     )
     .bind(round.id)
     .fetch_one(&mut **tx)
     .await?;
-    let Some(call) = result(tx, round, OptimizerKind::Propose, sample).await? else {
+    if overflow {
+        return fail_round(tx, row, round.id, "optimizer-context-too-large").await;
+    }
+    let pending: Vec<i16> = sqlx::query_scalar(
+        "SELECT sample FROM learning_candidates WHERE round_id=$1 AND status='generating' ORDER BY sample",
+    )
+    .bind(round.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut waiting = false;
+    for &sample in &pending {
+        let Some(call) = result(tx, round, OptimizerKind::Propose, sample).await? else {
+            waiting = true;
+            break;
+        };
+        if call.error_code.as_deref() == Some("optimizer-context-too-large") {
+            return fail_round(tx, row, round.id, "optimizer-context-too-large").await;
+        }
+        record_proposal(tx, round, sample, call).await?;
+    }
+    // A round that started while proposals still ran one at a time has queued only some samples.
+    let created: i16 =
+        sqlx::query_scalar("SELECT count(*)::int2 FROM learning_candidates WHERE round_id=$1")
+            .bind(round.id)
+            .fetch_one(&mut **tx)
+            .await?;
+    for sample in created + 1..=CANDIDATES_PER_ROUND {
+        optimizer::enqueue(tx, round, OptimizerKind::Propose, sample).await?;
+        waiting = true;
+    }
+    if waiting {
         return Ok(());
-    };
+    }
+    let (generated, provider_failed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status='generated'),count(*) FILTER (WHERE drop_reason='provider-failed')
+        FROM learning_candidates WHERE round_id=$1",
+    )
+    .bind(round.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if generated > 0 {
+        optimizer::enqueue(tx, round, OptimizerKind::Screen, 0).await?;
+        set_state(tx, round, "screening").await
+    } else if provider_failed == i64::from(CANDIDATES_PER_ROUND) {
+        fail_round(tx, row, round.id, "optimizer-unavailable").await
+    } else {
+        keep(tx, row, round, "no-candidates", None).await
+    }
+}
+
+async fn record_proposal(
+    tx: &mut Tx<'_>,
+    round: &Pins,
+    sample: i16,
+    call: Call,
+) -> Result<(), sqlx::Error> {
     let output = call.output.unwrap_or(Value::Null);
     let (mut reason, mut scan, mut diagnosis, mut changes, mut rationale) =
         (call.error_code.as_deref(), None, None, None, None);
     match reason {
-        Some("optimizer-context-too-large") => {
-            return fail_round(tx, row, round.id, "optimizer-context-too-large").await;
-        }
         Some("scanner-rejected") => {
             scan = Some(&output["scan"]);
             diagnosis = output.get("diagnosis").filter(|value| !value.is_null());
@@ -161,24 +220,7 @@ pub(super) async fn proposing(
         .bind(scan)
         .execute(&mut **tx)
         .await?;
-    if sample < CANDIDATES_PER_ROUND {
-        optimizer::enqueue(tx, round, OptimizerKind::Propose, sample + 1).await
-    } else {
-        let (generated, provider_failed): (i64, i64) = sqlx::query_as("SELECT
-            count(*) FILTER (WHERE status='generated'),count(*) FILTER (WHERE drop_reason='provider-failed')
-            FROM learning_candidates WHERE round_id=$1")
-            .bind(round.id)
-            .fetch_one(&mut **tx)
-            .await?;
-        if generated > 0 {
-            optimizer::enqueue(tx, round, OptimizerKind::Screen, 0).await?;
-            set_state(tx, round, "screening").await
-        } else if provider_failed == i64::from(CANDIDATES_PER_ROUND) {
-            fail_round(tx, row, round.id, "optimizer-unavailable").await
-        } else {
-            keep(tx, row, round, "no-candidates", None).await
-        }
-    }
+    Ok(())
 }
 
 async fn selector_result(
@@ -422,7 +464,13 @@ async fn adopt(
         },
     )
     .await
-    .map_err(|error| invariant(format!("Round {} promotion failed: {}", round.id, error.2)))?;
+    .map_err(|error| {
+        invariant(format!(
+            "Round {} promotion failed: {}",
+            round.id,
+            error.detail()
+        ))
+    })?;
     sqlx::query("UPDATE learning_rounds SET decision='adopted',adopted_sample=$2,adopted_version_id=$3,
         selection=$4,state='scoring_held_out' WHERE id=$1 AND state='selecting' AND selection IS NULL")
         .bind(round.id)

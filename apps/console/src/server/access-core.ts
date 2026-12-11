@@ -1,5 +1,6 @@
 import { requireSession, actorScope, type Environment } from './selection';
 import { allPages } from './listing';
+import { reportFailure } from './failure-log';
 import { isUuid, isWorkspaceId } from '../lib/identifiers';
 export type AccessIdentity = {
   userId: string;
@@ -14,6 +15,8 @@ export type AccessState =
       identity: AccessIdentity;
       projects: AccessProject[];
       canCreateWorkspace: boolean;
+      /** False when the console is read-only (`CONSOLE_ALLOW_EDITS` is not `true`); every write is refused. */
+      editsEnabled: boolean;
       actorScope?: string;
       members?: VerifiedUser[];
       nextMemberCursor?: string | null;
@@ -42,7 +45,6 @@ export type AccessCommand =
       confirmedIdentity: AccessIdentity;
     }
   | { kind: 'createProject'; id: string; name: string }
-  | { kind: 'userLookup'; workspaceId: string; userId: string }
   | {
       kind: 'setMembership';
       workspaceId: string;
@@ -60,13 +62,7 @@ export type WorkspaceAdoption = {
   currentRole: string | null;
 };
 export type AccessResult =
-  | {
-      ok: true;
-      kind: AccessCommand['kind'];
-      project?: AccessProject;
-      user?: VerifiedUser;
-      adoption?: WorkspaceAdoption;
-    }
+  | { ok: true; project?: AccessProject; adoption?: WorkspaceAdoption }
   | { ok: false; message: string };
 class Denied extends Error {}
 class SessionExpired extends Denied {}
@@ -75,6 +71,7 @@ export class AccessServiceError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly requestId = '',
   ) {
     super(message);
     this.name = 'AccessServiceError';
@@ -88,6 +85,15 @@ export function accessDenied(error: unknown): boolean {
   );
 }
 class LastAdmin extends Error {}
+/** The refusal every console write returns while `CONSOLE_ALLOW_EDITS` is not the literal `true`. */
+export const EDITS_DISABLED = 'Editing is disabled for this console.';
+export function editsEnabled(env: Environment): boolean {
+  return env.CONSOLE_ALLOW_EDITS === 'true';
+}
+/** Reports an access failure unless the caller was refused or the last-administrator rule applied. */
+export function reportAccessFailure(error: unknown, context: string) {
+  if (!(error instanceof Denied) && !(error instanceof LastAdmin)) reportFailure(error, context);
+}
 export function accessTransport(env: Environment, fetcher: typeof fetch) {
   if (!env.CONSOLE_SESSION_TOKEN) throw new SessionExpired();
   requireSession(env);
@@ -110,19 +116,25 @@ export function accessTransport(env: Environment, fetcher: typeof fetch) {
       const code = typeof error?.error?.code === 'string' ? error.error.code : '';
       const message =
         typeof error?.error?.message === 'string' ? error.error.message.slice(0, 500) : '';
+      const requestId =
+        typeof error?.error?.requestId === 'string'
+          ? error.error.requestId
+          : (response.headers.get('x-request-id') ?? '');
       if (response.status === 401 && code === 'invalid_session') throw new SessionExpired();
       if (response.status === 409 && code === 'last_admin') throw new LastAdmin();
-      if (code) throw new AccessServiceError(response.status, code, message);
+      if (code) throw new AccessServiceError(response.status, code, message, requestId);
       if ([401, 403].includes(response.status)) throw new Denied();
-      throw new Error('Unavailable');
+      throw new AccessServiceError(response.status, 'http_error', '', requestId);
     }
     return response.status === 204 ? undefined : response.json();
   };
 }
 const failure = (
   error: unknown,
+  context = 'access',
 ): { ok: false; message: string; requiresSignIn?: boolean; denied?: boolean } => {
   const denied = accessDenied(error);
+  reportAccessFailure(error, context);
   return {
     ok: false,
     ...(error instanceof SessionExpired ? { requiresSignIn: true } : {}),
@@ -177,11 +189,12 @@ export async function readAccessState(
       ok: true,
       identity,
       canCreateWorkspace,
+      editsEnabled: editsEnabled(env),
       actorScope: actorScope(env),
       projects: await projects(request),
     };
   } catch (error) {
-    return { ...failure(error), identity: null, projects: [] };
+    return { ...failure(error, 'access.state'), identity: null, projects: [] };
   }
 }
 export async function readWorkspaceAccessState(
@@ -215,15 +228,12 @@ export async function accessCommand(
   if (!env.CONSOLE_SESSION_TOKEN) return failure(new Denied());
   if (
     !input ||
-    ![
-      'adoptWorkspace',
-      'createProject',
-      'userLookup',
-      'setMembership',
-      'removeMembership',
-    ].includes(input.kind)
+    !['adoptWorkspace', 'createProject', 'setMembership', 'removeMembership'].includes(input.kind)
   )
     return { ok: false, message: 'Invalid access action.' };
+  // Workspace creation and adoption grant an administrator role, and membership changes grant
+  // access: all are writes, so a read-only console refuses them before calling the service.
+  if (!editsEnabled(env)) return { ok: false, message: EDITS_DISABLED };
   try {
     const request = accessTransport(env, fetcher);
     // Resolve the current Rust session before any access command; no client-supplied actor.
@@ -265,7 +275,7 @@ export async function accessCommand(
         typeof adoption.createdAt !== 'string'
       )
         throw new Error('Invalid adoption response');
-      return { ok: true, kind: input.kind, adoption };
+      return { ok: true, adoption };
     }
     if (input.kind === 'createProject') {
       if (
@@ -276,14 +286,13 @@ export async function accessCommand(
       )
         return { ok: false, message: 'Enter a valid workspace ID and name.' };
       const p = await request('/v1/workspaces', 'POST', { id: input.id, name: input.name.trim() });
-      return { ok: true, kind: input.kind, project: { id: p.id, name: p.name, role: p.role } };
+      return { ok: true, project: { id: p.id, name: p.name, role: p.role } };
     }
     if (!isWorkspaceId(input.workspaceId) || !isUuid(input.userId))
       return { ok: false, message: 'Enter a workspace and verified user ID.' };
     const path = `/v1/workspaces/${encodeURIComponent(input.workspaceId)}`;
     const value = await request(`${path}/users/${encodeURIComponent(input.userId)}`);
-    const user: VerifiedUser = safeMember(value);
-    if (input.kind === 'userLookup') return { ok: true, kind: input.kind, user };
+    const user = safeMember(value);
     if (
       !input.confirmedIdentity ||
       input.confirmedIdentity.issuer !== user.issuer ||
@@ -300,9 +309,9 @@ export async function accessCommand(
       input.kind === 'setMembership' ? 'PUT' : 'DELETE',
       input.kind === 'setMembership' ? { role: input.role } : undefined,
     );
-    return { ok: true, kind: input.kind, user };
+    return { ok: true };
   } catch (error) {
-    return failure(error);
+    return failure(error, `access.${input.kind}`);
   }
 }
 
@@ -351,6 +360,6 @@ export async function readMembershipPage(
       throw Error('Invalid membership page');
     return { ok: true, items: page.items.map(safeMember), nextCursor: page.nextCursor ?? null };
   } catch (error) {
-    return failure(error);
+    return failure(error, 'access.members');
   }
 }

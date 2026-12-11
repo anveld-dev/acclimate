@@ -15,7 +15,6 @@ import { CopyButton } from './copy-button';
 /** Keep technical identities available without making every history row a form. */
 export function ChangeRecordDetails({
   title,
-  identity,
   description,
   fields,
   value,
@@ -23,7 +22,6 @@ export function ChangeRecordDetails({
   triggerLabel = title,
 }: {
   title: string;
-  identity?: string;
   description: string;
   fields: [string, ReactNode][];
   value: string;
@@ -51,17 +49,14 @@ export function ChangeRecordDetails({
         <TooltipContent
           side="top"
           hidden={open}
-          className="change-record-details-tooltip max-w-[min(20rem,var(--radix-tooltip-content-available-width))] break-all"
+          className="max-w-[min(20rem,var(--radix-tooltip-content-available-width))] break-all"
         >
           {triggerLabel}
         </TooltipContent>
       </Tooltip>
-      <DialogContent returnFocusRef={trigger} className="change-record-details-dialog sm:max-w-xl">
+      <DialogContent returnFocusRef={trigger} className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>
-            {title}
-            {identity && <span className="sr-only"> · {identity}</span>}
-          </DialogTitle>
+          <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <dl className="change-record-detail-fields">

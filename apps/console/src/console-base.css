@@ -189,8 +189,7 @@
   padding-top: 14px;
 }
 [data-slot='popover-content'],
-[data-slot='dropdown-menu-content'],
-[data-slot='dropdown-menu-sub-content'] {
+[data-slot='dropdown-menu-content'] {
   box-shadow: var(--surface-shadow);
   border: 1px solid var(--border);
 }
@@ -873,10 +872,6 @@
 .file-tree-row[data-slot='button']:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
-}
-.file-tree-row[aria-disabled='true'] {
-  opacity: 0.5;
-  pointer-events: none;
 }
 .file-tree-label {
   display: block;

@@ -240,30 +240,12 @@ async fn waiting_loop_reports_the_tasks_needed_and_the_next_round_time() {
     // Twenty live evolve tasks and no change: five more wake the loop.
     assert_eq!(idle["evolveTasksNeeded"], 5);
     assert_eq!(idle["nextRoundAt"], Value::Null);
-    let change = |tasks: &'static str| {
-        let db = f.state.db.clone();
-        async move {
-            sqlx::query(&format!(
-                "UPDATE learning_tasks SET retired_revision=2 WHERE task_id IN ({tasks})"
-            ))
-            .execute(&db)
-            .await
-            .unwrap();
-            sqlx::query(&format!(r#"INSERT INTO learning_tasks(project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,added_revision)
-                SELECT project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,2 FROM learning_tasks WHERE task_id IN ({tasks})"#))
-                .execute(&db).await.unwrap();
-            sqlx::query("UPDATE learning_loops SET task_revision=2")
-                .execute(&db)
-                .await
-                .unwrap();
-        }
-    };
-    change("'extra-3','extra-4','extra-5'").await;
+    support::revise_evolve_tasks(&f, "'extra-3','extra-4','extra-5'").await;
     let fewer = f
         .wait_for("", "reader", |r| r["evolveTasksNeeded"] == 2)
         .await;
     assert_eq!(fewer["waiting"], "no-new-evidence");
-    change("'extra-6','extra-7'").await;
+    support::revise_evolve_tasks(&f, "'extra-6','extra-7'").await;
     let capped = f
         .wait_for("", "reader", |r| r["waiting"] == "daily-cap")
         .await;

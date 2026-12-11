@@ -34,11 +34,6 @@ class ReceiptClient(Protocol):
     ) -> Any: ...
 
 
-class DeliveryBinding(Protocol):
-    def report_prepared(self) -> None: ...
-    def report_started(self) -> DeliveryReceiptRequest | None: ...
-
-
 def _drop_delivery_binding(key: int, ref: weakref.ref[Any]) -> None:
     with _BINDINGS_LOCK:
         entry = _BINDINGS.get(key)
@@ -115,6 +110,25 @@ class DeliveryReporter:
         self._active = False
         self._active_id = None
         self._closed = False
+
+    def check_delivery_scope(self, workspace_id: str, connection_id: str | None = None) -> None:
+        """Raise ``UsageError`` when this reporter cannot report a delivery from this scope.
+
+        Called before a delivery resolves anything. ``connection_id`` is the reading client's;
+        a client without one is checked by workspace only, as in TypeScript.
+        """
+        if workspace_id != self.workspace_id:
+            raise UsageError(
+                f"This receipt reporter is for workspace {self.workspace_id}, but the delivery reads "
+                f"workspace {workspace_id}. Create the reporter with the delivery's workspace_id.",
+                "reporter",
+            )
+        if connection_id is not None and connection_id.lower() != str(self.connection_id).lower():
+            raise UsageError(
+                f"This receipt reporter is for connection {self.connection_id}, but the client delivers "
+                f"for connection {connection_id}. Create the reporter with the client's connection_id.",
+                "reporter",
+            )
 
     def bind(
         self, bundle_id: str, version: VerifiedVersion | dict[str, Any], source: ReceiptSource

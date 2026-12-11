@@ -5,7 +5,7 @@ from behave import given, when, then
 from playwright.sync_api import expect
 from scripts.productization.qualify import payload
 from scripts.bdd.layout import tab_to, inspect_layout, assert_navigation_metrics
-from scripts.bdd.interactions import choose_workspace, assert_workspace_selected, workspace_menu
+from scripts.bdd.interactions import choose_workspace, assert_workspace_selected, lost_response, workspace_menu
 
 
 def browser(context):
@@ -299,18 +299,9 @@ def previous_creation(context):
     page.get_by_label('Bundle name',exact=True).fill('Recovered browser bundle')
     page.get_by_label('Instructions',exact=True).fill('Recovered instructions.')
     # The real service commits, then the browser loses the response before it can clear recovery.
-    def drop(route):
-        if route.request.method=='POST':
-            assert route.fetch().ok
-            route.abort('failed')
-        else:
-            route.continue_()
-    page.route('**/*',drop)
-    try:
+    with lost_response(page, every=True):
         page.get_by_role('button',name='Create and publish',exact=True).click()
         expect(page.get_by_role('button',name='Check result',exact=True)).to_be_enabled()
-    finally:
-        page.unroute('**/*',drop)
     bundles=w.call('GET',w.root+'/bundles')['items']
     assert len(bundles)==1
     w.previous_bundle_id=bundles[0]['id']

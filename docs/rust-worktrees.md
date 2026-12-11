@@ -1,6 +1,6 @@
 # Rust worktree builds
 
-The root Cargo workspace contains the service, executor and provider-address library. At the time of measurement the service required Rust 1.89, the machine default was 1.89.0, and CI selected stable. There was no repository toolchain pin, Cargo config, profile override or rust-analyzer configuration. Cargo used each checkout's `target/`. Three sibling targets reported 3.0, 1.9 and 7.2 GiB with `du -sh`.
+The root Cargo workspace contains the service, the executor and two libraries they share, `executor/protocol` and `executor/provider-address`. The service requires Rust 1.89 and CI selects stable. The repository has no toolchain pin and no Cargo config. `Cargo.toml` reduces debug information in the dev and release profiles, and `.vscode/settings.json` points rust-analyzer at the wrapper; [Build and storage policy](#build-and-storage-policy) describes both. Before this setup neither existed, the machine default was Rust 1.89.0, and Cargo used each checkout's `target/`: three sibling targets reported 3.0, 1.9 and 7.2 GiB with `du -sh`.
 
 ## Setup
 

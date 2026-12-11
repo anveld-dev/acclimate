@@ -41,7 +41,45 @@ def docker_available():
         return False
 
 
-requires_docker = unittest.skipUnless(docker_available(), "Docker daemon unavailable")
+def gate_required():
+    """True where a missing prerequisite must fail the gate instead of skipping it.
+
+    GitHub Actions sets CI=true. ACCLIMATE_TEST_REQUIRE=1 asks for the same anywhere,
+    and any other value, such as ACCLIMATE_TEST_REQUIRE=0, keeps the local skips in a
+    shell that has CI set.
+    """
+    explicit = os.environ.get("ACCLIMATE_TEST_REQUIRE", "").strip().lower()
+    if explicit:
+        return explicit in ("1", "true", "yes")
+    return os.environ.get("CI", "").strip().lower() in ("1", "true")
+
+
+def required_error(reason):
+    return RuntimeError(
+        reason + "\nThis gate is required here (CI or ACCLIMATE_TEST_REQUIRE=1), so it fails instead of skipping."
+    )
+
+
+def unavailable(reason):
+    """Skip a gate whose prerequisite is missing, or fail it where the gate is required."""
+    if gate_required():
+        raise required_error(reason)
+    raise unittest.SkipTest(reason)
+
+
+def requires_docker(cls):
+    """Class decorator: without a Docker daemon, skip the class locally and fail it where required."""
+    if docker_available():
+        return cls
+    if not gate_required():
+        return unittest.skip("Docker daemon unavailable")(cls)
+
+    def refuse(cls):
+        raise required_error("Docker daemon unavailable")
+
+    # unittest reports a failing setUpClass as an error and exits non-zero.
+    cls.setUpClass = classmethod(refuse)
+    return cls
 
 
 @requires_docker

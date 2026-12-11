@@ -5,7 +5,9 @@ Requires an explicitly supplied Keycloak 26.8.2 distribution and Java21 home.
 Checks built and Vite consoles by default, each with a fresh database and server.
 Copies the distribution before building it; never changes a caller's installation.
 Browser TLS exceptions are limited to this disposable context. Node verifies the
-test CA. No credential or raw upstream diagnostic is written to the report.
+test CA. No credential or raw upstream diagnostic is written to the report. A failure
+prints its traceback with the fixture's credentials removed, and keeps redacted fixture
+logs in ACCLIMATE_TEST_ARTIFACTS when that names a directory.
 """
 import argparse
 from datetime import datetime, timezone
@@ -41,6 +43,7 @@ if __name__ == '__main__':
         script=__file__,
     )
 from scripts.productization.qualify import Harness, port
+from scripts.testing.diagnostics import describe, env_secrets, location
 from scripts.testing.identity import TLSProxy
 from scripts.testing.mail import MailpitFixture
 
@@ -104,6 +107,15 @@ class KeycloakFixture:
     def __exit__(self, exc_type, _exc, _tb):
         self.close(primary_failed=exc_type is not None)
 
+    def secrets(self):
+        """Every credential of this fixture, for redacting what a failure writes out."""
+        known = {*self.passwords.values(), self.client_secret, self.temporary_password or ''}
+        known |= env_secrets(self.kc_env or {})
+        if self.h is not None:
+            self.h.add_secrets(known)
+            known = self.h.secrets()
+        return known
+
     def record(self, message):
         self.checks.append(message)
         print(self.args.runtime + ': ' + message, flush=True)
@@ -150,8 +162,13 @@ class KeycloakFixture:
             wait_url(f'http://127.0.0.1:{self.management_port}/health/ready', timeout=180, process=process)
             wait_url(self.issuer + '/.well-known/openid-configuration', timeout=180,
                      ca=self.auth_proxy.ca_path, process=process)
-        except BaseException:
+        except BaseException as error:
             stop_process_group(process, timeout=45)
+            self.secrets()
+            lines = self.h.log_tail('keycloak.log') if isinstance(error, RuntimeError) else ''
+            if lines:
+                # Readiness errors only say that Keycloak stopped or stalled; its log says why.
+                raise RuntimeError(f'{error}. Last lines of keycloak.log, redacted:\n{lines}') from error
             raise
         return process
 
@@ -162,6 +179,7 @@ class KeycloakFixture:
         self.restart_exit = self.kc.returncode
         assert self.restart_exit in (0, -signal.SIGTERM, 128 + signal.SIGTERM)
         # Initial import is not a live configuration/secret rotation mechanism.
+        self.secrets()
         self.kc_env['ACCLIMATE_OIDC_CLIENT_SECRET'] = secrets.token_urlsafe(32)
         self.kc_env['ACCLIMATE_CONSOLE_ORIGIN'] = 'https://changed.invalid'
         self.kc = self.start_keycloak()
@@ -180,13 +198,7 @@ class KeycloakFixture:
         )
         if getattr(self.args, 'email', False):
             self.mailpit = MailpitFixture(self.h.dir)
-            self.h.env.update(
-                ACCLIMATE_SMTP_HOST='127.0.0.1',
-                ACCLIMATE_SMTP_PORT=str(self.mailpit.smtp_port),
-                ACCLIMATE_SMTP_TLS='none',
-                ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>',
-                ACCLIMATE_CONSOLE_ORIGIN=self.console_proxy.base,
-            )
+            self.h.env.update(self.mailpit.smtp_env(self.console_proxy.base))
         self.h.start()
         self.h.sql('CREATE DATABASE keycloak')
         self._prepare_realm_import()
@@ -207,6 +219,7 @@ class KeycloakFixture:
             ACCLIMATE_FIRST_USER_EMAIL=self.logins['operator'],
             ACCLIMATE_FIRST_USER_PASSWORD=self.temporary_password,
         )
+        self.secrets()
         self.kc_log = open(self.h.dir / 'keycloak.log', 'w')
         self.stage = 'verify-keycloak-version'
         version = subprocess.run(
@@ -325,26 +338,28 @@ class KeycloakFixture:
 
     def close(self, *, primary_failed=False):
         cleanup_failed = False
+        known = self.secrets()
         # Every owned resource gets cleanup even if an earlier process already died.
+        # The harness closes last of the processes: after a failure it keeps their logs.
         cleanups = [
             lambda: self.console.close() if self.console else None,
             lambda: stop_process_group(self.kc, timeout=45),
             lambda: self.mailpit.close() if self.mailpit else None,
             lambda: self.console_proxy.close() if self.console_proxy else None,
             lambda: self.auth_proxy.close() if self.auth_proxy else None,
-            lambda: self.h.close() if self.h else None,
+            lambda: self.h.close(failed=primary_failed or cleanup_failed) if self.h else None,
             lambda: self.kc_log.close() if self.kc_log else None,
         ]
         for cleanup in cleanups:
             try:
                 cleanup()
-            except Exception:
+            except Exception as error:
                 cleanup_failed = True
+                print(describe(error, known), file=sys.stderr)
         if cleanup_failed:
             if not primary_failed:
-                raise RuntimeError('Owned Keycloak fixture cleanup failed; no private diagnostics retained') from None
-            print('Owned Keycloak fixture cleanup failed after primary failure; no private diagnostics retained',
-                  file=sys.stderr)
+                raise RuntimeError('Owned Keycloak fixture cleanup failed; its redacted traceback is above') from None
+            print('Owned Keycloak fixture cleanup also failed after the primary failure', file=sys.stderr)
 
 
 def check_rejected_login(fixture, browser):
@@ -564,12 +579,20 @@ def qualify(args, prepared_home, build_env):
                     browser.close()
             return fixture.result()
         except Exception as error:
+            # The raw exception can quote a credential, so print it redacted and raise a summary
+            # that still names the failing line.
+            report = describe(error, fixture.secrets())
+            if fixture.h is not None:
+                fixture.h.notes['failure.txt'] = report
+            print(report, file=sys.stderr, flush=True)
             raise RuntimeError(
                 'Keycloak qualification failed at '
                 + fixture.stage
                 + ' ('
                 + type(error).__name__
-                + '); no raw private diagnostics retained'
+                + ' at '
+                + location(error)
+                + '); the redacted traceback is above'
             ) from None
 
 

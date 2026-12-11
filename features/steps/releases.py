@@ -28,7 +28,7 @@ def publication_rejected(context):
 @when('I roll back to the original version with a reason')
 def rollback(context):
     w = context.world
-    w.rolled_back = w.manual_release(w.original['version'], reason='Operator rolled back this release.')
+    w.manual_release(w.original['version'], reason='Operator rolled back this release.')
 
 
 @then('future applications resolve the original content at a new revision')

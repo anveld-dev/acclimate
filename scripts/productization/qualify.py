@@ -2,6 +2,8 @@
 """Model-free product gate against a private PostgreSQL cluster and real Rust service.
 
 Never reads dotenv files or uses an existing DATABASE_URL. Cluster is deleted on exit.
+After a failure, redacted copies of the fixture logs are kept in ACCLIMATE_TEST_ARTIFACTS
+when that names a directory.
 """
 import argparse
 import sys
@@ -12,7 +14,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -20,6 +21,9 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from scripts.testing.diagnostics import CommandFailed, env_secrets, keep, log_tail, strings
+from scripts.testing.production import machine_grants, service_env
+from scripts.testing.runtime import wait_url
 
 
 def port():
@@ -43,6 +47,14 @@ def pg_bin(explicit):
 
 class Harness:
     def __init__(self, pg_bin):
+        # Set `failed`, or pass it to close(), when the caller's own cleanup hides the failure.
+        self.failed = False
+        # Redacted texts to keep with the logs after a failure, by file name.
+        self.notes = {}
+        # Extra directories whose *.log files belong to this fixture.
+        self.log_dirs = []
+        self._secrets = set()
+        self._tokens, self._env = {}, {}
         self.pg_bin = Path(pg_bin)
         self.temp = tempfile.TemporaryDirectory(prefix='acclimate-productization-')
         self.dir = Path(self.temp.name).resolve()
@@ -52,36 +64,83 @@ class Harness:
         self.base = f'http://127.0.0.1:{self.port}'
         self.project = 'product-gate'
         self.tokens = {p: secrets.token_hex(32) for p in ('operator', 'evaluator', 'other', 'outsider')}
-        from scripts.testing.production import service_env
         self.login_token, self.console_token = secrets.token_hex(32), secrets.token_hex(32)
         self.issuer = 'https://identity.example.invalid'
         self._identity = None
+        self.provider_encryption_key = None
         self.env = service_env(database_url=f'postgresql://qualification@127.0.0.1:{self.pg_port}/postgres',
-            bind=f'127.0.0.1:{self.port}', project=self.project, tokens={},
+            bind=f'127.0.0.1:{self.port}', project=self.project, tokens=self.tokens,
             login_token=self.login_token, console_token=self.console_token, issuer=self.issuer)
-        self.configure_grants()
         self.service = None
         self.log = open(self.dir / 'service.log', 'w+')
 
+    # Scenarios replace these mappings. Remember the credentials of the ones they discard,
+    # so the logs of the whole run can be redacted.
+    @property
+    def tokens(self):
+        return self._tokens
+
+    @tokens.setter
+    def tokens(self, value):
+        self.add_secrets(self._tokens)
+        self._tokens = value
+
+    @property
+    def env(self):
+        return self._env
+
+    @env.setter
+    def env(self, value):
+        self.add_secrets(env_secrets(self._env))
+        self._env = value
+
+    def add_secrets(self, *values):
+        """Name more values to remove from anything this fixture writes out."""
+        self._secrets.update(strings(*values))
+
+    def secrets(self):
+        """Every credential this fixture generated or was given."""
+        known = set(self._secrets) | set(strings(self.tokens)) | env_secrets(self.env)
+        known.update(strings(self.login_token, self.console_token, self.provider_encryption_key))
+        if self._identity is not None:
+            known.add(self._identity.client_secret)
+        return known
+
+    def log_tail(self, name, lines=30):
+        return log_tail(self.dir / name, self.secrets(), lines)
+
+    def keep_logs(self):
+        """Keep redacted copies of the fixture logs in ACCLIMATE_TEST_ARTIFACTS. Returns the directory or None."""
+        logs = [path for directory in [self.dir, *self.log_dirs] for path in sorted(Path(directory).glob('*.log'))]
+        return keep(self.secrets(), logs, self.notes)
+
     def configure_grants(self, outsider_prefix='other-'):
-        self.env['ACCLIMATE_AUTH'] = json.dumps([
-            dict(
-                token=token,
-                principalId=principal,
-                workspaceId=outsider_prefix + self.project if principal == 'outsider' else self.project,
-                rights=['read'] if principal in ('viewer', 'outsider') else
-                ['read', 'write'] if principal in ('evaluator', 'other') else
-                ['read', 'write', 'promote'],
-            )
-            for principal, token in self.tokens.items()
-        ])
+        self.env['ACCLIMATE_AUTH'] = machine_grants(self.tokens, self.project, outsider_prefix)
+
+    def provider_key(self):
+        """One key for the life of a database. The service refuses to start with a different one."""
+        if self.provider_encryption_key is None:
+            self.provider_encryption_key = secrets.token_hex(32)
+        return self.provider_encryption_key
 
     def pg(self, tool, *args):
-        return subprocess.run([str(self.pg_bin / tool), *args], check=True, capture_output=True, text=True)
+        command = [str(self.pg_bin / tool), *args]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode:
+            # The tool's own message is the diagnosis; an exit status alone is not.
+            raise CommandFailed(result.returncode, command, result.stdout, result.stderr, self.secrets())
+        return result
 
     def start_database(self):
         self.pg('initdb', '-D', str(self.dir / 'pg'), '-U', 'qualification', '-A', 'trust', '--no-locale')
-        self.pg('pg_ctl', '-D', str(self.dir / 'pg'), '-l', str(self.dir / 'postgres.log'), '-o', f"-p {self.pg_port} -h 127.0.0.1 -c unix_socket_directories=''", '-o', '-c max_connections=200 -c fsync=off -c synchronous_commit=off -c full_page_writes=off', '-w', 'start')
+        try:
+            self.pg('pg_ctl', '-D', str(self.dir / 'pg'), '-l', str(self.dir / 'postgres.log'), '-o', f"-p {self.pg_port} -h 127.0.0.1 -c unix_socket_directories=''", '-o', '-c max_connections=200 -c fsync=off -c synchronous_commit=off -c full_page_writes=off', '-w', 'start')
+        except CommandFailed as error:
+            # pg_ctl only says to examine the log.
+            server = self.log_tail('postgres.log')
+            if server:
+                error.detail += '\npostgres.log:\n' + server
+            raise
 
     def start(self):
         self.start_database()
@@ -102,16 +161,15 @@ class Harness:
     def restart(self):
         self.stop_service()
         self.service = subprocess.Popen([str(ROOT / 'target/debug/acclimate-service')], cwd=ROOT, env=self.env, stdout=self.log, stderr=self.log)
-        for _ in range(200):
-            try:
-                if urlopen(self.base + '/ready', timeout=1).status == 200:
-                    return
-            except OSError:
-                if self.service.poll() is not None:
-                    self.log.seek(0)
-                    raise RuntimeError('Private service stopped before readiness; inspect the private fixture service.log.')
-                time.sleep(.1)
-        raise RuntimeError('service startup timeout')
+        try:
+            wait_url(self.base + '/ready', timeout=20, process=self.service, name='Private service')
+        except RuntimeError as error:
+            raise RuntimeError(f'{error}.' + self._service_log()) from None
+
+    def _service_log(self):
+        self.log.flush()
+        lines = self.log_tail('service.log')
+        return ' Last lines of its log, redacted:\n' + lines if lines else ' It wrote no log.'
 
     def stop_service(self):
         if self.service and self.service.poll() is None:
@@ -146,7 +204,17 @@ class Harness:
         assert accepted, (method, route, response.status, code)
         return value
 
-    def close(self):
+    def close(self, failed=None):
+        """Stop everything and delete the fixture directory, keeping redacted logs after a failure.
+
+        A close() that runs while an exception unwinds counts as a failure. Callers whose
+        cleanup runs later, such as unittest and Behave hooks, set `failed` instead.
+        """
+        if failed is None:
+            unwinding = sys.exc_info()[1]
+            # A script that exits zero from inside its try block has not failed.
+            clean_exit = isinstance(unwinding, SystemExit) and not unwinding.code
+            failed = self.failed or (unwinding is not None and not clean_exit)
         try:
             self.stop_service()
         finally:
@@ -159,7 +227,11 @@ class Harness:
                         self._identity.close()
                 finally:
                     self.log.close()
-                    self.temp.cleanup()
+                    try:
+                        if failed:
+                            self.keep_logs()
+                    finally:
+                        self.temp.cleanup()
 
 
 def payload(text):

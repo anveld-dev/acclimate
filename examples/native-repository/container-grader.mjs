@@ -1,4 +1,5 @@
-// Template: grade in a container instead of with the host's `node --test`.
+// Template: grade in a container instead of with the default `nodeTestRunner`, when tests
+// need dependencies, a shell or no network (see README.md).
 //
 // Pass it to gradeRepositoryTests in place of nodeTestRunner:
 //   import { containerTestRunner } from './container-grader.mjs';

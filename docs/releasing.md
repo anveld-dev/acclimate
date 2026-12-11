@@ -8,7 +8,7 @@ The release workflow checks the tag against the package versions and runs `npm r
 
 `compose.yaml` names these images with `${ACCLIMATE_VERSION:-local}`, so it needs no change for a release. Without a version, Compose builds and tags `local` images from the checkout, which can never be mistaken for a published release. A self-hoster pins a release with `deploy/init.sh --version 0.1.0` or `ACCLIMATE_VERSION=0.1.0` in `.env`.
 
-After the four images (service, console, executor and runner) build and push, the workflow creates a GitHub Release with the verified tarballs, wheel, manifest and checksums. It uses the matching changelog section when available and GitHub-generated notes otherwise. Once the release is ready, the workflow requests approval to publish the same artifacts to npm and PyPI.
+After the four images (service, console, executor and runner) build and push, the workflow creates a GitHub Release with the verified tarballs, wheel, manifest and checksums. It uses the matching changelog section when available and GitHub-generated notes otherwise. Once the release is ready, the workflow requests approval to publish those same files to npm and PyPI. Each registry job checks them against `SHA256SUMS` before it publishes.
 
 After the first release, set the four GHCR packages to **Public** in their package settings so self-hosters can pull anonymously. GitHub creates new GHCR packages with private visibility by default. [GitHub Container Registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images)
 
@@ -18,18 +18,20 @@ In GitHub Actions, select **release**, choose a branch or a matching release tag
 
 ## Publish to npm and PyPI
 
-For an existing release tag or a registry-only retry, dispatch the workflow on that tag:
+To publish an existing GitHub Release to the registries, or to retry a registry job, dispatch the workflow on its tag:
 
 ```sh
 gh workflow run release.yaml --ref v0.3.0 -f dry-run=false -f publish-registries=true
 ```
 
-The registry-only run rebuilds the package artifacts and checks them against `SHA256SUMS`. The `npm` job publishes `@anveld/acclimate-sdk` first and then the seven plugins, each with an npm provenance statement. A retry skips npm versions whose recorded integrity matches the tarball and fails if the integrity differs. The `pypi` job uploads the `acclimate-sdk` wheel with PEP 740 attestations and skips an existing upload.
+The registry-only run publishes the files attached to the tag's existing GitHub Release, not a rebuild, so npm and PyPI get the same bytes as the release. Each registry job downloads them with `gh release download`, refuses a draft release or any asset that `github-actions[bot]` did not upload, and checks every file against the release's own `SHA256SUMS`. The run still rebuilds and verifies the packages from the tag in its `package` job, but it does not publish that rebuild or compare it with the release. The tag run must have created the GitHub Release first. The `npm` job publishes `@anveld/acclimate-sdk` first and then the seven plugins, each with an npm provenance statement. A retry skips npm versions whose recorded integrity matches the tarball and fails if the integrity differs. The `pypi` job uploads the `acclimate-sdk` wheel with PEP 740 attestations and skips an existing upload.
 
 Nothing publishes without approval. Each job runs in a GitHub environment, `npm` or `pypi`. Before the first registry release, configure both:
 
 1. In **Settings → Environments**, create `npm` and `pypi`, add the release maintainers as required reviewers, and limit deployments to `v*.*.*` tags.
 2. On PyPI, add a trusted publisher for the `acclimate-sdk` project: owner `anveld-dev`, repository `acclimate`, workflow `release.yaml`, environment `pypi`. For a project that doesn't exist yet, add it as a pending publisher. PyPI then needs no stored token.
 3. On npm, the first publication from CI of each `@anveld` package needs a granular write token authorized for the scope. The token needs bypass 2FA for direct publication. Store it as the `NPM_TOKEN` secret of the `npm` environment for the bootstrap run. After the first release, add a trusted publisher to each package (repository `anveld-dev/acclimate`, workflow `release.yaml`, environment `npm`) with direct publishing allowed. Delete the secret and revoke the bootstrap token.
+
+The tag ruleset that limits who can create a `v*.*.*` tag, and the other repository settings these workflows rely on, are listed in [GitHub Actions pull request security](architecture/ci-pull-request-security.md#configure-acclimate-on-github).
 
 npm provenance requires each published `package.json` to declare a `repository.url` that matches this repository.

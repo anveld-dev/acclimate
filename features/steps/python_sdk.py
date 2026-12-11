@@ -47,7 +47,7 @@ def released(context):
 @when('Python prepares and explicitly reports its own session start')
 def reporting(context):
     w=context.world
-    w.python_result=w.sdk('pythonDelivery',actor='content-reader',reporting=True,connectionId=w.integration['id'],receiptToken=w.write_credential['secret'],observerToken=w.h.tokens['operator'])
+    w.python_result=w.sdk('pythonDelivery',actor='content-reader',reporting=True,connectionId=w.integration['id'],receiptToken=w.write_credential['secret'])
 
 
 @then('Python observations identify the verified version without content')

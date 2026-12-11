@@ -1,6 +1,7 @@
 import { consoleClient } from './console-client';
 import { actorScope, requireSession } from './selection';
 import { allPages } from './listing';
+import { reportFailure } from './failure-log';
 import { createHash } from 'node:crypto';
 import { ApiError, DeliveryError, verifyPayloadBytes } from '@anveld/acclimate-sdk';
 import type {
@@ -11,7 +12,6 @@ import type {
 } from '@anveld/acclimate-sdk';
 
 export type ConsoleState =
-  | { status: 'setup'; missing: string[] }
   | { status: 'error'; message: string; lastSuccessfulRead?: string }
   | {
       status: 'ready';
@@ -21,14 +21,9 @@ export type ConsoleState =
       serviceIdentity: string;
       compatibilityTarget: CompatibilityTarget;
       lastSuccessfulRead: string;
-      source: {
-        kind: 'seeded-example' | 'configured-bundle' | 'imported';
-        storage: 'postgresql';
-        isWorkingTree: false;
-      };
+      source: { kind: 'seeded-example' | 'configured-bundle' | 'imported' };
       workspaceId: string;
       bundleId: string;
-      workspaceName?: string;
       bundleName?: string;
       channel: string;
       resolution: ChannelResolution;
@@ -37,7 +32,6 @@ export type ConsoleState =
     };
 
 const observations = new Map<string, string>();
-const required = ['CONSOLE_SERVICE_TOKEN', 'CONSOLE_WORKSPACE', 'CONSOLE_BUNDLE'] as const;
 
 // This module is imported only inside a server function. Never return env or raw errors.
 export async function readChannel(
@@ -55,8 +49,6 @@ export async function readChannel(
     )
     .digest('hex');
   const priorRead = observations.get(observationKey);
-  const missing = required.filter((key) => !env[key]?.trim());
-  if (missing.length) return { status: 'setup', missing };
   try {
     requireSession(env);
     const workspaceId = env.CONSOLE_WORKSPACE!;
@@ -98,8 +90,6 @@ export async function readChannel(
             : bundle.origin === 'imported'
               ? 'imported'
               : 'configured-bundle',
-        storage: 'postgresql',
-        isWorkingTree: false,
       },
       workspaceId,
       bundleId,
@@ -110,6 +100,7 @@ export async function readChannel(
       history,
     };
   } catch (error) {
+    reportFailure(error, 'channel.read');
     if (error instanceof DeliveryError && error.code === 'digest_mismatch')
       return {
         status: 'error',

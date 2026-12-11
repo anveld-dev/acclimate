@@ -16,7 +16,6 @@ from ._http import (
     encode_part,
     execute_request,
     send_urllib,
-    transport_error,
     validate_base_url,
 )
 from .delivery import (
@@ -114,9 +113,6 @@ class AcclimateClient:
         self._opener = build_no_redirect_opener()
         self._transport = transport
         self.max_json_response_bytes = max_json_response_bytes
-
-    def _transport_error(self, exc: BaseException) -> TransportError:
-        return transport_error(self.base_url, exc)
 
     def _send_urllib(self, request: HttpRequest, *, raw: bool) -> HttpResponse:
         return send_urllib(

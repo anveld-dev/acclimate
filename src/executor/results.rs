@@ -1,9 +1,12 @@
-use super::{Service, Tx, audit, conflict, invalid, lock_active_lease, probe, token, trials};
+use super::{
+    Service, Tx, audit, conflict, invalid, lock_active_lease, probe, storable, token, trials,
+};
+use crate::extract::Path;
 use crate::{ApiResult, db};
 use acclimate_executor_protocol::{CRITERIA_JUDGE_RUNS, MAX_ATTEMPTS, ResultBody};
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
 };
 use serde_json::{Value, json};
@@ -41,7 +44,7 @@ pub(super) async fn result(
 ) -> ApiResult<StatusCode> {
     let token_hash = token(&headers)?;
     let mut tx = s.pool.begin().await.map_err(db)?;
-    let req = serde_json::from_value::<ResultBody>(body);
+    let req = serde_json::from_value::<ResultBody>(storable(body));
     if let Ok(ResultBody::Probe { models }) = req {
         probe::finish(&mut tx, id, &token_hash, models).await?;
         tx.commit().await.map_err(db)?;

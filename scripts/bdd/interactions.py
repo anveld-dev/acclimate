@@ -1,4 +1,5 @@
 """Human-visible progressive disclosure for browser acceptance steps."""
+from contextlib import contextmanager
 import re
 from playwright.sync_api import expect
 
@@ -27,11 +28,33 @@ def reveal(locator):
     raise AssertionError('Disclosure ancestors did not settle')
 
 
-def submit_and_wait(page, control, method='POST'):
+def submit_and_wait(page, control):
     """Submit a known server action, then wait for its response and dependent reads."""
-    with page.expect_response(lambda response: response.request.method == method, timeout=30000):
+    with page.expect_response(lambda response: response.request.method == 'POST', timeout=30000):
         control.click()
     page.wait_for_load_state('networkidle')
+
+
+@contextmanager
+def lost_response(page, *, every=False):
+    """Let the first POST reach the service, then fail it in the browser as a lost response.
+
+    With every, each POST made inside the block is lost that way, not only the first.
+    """
+    dropped=[]
+    def drop(route):
+        if route.request.method=='POST' and (every or not dropped):
+            assert route.fetch().ok
+            dropped.append(True)
+            route.abort('failed')
+        else:
+            route.continue_()
+    page.route('**/*',drop)
+    try:
+        yield
+    finally:
+        page.unroute('**/*',drop)
+    assert dropped
 
 
 def open_content_actions(page):
@@ -41,14 +64,6 @@ def open_content_actions(page):
         page.get_by_role('button', name='Content actions', exact=True).click()
     expect(panel).to_be_visible()
     return panel
-
-
-def open_files(page):
-    """Use the responsive disclosure when file controls are collapsed."""
-    toggle=page.get_by_role('button', name='Files', exact=True)
-    if toggle.count() and toggle.is_visible() and toggle.get_attribute('aria-expanded')=='false':
-        toggle.click()
-        expect(toggle).to_have_attribute('aria-expanded', 'true')
 
 
 def workspace_menu(page):

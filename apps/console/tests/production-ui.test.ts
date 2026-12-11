@@ -27,11 +27,12 @@ const identity = {
   issuer: 'https://identity.example',
   subject: 'operator-one',
 };
-const access = (canCreateWorkspace = false): AccessState => ({
+const access = (canCreateWorkspace = false, editsEnabled = true): AccessState => ({
   ok: true,
   identity,
   projects: [],
   canCreateWorkspace,
+  editsEnabled,
 });
 function markup(element: ReturnType<typeof createElement>) {
   const router = createRouter({
@@ -49,11 +50,12 @@ function markup(element: ReturnType<typeof createElement>) {
 test('uninvited verified users get email invitation guidance without bootstrap controls', () => {
   const doc = parseHtml(markup(createElement(WorkspaceCreate, { access: access() })));
   const text = doc.text();
-  assert.ok(text.includes("You don't have a workspace yet"));
-  assert.ok(text.includes('workspace administrator'));
-  assert.ok(text.includes('invite your sign-in email'));
+  assert.equal(
+    text,
+    'Open the invitation email and choose Join workspace after verifying your email.',
+  );
   assert.equal(doc.byTag('button').some((b) => b.text() === 'Copy ID'), false);
-  assert.doesNotMatch(text, /Create a workspace|Adopt an existing workspace|local|hosted/i);
+  assert.doesNotMatch(text, /Create workspace|Adopt an existing workspace|local|hosted/i);
 });
 
 test('anonymous account access offers sign-in and membership administrators do not gain operator controls', () => {
@@ -76,7 +78,8 @@ test('anonymous account access offers sign-in and membership administrators do n
 test('only separate operator capability reveals creation and explicit adoption', () => {
   const doc = parseHtml(markup(createElement(WorkspaceCreate, { access: access(true) })));
   const text = doc.text();
-  assert.ok(text.includes('Create a workspace'));
+  assert.ok(text.includes('Workspace name'));
+  assert.ok(text.includes('Create workspace'));
   assert.ok(text.includes('Adopt an existing workspace'));
   assert.ok(text.includes('Workspace ID to adopt'));
   assert.ok(text.includes('Reason for adoption'));

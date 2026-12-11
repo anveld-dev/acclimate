@@ -34,7 +34,8 @@ export function WorkspaceAdopt({
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const [adoption, setAdoption] = useState<Adoption>();
-  if (!access.ok || !access.canCreateWorkspace) return null;
+  // Adoption is a write, so a read-only console offers nothing here.
+  if (!access.ok || !access.canCreateWorkspace || !access.editsEnabled) return null;
   const identity = access.identity;
   const currentReview = review && adoptionIdentityMatches(review, identity) ? review : undefined;
   function edit() {

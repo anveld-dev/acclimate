@@ -17,7 +17,8 @@ import { readConnections } from '../server/integration-actions';
 import { readWorkspaceAccess } from '../server/access-actions';
 import { BundleLibrary } from '../components/bundle-library';
 import { BundleContent } from '../components/bundle-content';
-import { SdkSetup, UseInAnApp } from '../components/sdk-setup';
+import { SdkSetup } from '../components/sdk-setup';
+import { UseInAnApp } from '../components/use-in-an-app';
 import { ModelProvider } from '../components/model-provider';
 import { BundleLearning, learningTab } from '../components/bundle-learning';
 import { readLearningLoop } from '../server/learning-loop';
@@ -46,8 +47,6 @@ export const Route = createFileRoute('/w/$')({
           [
             'channel',
             'path',
-            'kind',
-            'query',
             'q',
             'connectionTab',
             'connection',
@@ -235,7 +234,13 @@ function ScopedPage() {
   if (data.kind === 'model-provider')
     return <ModelProvider key={workspaceKey} workspaceId={data.location.workspaceId} />;
   if (data.kind === 'tokens')
-    return <WorkspaceMachineTokens key={workspaceKey} workspaceId={data.location.workspaceId} />;
+    return (
+      <WorkspaceMachineTokens
+        key={workspaceKey}
+        workspaceId={data.location.workspaceId}
+        editsEnabled={navigation?.access.ok === true && navigation.access.editsEnabled}
+      />
+    );
   if (data.kind === 'learning') {
     const channel = data.result.ok
       ? (data.result.loop?.channel ?? data.result.channels[0])

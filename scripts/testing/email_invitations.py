@@ -23,7 +23,8 @@ def qualify(pg_bin):
         directory = Path(directory)
         try:
             mail = MailpitFixture(directory)
-            h.env.update(ACCLIMATE_SMTP_HOST='127.0.0.1', ACCLIMATE_SMTP_PORT=str(mail.smtp_port), ACCLIMATE_SMTP_TLS='none', ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>', ACCLIMATE_CONSOLE_ORIGIN='https://console.fixture.invalid')
+            h.log_dirs.append(directory)
+            h.env.update(mail.smtp_env())
             h.start()
             sessions = {}
             def call(method, path, body=None, actor='admin', status=200):
@@ -107,7 +108,7 @@ def qualify(pg_bin):
             call('POST',base+'/'+pending['id']+'/resend',status=409)
             checks.append('Attempt-limited interrupted delivery survives restart; explicit resend is throttled')
             h.stop_service()
-            for key in ['ACCLIMATE_SMTP_HOST','ACCLIMATE_SMTP_PORT','ACCLIMATE_SMTP_TLS','ACCLIMATE_SMTP_FROM','ACCLIMATE_CONSOLE_ORIGIN']: h.env.pop(key)
+            for key in mail.smtp_env(): h.env.pop(key)
             h.restart()
             assert call('GET',base)['available'] is False
             call('POST',base,dict(email='unavailable@example.test',role='viewer'),status=503)

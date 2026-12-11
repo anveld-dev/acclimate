@@ -33,6 +33,8 @@
 !deploy/keycloak/
 !deploy/keycloak/Dockerfile
 !deploy/keycloak/health.sh
+!executor/
+!executor/**
 **/node_modules
 **/.output
 **/.tanstack
@@ -44,6 +46,3 @@
 **/*.pem
 **/*.key
 **/.local
-**/state.json
-!executor/
-!executor/**

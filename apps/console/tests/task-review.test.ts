@@ -2,12 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { TaskEditor } from '../src/components/learning-tasks';
+import { TaskEditor } from '../src/components/task-editor';
 import { ImportList } from '../src/components/task-review';
 import {
   confirmationSummary,
-  describeAdmissionReason,
-  describeImportReason,
   describeTrialError,
   filterCards,
   linkedTask,
@@ -16,8 +14,8 @@ import {
   type ImportSummary,
 } from '../src/lib/task-review';
 import { describeLearning } from '../src/lib/central-learning';
-import { taskReviewRequest } from '../src/server/task-review-core';
-import { consoleEnvironment } from './console-fixture';
+import { taskReviewRequest, taskReviewResult } from '../src/server/task-review-core';
+import { consoleEnvironment, reportedFailures } from './console-fixture';
 import { parseHtml } from './html-query';
 
 const env = { ...consoleEnvironment, CONSOLE_ALLOW_EDITS: 'true' };
@@ -25,6 +23,7 @@ const scope = { workspaceId: 'example', bundleId: 'bundle' };
 const id = '6f1c2a9e-0b1d-4c55-9a8e-1f2e3d4c5b6a';
 const card = (overrides: Record<string, unknown> = {}) => ({
   taskId: id,
+  group: id,
   addedRevision: 1,
   input: 'Question',
   grader: { type: 'criteria' as const, criteria: ['Be specific'] },
@@ -248,11 +247,61 @@ test('past imports are listed from the service with their set-aside rows', async
   assert.ok(docText.includes('Row 3: The row is over 64 KiB.'));
   assert.ok(docText.includes('Conversion failed Fix the material and import it again.'));
   assert.equal(docText.includes('Set-aside rows'), false);
-  assert.equal(describeImportReason('no-reference').startsWith('No usable reference'), true);
-  assert.equal(describeAdmissionReason('check-failed'), describeLearning('check-failed'));
+  assert.equal(describeLearning('no-reference').startsWith('No usable reference'), true);
   assert.ok(
     parseHtml(renderToStaticMarkup(createElement(ImportList, { imports: [] })))
       .text()
       .includes('No imports yet'),
+  );
+});
+
+test('task review failures keep the service address on the server and pass on actionable answers', async () => {
+  const internal = { ...env, CONSOLE_SERVICE_URL: 'http://service:3000' };
+  const message = async (...args: Parameters<typeof taskReviewResult>) => {
+    const result = await taskReviewResult(...args);
+    assert.equal(result.ok, false);
+    return result.ok ? '' : result.message;
+  };
+  reportedFailures.length = 0;
+  for (const cause of [new TypeError('fetch failed'), new DOMException('slow', 'TimeoutError')]) {
+    const text = await message(internal, { ...scope, action: 'recheck', id: 'a' }, async () => {
+      throw cause;
+    });
+    assert.equal(
+      text,
+      'Could not complete the task request. Refresh to check the current state before trying again.',
+    );
+    assert.doesNotMatch(text, /service:3000|http:/);
+  }
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=task-review.recheck name=TransportError code=transport.unreachable cause=TypeError',
+    'console_failure context=task-review.recheck name=TransportError code=transport.timeout cause=TimeoutError',
+  ]);
+  reportedFailures.length = 0;
+  assert.equal(
+    await message(env, { ...scope, action: 'confirm', taskIds: [] }, async () =>
+      Response.json(
+        { error: { code: 'invalid_content', message: 'Choose at least one task.' } },
+        { status: 400 },
+      ),
+    ),
+    'Choose at least one task.',
+  );
+  assert.equal(
+    await message({ ...env, CONSOLE_ALLOW_EDITS: 'false' }, { ...scope, action: 'recheckAll' }),
+    'Console edits are disabled.',
+  );
+  assert.equal(
+    await message(env, { ...scope, action: 'imports' }, async () =>
+      Response.json({ error: { code: 'denied', message: 'private' } }, { status: 403 }),
+    ),
+    'Access denied. Check your workspace access.',
+  );
+  assert.deepEqual(reportedFailures, []);
+  assert.deepEqual(
+    await taskReviewResult(env, { ...scope, action: 'imports' }, async () =>
+      Response.json({ items: imports }),
+    ),
+    { ok: true, value: imports },
   );
 });

@@ -132,7 +132,6 @@ const descriptions: Record<string, string> = {
   duplicate: 'This row matches a task that already exists.',
   'rollout-error': 'An executor run ended with an error.',
   'judge-disagreement': 'The judge disagreed across repeated judgments.',
-  'split-rollouts': 'Repeated runs gave different verdicts.',
   'persistent-failure': 'Candidates repeatedly failed this task.',
   'no-reference':
     'No usable reference answer or grading criteria. Add an expected answer or grading criteria to the row and import it again.',
@@ -165,6 +164,8 @@ const failureCauses: Record<string, string> = {
     'The judge model ran out of its token limit while grading. Check the judge model and its limits.',
   'judge-invalid-reply':
     'The judge model did not return a valid judgment. Check the judge model, or choose another one in learning setup.',
+  'invalid-bundle':
+    'The stored bundle version could not be read. Release a new version of the bundle, then start learning again.',
 };
 export function describeFailureCause(code: string) {
   return (

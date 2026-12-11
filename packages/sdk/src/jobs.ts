@@ -1,13 +1,19 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import { AcclimateClient, type ClientOptions } from './client.js';
-import type { OfflinePolicy } from './cache.js';
+import {
+  isOutage,
+  recallBundleName,
+  rememberBundleName,
+  type OfflinePolicy,
+} from './cache.js';
 import { BIND_RECEIPTS, NOTIFY_PREPARED, notifyDeliveryPrepared } from './delivery-source.js';
 import {
+  defaultCacheDir,
   prepareFiles,
   type Delivery,
   type PrepareOptions,
 } from './prepare.js';
-import { AcclimateUsageError } from './errors.js';
+import { AcclimateUsageError, DeliveryError } from './errors.js';
 import {
   releasePayload,
   rollbackChannel,
@@ -68,6 +74,10 @@ export type JobOptions = (
 ) & {
   /** Optional delivery receipt reporter bound explicitly to this job handle. */
   reporter?: DeliveryReporter;
+  /**
+   * Pass with the same `versionId`. When the service is unreachable, the job then runs the cached
+   * version, and finds the bundle by the ID an earlier job recorded in the same cache directory.
+   */
   offline?: OfflinePolicy;
   maxCacheBytes?: number;
 };
@@ -114,17 +124,33 @@ export function createAcclimate(options: AcclimateOptions = {}) {
     },
     async job(bundle: string, options: JobOptions): Promise<AcclimateJob> {
       const { channel, versionId, reporter, offline, maxCacheBytes } = options;
-      const { id: bundleId } = await findBundle(client, workspaceId, bundle);
+      const jobCacheDir = cacheDir ?? (await defaultCacheDir());
+      let bundleId: string;
+      try {
+        ({ id: bundleId } = await findBundle(client, workspaceId, bundle));
+      } catch (error) {
+        // The same rule as the version's own fallback: an outage, and the pinned version only.
+        const pinned =
+          !!offline && versionId !== undefined && offline.pinnedVersionId === versionId;
+        if (!pinned || !isOutage(error)) throw error;
+        const cached = await recallBundleName(client, jobCacheDir, workspaceId, bundle);
+        if (!cached)
+          throw new DeliveryError('cache_miss', 'Bundle name is not cached', { cause: error });
+        bundleId = cached;
+      }
       const delivery = await client.prepare({
         workspaceId,
         bundleId,
         ...(channel !== undefined ? { channel } : { versionId: versionId! }),
-        cacheDir,
+        cacheDir: jobCacheDir,
         reporter,
         offline,
         maxCacheBytes,
         materialize: false,
       });
+      // Recorded only once the version is in the cache. An offline job writes back the ID it just
+      // read, which restores the record if this job's own eviction removed it.
+      await rememberBundleName(client, jobCacheDir, workspaceId, bundle, bundleId);
       const verified = structuredClone(delivery.version);
       function prepare<T>(nativePrepare: (version: VerifiedVersion) => T): T;
       function prepare(destination: string, options?: PrepareOptions): ReturnType<typeof prepareFiles>;

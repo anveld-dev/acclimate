@@ -1,4 +1,4 @@
-import { useRef, useState, type ComponentProps, type RefObject } from 'react';
+import { useRef, useState, type RefObject } from 'react';
 import { Button } from './ui/button';
 import {
   AlertDialog,
@@ -55,17 +55,11 @@ export function LearningConfirm({
   description,
   onConfirm,
   disabled,
-  variant = 'outline',
-  size = 'default',
-  destructive = false,
 }: {
   label: string;
   description: string;
   onConfirm: () => void;
   disabled?: boolean;
-  variant?: ComponentProps<typeof Button>['variant'];
-  size?: ComponentProps<typeof Button>['size'];
-  destructive?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -74,8 +68,7 @@ export function LearningConfirm({
       <Button
         ref={trigger}
         type="button"
-        variant={variant}
-        size={size}
+        variant="outline"
         disabled={disabled}
         onClick={() => setOpen(true)}
       >
@@ -87,7 +80,6 @@ export function LearningConfirm({
         label={label}
         description={description}
         onConfirm={onConfirm}
-        destructive={destructive}
         returnFocusRef={trigger}
       />
     </>

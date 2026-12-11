@@ -5,24 +5,30 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import threading
-from typing import Any, Self, cast
+from typing import Any, Self
 from uuid import uuid4
 
 from .client import AcclimateClient, HttpTransport, _default_cache_dir, _token_scope
 from .delivery import (
+    DeliveryError,
     PreparedDelivery,
+    _ReceiptHooks,
+    _bundle_name_key,
+    _check_reporter_scope,
+    _fallback,
     _instructions,
+    _pins_version,
+    _recall_bundle_name,
+    _remember_bundle_name,
     _resolve_and_cache_with_binding,
     _stage_delivery,
     system_prompt,
     validate_payload,
 )
-from .errors import UsageError
-from .receipts import BoundDeliveryReporter, DeliveryReporter, lookup_delivery_binding
+from .errors import ApiError, TransportError, UsageError
+from .receipts import DeliveryReporter, lookup_delivery_binding
 from .types import (
     BundlePayload,
-    DeliveryReceiptRequest,
     OfflinePolicy,
     ReleaseResult,
     VerifiedVersion,
@@ -183,32 +189,52 @@ class Acclimate:
         offline: OfflinePolicy | None = None,
         max_cache_bytes: int = 20 * 1024 * 1024,
     ) -> "Job":
-        """Pin a verified channel version or exact version for one production job."""
+        """Pin a verified channel version or exact version for one production job.
+
+        Pass ``offline={"pinned_version_id": version_id}`` with the same ``version_id`` to run the
+        cached version when the service is unreachable. The bundle is then found by the ID an
+        earlier job recorded in the same cache directory.
+        """
         if channel is not None and version_id is not None:
             raise UsageError("Select exactly one channel or version_id", "selection")
         selected_channel = "stable" if channel is None and version_id is None else channel
-        bundle_id = self._bundle_id(bundle)
+        # Before the bundle lookup too, so a mismatched reporter is refused before any request.
+        _check_reporter_scope(reporter, self.client, self.workspace)
+        cache_dir = str(self.cache_dir)
+        found_online = True
+        try:
+            bundle_id = self._bundle_id(bundle)
+        except (TransportError, ApiError) as error:
+            # The same rule as the version's own fallback: an outage, and the pinned version only.
+            if not _fallback(error) or not _pins_version(offline, version_id):
+                raise
+            cached = _recall_bundle_name(self.client, cache_dir, self.workspace, bundle)
+            if cached is None:
+                raise DeliveryError("cache_miss", "Bundle name is not cached") from error
+            bundle_id = cached
+            found_online = False
         version, bound = _resolve_and_cache_with_binding(
             self.client,
             self.workspace,
             bundle_id,
             channel=selected_channel,
             version_id=version_id,
-            cache_dir=str(self.cache_dir),
+            cache_dir=cache_dir,
             offline=offline,
             max_cache_bytes=max_cache_bytes,
             reporter=reporter,
+            keep=(_bundle_name_key(self.client, self.workspace, bundle),),
         )
+        # Recorded only after the service named the bundle and its version is in the cache.
+        if found_online:
+            _remember_bundle_name(self.client, cache_dir, self.workspace, bundle, bundle_id)
         return Job(version, binding=bound)
 
 
-class Job:
+class Job(_ReceiptHooks):
     def __init__(self, version: VerifiedVersion, *, binding: Any = None):
-        self._binding = binding if binding is not None else lookup_delivery_binding(version)
+        self._bind_receipts(binding if binding is not None else lookup_delivery_binding(version))
         self._version = deepcopy(version)
-        self._started = False
-        self._started_receipt: DeliveryReceiptRequest | None = None
-        self._start_lock = threading.Lock()
 
     @property
     def version(self) -> VerifiedVersion:
@@ -224,28 +250,6 @@ class Job:
         """The full bundle rendered as the system prompt the learning loop scores."""
         return system_prompt(self._version["payload"])
 
-    def report_started(self) -> DeliveryReceiptRequest | None:
-        """Queue this job's start once and return a copy of its exact audit receipt."""
-        binding = self._binding
-        if binding is None:
-            return None
-        if isinstance(binding, BoundDeliveryReporter):
-            return binding.report_started_once()
-        with self._start_lock:
-            if not self._started:
-                self._started = True
-                try:
-                    receipt = binding.report_started()
-                    if isinstance(receipt, dict):
-                        self._started_receipt = cast(DeliveryReceiptRequest, dict(receipt))
-                except Exception:
-                    pass
-            return (
-                cast(DeliveryReceiptRequest, dict(self._started_receipt))
-                if self._started_receipt is not None
-                else None
-            )
-
     def cleanup(self) -> None:
         return None
 
@@ -257,4 +261,7 @@ class Job:
 
     def prepare(self, destination: str | Path | None = None) -> PreparedDelivery:
         """Stage the pinned payload using the SDK's delivery context manager."""
-        return _stage_delivery(self.version, destination, binding=self._binding)
+        # One `prepared` receipt per job, however often it is staged or handed to an integration.
+        return _stage_delivery(
+            self.version, destination, binding=self._binding, on_prepared=self._notify_prepared
+        )

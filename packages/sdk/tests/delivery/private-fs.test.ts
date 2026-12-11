@@ -4,6 +4,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readFile,
   readdir,
   realpath,
   rm,
@@ -113,6 +114,102 @@ test('dangling symlinks and non-directories are rejected for cacheDir and destin
   }
 });
 
+/** A writable directory whose path crosses a symlink only root could have made, such as macOS's /tmp. */
+async function systemSymlinkedDirectory(): Promise<string | undefined> {
+  for (const candidate of [tmpdir(), '/tmp', '/var/tmp', '/var/lock']) {
+    try {
+      if ((await realpath(candidate)) === candidate) continue;
+      await rm(await mkdtemp(join(candidate, 'acclimate-probe-')), { recursive: true });
+      return candidate;
+    } catch {
+      // Missing or read-only on this system.
+    }
+  }
+  return undefined;
+}
+
+test('a cacheDir and destination under a root-owned system symlink are accepted', async (t) => {
+  const linked = await systemSymlinkedDirectory();
+  if (!linked) return t.skip('this system has no writable directory behind a system symlink');
+  // Not passed through realpath: the path the application names still crosses the symlink.
+  const root = await mkdtemp(join(linked, 'acclimate-system-link-'));
+  const canonical = await realpath(root);
+  assert.notEqual(root, canonical);
+  try {
+    const cacheDir = join(root, 'cache');
+    const resolved = await resolveAndCache(
+      makeClient(),
+      { workspaceId: 'w', bundleId: 'b1', versionId: 'v1' },
+      { cacheDir },
+    );
+    assert.equal(resolved.payload.files[0]?.text, 'Private FS.');
+    assert.equal((await stat(cacheDir)).mode & 0o777, 0o700);
+    // Entries are written under the canonical path, so later reads cross no symlink.
+    assert.ok((await readdir(join(canonical, 'cache'))).length >= 2);
+
+    const destination = join(root, 'job');
+    const prepared = await prepareFiles(verified, destination);
+    assert.equal((await stat(destination)).mode & 0o777, 0o700);
+    assert.deepEqual(
+      prepared.files.map((file) => file.absolutePath),
+      [join(canonical, 'job', 'instructions.md')],
+    );
+    assert.equal(await readFile(prepared.files[0]!.absolutePath, 'utf8'), 'Private FS.');
+    await prepared.cleanup();
+
+    const delivery = await makeClient().prepare({
+      workspaceId: 'w',
+      bundleId: 'b1',
+      versionId: 'v1',
+      cacheDir,
+      destination: join(root, 'delivery'),
+    });
+    assert.equal(delivery.directory, join(canonical, 'delivery'));
+    assert.equal(delivery.files[0]?.absolutePath, join(canonical, 'delivery', 'instructions.md'));
+    await delivery.cleanup();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a symlink the current user created is rejected anywhere in the path, and named', async (t) => {
+  const refuses = (code: string, at: string) => (error: unknown) =>
+    error instanceof DeliveryError && error.code === code && error.message.endsWith(`: ${at}`);
+  const selection = { workspaceId: 'w', bundleId: 'b1', versionId: 'v1' };
+  const cases = [await mkdtemp(join(await realpath(tmpdir()), 'acclimate-user-link-'))];
+  // The same links below a system symlink: following /tmp must not relax the rest of the walk.
+  const linked = await systemSymlinkedDirectory();
+  if (linked) cases.push(await mkdtemp(join(linked, 'acclimate-user-link-')));
+  else t.diagnostic('this system has no writable directory behind a system symlink');
+  try {
+    for (const root of cases) {
+      const canonical = await realpath(root);
+      await mkdir(join(root, 'real', 'nested'), { recursive: true, mode: 0o700 });
+      await symlink(join(canonical, 'real'), join(root, 'absolute'));
+      await symlink('real', join(root, 'relative'));
+      await symlink(join(canonical, 'real'), join(root, 'real', 'nested', 'deep'));
+      for (const [path, at] of [
+        [join(root, 'absolute'), join(canonical, 'absolute')],
+        [join(root, 'absolute', 'cache'), join(canonical, 'absolute')],
+        [join(root, 'relative', 'cache'), join(canonical, 'relative')],
+        [join(root, 'real', 'nested', 'deep', 'cache'), join(canonical, 'real', 'nested', 'deep')],
+      ] as const) {
+        await assert.rejects(
+          resolveAndCache(makeClient(), selection, { cacheDir: path }),
+          refuses('unsafe_cache', at),
+          path,
+        );
+        await assert.rejects(prepareFiles(verified, path), refuses('unsafe_destination', at), path);
+      }
+      // Nothing was created through a refused link.
+      assert.deepEqual(await readdir(join(root, 'real')), ['nested']);
+      assert.deepEqual(await readdir(join(root, 'real', 'nested')), ['deep']);
+    }
+  } finally {
+    for (const root of cases) await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('loadEntry self-heals corrupt entry.json without swallowing unsafe_cache symlinks', async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'acclimate-cache-heal-'));
   const cacheDir = join(root, 'cache');
@@ -162,4 +259,64 @@ test('prepareNativeFiles creates a canonical realpath cwd', async () => {
   } finally {
     await staged.cleanup();
   }
+});
+
+test('a system link is one nobody else could have placed, and root trusts only links held in /', async (t) => {
+  const { ensurePrivateDirectory, privateFsInternals } = await import('../../src/private-fs.js');
+  const saved = { ...privateFsInternals };
+  t.after(() => Object.assign(privateFsInternals, saved));
+  // Stand in for root: this user's links, in directories only this user can write, count as
+  // system links.
+  privateFsInternals.systemUid = process.getuid!();
+  privateFsInternals.runsAsRoot = () => false;
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'acclimate-system-link-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const refused = (path: string) =>
+    assert.rejects(
+      ensurePrivateDirectory(path, 'unsafe_cache'),
+      (error: unknown) => error instanceof DeliveryError && error.code === 'unsafe_cache',
+    );
+  await mkdir(join(root, 'real', 'inner'), { recursive: true, mode: 0o700 });
+  await mkdir(join(root, 'holder', 'sub'), { recursive: true, mode: 0o755 });
+  await chmod(join(root, 'holder'), 0o755);
+  await symlink('../real', join(root, 'holder', 'link'));
+  await symlink('link', join(root, 'holder', 'chained'));
+  await symlink('../../real/./inner', join(root, 'holder', 'sub', 'dotted'));
+  await symlink('loop-b', join(root, 'holder', 'loop-a'));
+  await symlink('loop-a', join(root, 'holder', 'loop-b'));
+
+  // Relative, chained and `..` targets are walked part by part to the real directory.
+  assert.equal(
+    await ensurePrivateDirectory(join(root, 'holder', 'link', 'cache'), 'unsafe_cache'),
+    join(root, 'real', 'cache'),
+  );
+  assert.equal(
+    await ensurePrivateDirectory(join(root, 'holder', 'chained', 'cache'), 'unsafe_cache'),
+    join(root, 'real', 'cache'),
+  );
+  assert.equal(
+    await ensurePrivateDirectory(join(root, 'holder', 'sub', 'dotted', 'cache'), 'unsafe_cache'),
+    join(root, 'real', 'inner', 'cache'),
+  );
+  await refused(join(root, 'holder', 'loop-a', 'cache'));
+
+  // Sticky or not: someone who can add entries to the holding directory could plant a hard link
+  // to a root-owned symlink there.
+  for (const mode of [0o777, 0o1777, 0o770, 0o720, 0o702]) {
+    await chmod(join(root, 'holder'), mode);
+    await refused(join(root, 'holder', 'link', `cache-${mode.toString(8)}`));
+  }
+  await chmod(join(root, 'holder'), 0o755);
+  assert.deepEqual(await readdir(join(root, 'real')), ['cache', 'inner']);
+
+  // Root owns every link its own tools create, so ownership marks nothing for a root process.
+  privateFsInternals.runsAsRoot = () => true;
+  await refused(join(root, 'holder', 'link', 'cache'));
+  // A missing directory is not created when the caller only reads.
+  privateFsInternals.runsAsRoot = () => false;
+  await assert.rejects(
+    ensurePrivateDirectory(join(root, 'real', 'absent', 'deeper'), 'unsafe_cache', { create: false }),
+    (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT',
+  );
+  assert.deepEqual(await readdir(join(root, 'real')), ['cache', 'inner']);
 });

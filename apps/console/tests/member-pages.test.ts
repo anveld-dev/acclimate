@@ -5,6 +5,7 @@ import { readMembershipPage, accessCommand } from '../src/server/access-core';
 const userId = '12345678-1234-4234-8234-123456789012';
 const env = {
   ...consoleEnvironment,
+  CONSOLE_ALLOW_EDITS: 'true',
   CONSOLE_SERVICE_TOKEN: 'fixture',
   CONSOLE_SESSION_TOKEN: 'session',
 };

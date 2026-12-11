@@ -16,7 +16,7 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { usePendingChanges } from './pending-changes';
 import { AccountMenu } from './account-menu';
-import { WorkspaceCreate } from './workspace-create';
+import { WorkspaceCreate, offersWorkspaceCreation } from './workspace-create';
 import { ConsoleLink, consoleDestination } from './console-link';
 import { workspaceHref, bundleViewLabels, bundleDetailLabel, type BundleView } from '../navigation';
 import { useNavigation } from './use-navigation';
@@ -29,8 +29,6 @@ import {
   WorkspaceNavigationRail,
   workspaceRoleLabel,
 } from './workspace-navigation-rail';
-
-export { WorkspaceNavigationRail };
 
 export function Shell({ children }: { children: ReactNode }) {
   const nav = useNavigation();
@@ -217,7 +215,7 @@ export function Shell({ children }: { children: ReactNode }) {
     document.title = title;
   }, [nav?.workspaceId, nav?.workspaceName, nav?.bundleName, detailLabel, viewLabel, pathname]);
   const projects = nav?.access.ok ? nav.access.projects : [];
-  const canCreate = Boolean(nav?.access.ok && nav.access.canCreateWorkspace);
+  const canCreate = offersWorkspaceCreation(nav?.access);
   function hasDuplicateName(project: (typeof projects)[number]) {
     return projects.some((other) => other.id !== project.id && other.name === project.name);
   }
@@ -366,7 +364,6 @@ export function Shell({ children }: { children: ReactNode }) {
               {nav && (
                 <WorkspaceCreate
                   access={nav.access}
-                  showHeading={false}
                   onPendingChange={setCreationPending}
                   onCreated={(id) => {
                     setCreating(false);

@@ -16,7 +16,7 @@ import ssl
 import subprocess
 import sys
 
-from scripts.local.stack import ROOT, existing_file, locked_state, project_suffix, write_file
+from scripts.local.state import ROOT, existing_file, locked_state, project_suffix, write_file
 
 
 def fingerprints(certificate):

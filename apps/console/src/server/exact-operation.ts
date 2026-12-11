@@ -46,7 +46,6 @@ async function request(
   fetcher: typeof fetch,
 ) {
   requireSession(env);
-  if (!env.CONSOLE_SERVICE_TOKEN) throw Error('Service is not configured.');
   const response = await fetcher(new URL(path, env.CONSOLE_SERVICE_URL!), {
     method,
     redirect: 'manual',

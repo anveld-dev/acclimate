@@ -5,28 +5,24 @@ import subprocess
 
 
 FULL = frozenset({"full", "unit", "bdd"})
-DOCS_SITE_FILES = {
-    "CONTEXT.md",
-    "docs/development.md",
-    "docs/getting-started.md",
-    "docs/releasing.md",
-    "apps/console/README.md",
-    "deploy/README.md",
-    "deploy/sign-in.md",
-    "deploy/keycloak/README.md",
-}
-DOC_FILES = DOCS_SITE_FILES | {
-    "docs/site/build-info.json",
-    "docs/site/site-manifest.json",
-    "features/README.md",
+DOC_FILES = {
     "README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
     "AGENTS.md",
+    "CONTEXT.md",
     "docs/README.md",
+    "docs/development.md",
+    "docs/getting-started.md",
+    "docs/releasing.md",
+    "apps/console/README.md",
     "apps/docs/README.md",
+    "deploy/README.md",
+    "deploy/sign-in.md",
+    "deploy/keycloak/README.md",
+    "features/README.md",
 }
 DOC_SECTIONS = {"docs/architecture", "docs/design"}
 
@@ -41,25 +37,10 @@ def is_example_doc(path):
 
 
 def documentation(path):
-    if path.as_posix() in DOC_FILES or is_example_doc(path) or path.is_relative_to("docs/site/source"):
-        return True
-    if path.is_relative_to("docs/site"):
-        return path.suffix == ".html"
-    if path.is_relative_to("docs/site-src"):
-        return path.suffix in {".md", ".html", ".css", ".js", ".json"}
-    return path.suffix == ".md" and any(path.is_relative_to(section) for section in DOC_SECTIONS)
-
-
-def is_docs_site_input(path):
-    if path.as_posix() in DOCS_SITE_FILES:
-        return True
-    if path.is_relative_to("docs/site") or path.is_relative_to("docs/site-src"):
+    """Whether a path selects no job. The workflow checks Markdown links on every run."""
+    if path.as_posix() in DOC_FILES or is_example_doc(path):
         return True
     return path.suffix == ".md" and any(path.is_relative_to(section) for section in DOC_SECTIONS)
-
-
-def requires_docs_site(paths):
-    return any(is_docs_site_input(PurePosixPath(path)) for path in paths)
 
 
 def required_jobs(paths):
@@ -100,9 +81,7 @@ if __name__ == "__main__":
     base = os.environ.get("PR_BASE_SHA") if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
     paths = changed_paths(base)
     jobs = required_jobs(paths)
-    docs_site = requires_docs_site(paths)
-    print("Selected checks:", ", ".join(sorted(jobs | ({"docs_site"} if docs_site else set()) | {"docs"})))
+    print("Selected checks:", ", ".join(sorted(jobs | {"docs"})))
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for name in sorted(FULL):
             print(f"{name}={str(name in jobs).lower()}", file=output)
-        print(f"docs_site={str(docs_site).lower()}", file=output)

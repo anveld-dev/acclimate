@@ -44,17 +44,21 @@ Send `system_prompt(job.version["payload"])` as your system message, as [Jobs](/
 | --- | --- |
 | `Acclimate.from_env(*, cache_dir=None, scope=None, connection_id=None, transport=None)` | Reads the three environment variables |
 | `Acclimate(url=None, workspace=None, token=None, *, cache_dir=None, scope=None, connection_id=None, transport=None)` | Takes the values as arguments, each falling back to its variable when `None` |
-| `acclimate.job(bundle, *, channel=None, version_id=None, reporter=None, offline=None, max_cache_bytes=20971520)` | Finds the bundle, resolves the release (or inspects `version_id`), downloads and verifies the version and returns a `Job` (`channel="stable"` when neither `channel` nor `version_id` is passed) |
+| `acclimate.job(bundle, *, channel=None, version_id=None, reporter=None, offline=None, max_cache_bytes=20971520)` | Finds the bundle, resolves the release (or inspects `version_id`), downloads and verifies the version and returns a `Job` (`channel="stable"` when neither `channel` nor `version_id` is passed). With `version_id` and `offline={"pinned_version_id": version_id}`, it runs the cached version when the service is unreachable. |
 | `acclimate.release(bundle, payload, *, channel="stable", reason)` | Uploads and releases the payload, as [`release`](/docs/reference/typescript-sdk#jobs) does in TypeScript |
 | `acclimate.rollback(bundle, *, channel="stable", reason)` | Releases the version the channel served before its latest release |
 
 On each call, `job()`, `release()` and `rollback()` list the workspace's bundles page by page and use the one with that name. They raise `UsageError` with field `bundle` when no bundle or more than one bundle has it, as `findBundle` does in TypeScript. `release()` and `rollback()` return a `ReleaseResult` dictionary with the TypeScript keys, and a moved channel raises `ApiError` with code `revision_conflict`. `acclimate.client` is the underlying `AcclimateClient`.
+
+Each `job()` records the bundle's ID in the cache under its name, so a later `job()` with `version_id` and `offline` can find the bundle when the service is unreachable. See [Prepare a job](#prepare-a-job).
 
 | Job member | What it is |
 | --- | --- |
 | `version` | The verified version, with metadata at `version["version"]` and files at `version["payload"]["files"]` |
 | `system_prompt` | The whole bundle as one system message, as `system_prompt()` renders it |
 | `instructions` | The instruction files only, joined by a blank line |
+| `report_started()` | Queues the job's start receipt once, or returns `None` without a reporter |
+| `cleanup()` | Idempotent cleanup hook so `job` can be passed straight to any [integration's](#async-client-and-framework-integrations) `prepare(job)` |
 | `prepare(destination=None)` | Writes the version's files into a private directory and returns what `client.prepare` returns |
 
 ## Client
@@ -72,7 +76,7 @@ The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#
 | Argument | Value |
 | --- | --- |
 | `base_url`, `token`, `scope` | As `baseUrl`, `token` and `scope`. Never use a token as `scope`. |
-| `retries` | 0 to 3 resends of a write with an idempotency key. Reads are not retried. |
+| `retries` | 0 to 3 resends (with capped backoff, honoring `Retry-After`) of a write with an idempotency key after a transport failure, HTTP 429 or HTTP 5xx. Reads are not retried. |
 | `timeout` | Seconds per request, up to 120 |
 | `max_payload_bytes`, `max_json_response_bytes` | Up to 2 MiB and 8 MiB |
 | `connection_id` | The connection's UUID, when reading for a connection |
@@ -91,13 +95,18 @@ The arguments mean what the [TypeScript options](/docs/reference/typescript-sdk#
 | `destination` | A new temporary directory by default (when `materialize=True`) |
 | `offline` | `{"pinned_version_id": version_id}` allows the [offline fallback](/docs/reference/typescript-sdk#cache-and-offline-fallback) |
 | `max_cache_bytes` | Size the cache is trimmed to, at most 1 GiB |
-| `reporter` | A [`DeliveryReporter`](#receipts) |
+| `reporter` | A [`DeliveryReporter`](#receipts). One built for another workspace or connection raises `UsageError` with field `reporter` before anything is requested |
 
 The result (`PreparedDelivery` when `materialize=True`, or `Delivery` when `materialize=False`) is a context manager with an idempotent, thread-safe `cleanup()` that removes any staged files when the block exits. For a background job, keep the object and call `cleanup()` after the job has stopped and its result is saved. Its members match the [TypeScript result](/docs/reference/typescript-sdk#prepare-a-job) in snake_case: `version`, `system_prompt`, `instructions`, `report_started()`, `cleanup()`, and (when `materialize=True`) `skill_files`, `files` and `directory`. `version["stale"]` is true when the version came from the offline cache.
 
 ```python
 client.prepare(workspace_id, bundle_id, version_id=pinned, offline={"pinned_version_id": pinned})
+acclimate.job("Support agent", version_id=pinned, offline={"pinned_version_id": pinned})
 ```
+
+`acclimate.job()` falls back the same way. It looks up the bundle's name on every call. When that lookup fails with a transport failure or an HTTP 502, 503 or 504, and `offline` pins the `version_id` passed, it reads the ID an earlier `job()` recorded in the same `cache_dir` with the same `scope` and `connection_id`. Without that record it raises `DeliveryError` with code `cache_miss`. Without `offline`, for a channel, for another version or after any other error, it raises the lookup's error. The Python and TypeScript SDKs keep separate caches, so a job run in one does not record the name for the other.
+
+`cache_dir` and `destination` must be private to the current user. A symlink in their path is refused unless only root could have created it, as with `/tmp` on macOS: root owns the link and the directory holding it, and nobody else can write that directory. Unlike TypeScript, Python returns file paths under the `destination` you passed, not its canonical path.
 
 ### Methods
 
@@ -143,6 +152,8 @@ The learning methods are the snake_case forms of the [TypeScript learning method
 
 - `AsyncAcclimateClient` has full method parity with `AcclimateClient` (including `prepare(..., materialize=False)` returning `AsyncDelivery` and `materialize=True` returning `AsyncPreparedDelivery`), and `AsyncAcclimate` / `AsyncJob` mirror `Acclimate` / `Job` for `asyncio` with zero third-party dependencies.
 - `acclimate.integrations` ships zero-dependency adapters for Claude Agent SDK (`acclimate.integrations.claude`), OpenAI Agents SDK (`acclimate.integrations.openai_agents`), LangChain / LangGraph (`acclimate.integrations.langchain`), and PydanticAI (`acclimate.integrations.pydantic_ai`).
+- Each adapter's `prepare(source)` takes a `Job` or `AsyncJob`, the result of `client.prepare`, or a verified version. Pass the job itself: `job.version` is a copy that carries no receipts. Any other input raises `UsageError` with field `source`.
+- `claude.prepare(source, base_dir=...)` also copies the project's Claude settings from the absolute `base_dir`, as [`baseDir`](/docs/guides/coding-agents) does in TypeScript. A symlink in the path to `base_dir` is refused with `DeliveryError` code `invalid_overlay` unless only root could have created it, as with `/tmp` on macOS, and no symlink below `base_dir` is followed. The TypeScript plugin follows a symlink in the path to `baseDir`.
 
 Use a [wheel built from the current checkout](/docs/get-started/install#build-only-the-python-wheel) for these APIs. `cleanup()` is idempotent and thread-safe across `PreparedFiles`, `PreparedDelivery`, `AsyncDelivery`, `AsyncPreparedDelivery` and `acclimate.integrations` adapters. Still assign cleanup ownership cleanly in cancellable async workflows: if a task is canceled while its async exit is waiting on a worker thread, cleanup may be skipped, so keep a reference to the prepared object and have a supervising task await `cleanup()` on `AsyncDelivery` / `AsyncPreparedDelivery` or `acleanup()` on the framework adapter after the canceled task stops.
 

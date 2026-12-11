@@ -38,7 +38,8 @@
           },
           "text": {
             "type": "string",
-            "maxLength": 262144
+            "maxLength": 262144,
+            "description": "The file's content. A NUL character (U+0000) is rejected."
           }
         }
       }

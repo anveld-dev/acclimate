@@ -8,7 +8,6 @@ import { isUuid } from '../lib/identifiers';
 import { shortId } from '../lib/format';
 import { WorkspaceInvitationsPanel } from './workspace-invitations-panel';
 
-export { WorkspaceInvitationsPanel };
 import { Panel } from './panel';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { Button } from './ui/button';
@@ -64,13 +63,53 @@ const ROLES = [
   { value: 'admin', label: 'Administrator', description: 'Manage content and members' },
 ] as const;
 type Role = (typeof ROLES)[number]['value'];
+type RoleChangeReason = 'self' | 'administrator';
+
+/**
+ * Why a role change needs confirmation before it applies: it changes your own role, or it lowers
+ * an administrator. Promotions and changes between viewer and editor apply on one click.
+ */
+export function roleChangeConfirmation(
+  member: { id: string; role: string | null },
+  role: string,
+  identityId: string,
+): RoleChangeReason | null {
+  if (role === member.role) return null;
+  if (member.id === identityId) return 'self';
+  if (member.role === 'admin') return 'administrator';
+  return null;
+}
+
+/** The confirmation's title and consequence for a role change that needs one. */
+export function roleChangeCopy(
+  reason: RoleChangeReason,
+  member: { role: string | null },
+  name: string,
+  role: string,
+) {
+  const losesManagement = member.role === 'admin' && role !== 'admin';
+  const target = roleName(role);
+  if (reason === 'self')
+    return {
+      title: 'Change your own role?',
+      description: losesManagement
+        ? `You will become ${target} and can no longer manage members of this workspace. Another administrator must restore your access.`
+        : `You will become ${target} in this workspace.`,
+    };
+  return {
+    title: 'Change administrator role?',
+    description: losesManagement
+      ? `${name} will become ${target} and can no longer manage members of this workspace.`
+      : `${name} will become ${target}.`,
+  };
+}
 
 export function WorkspaceMembers({
   workspaceId,
   initial,
 }: {
   workspaceId: string;
-  initial?: AccessState;
+  initial: AccessState;
 }) {
   const router = useRouter();
   const [access, setAccess] = useState(initial);
@@ -85,18 +124,27 @@ export function WorkspaceMembers({
   const identityTrigger = useRef<HTMLButtonElement>(null);
   const [identityMember, setIdentityMember] = useState<VerifiedUser>();
   const [removing, setRemoving] = useState<VerifiedUser>();
+  const [roleChange, setRoleChange] = useState<{
+    member: VerifiedUser;
+    role: Role;
+    reason: RoleChangeReason;
+  }>();
+  const [revokingInvitation, setRevokingInvitation] = useState<Invitation>();
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const addTrigger = useRef<HTMLButtonElement>(null);
   const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
   const removalTrigger = useRef<HTMLButtonElement | null>(null);
+  const roleTriggers = useRef(new Map<string, HTMLButtonElement>());
+  const roleChangeTrigger = useRef<HTMLButtonElement | null>(null);
+  const invitationRevokeTrigger = useRef<HTMLElement | null>(null);
   const generation = useRef(0);
   const readEpoch = useRef(0);
   const loadedPages = useRef(1);
   const currentProject = useRef(workspaceId);
   const feedbackScope = useRef({
     workspaceId,
-    identityId: initial?.ok ? initial.identity.userId : undefined,
+    identityId: initial.ok ? initial.identity.userId : undefined,
   });
   currentProject.current = workspaceId;
 
@@ -108,15 +156,14 @@ export function WorkspaceMembers({
   );
 
   useEffect(() => {
-    let active = true;
-    const identityId = initial?.ok ? initial.identity.userId : undefined;
+    const identityId = initial.ok ? initial.identity.userId : undefined;
     const sameIdentity =
       feedbackScope.current.workspaceId === workspaceId &&
       feedbackScope.current.identityId === identityId;
     // Polls may refresh rows without interrupting an action or clearing feedback.
     if (
       sameIdentity &&
-      initial?.ok &&
+      initial.ok &&
       initial.projects.some((p) => p.id === workspaceId && p.role === 'admin')
     ) {
       if (loadedPages.current === 1) setAccess(initial);
@@ -132,21 +179,12 @@ export function WorkspaceMembers({
     setAccess(initial);
     setAdding(false);
     setRemoving(undefined);
+    setRoleChange(undefined);
+    setRevokingInvitation(undefined);
     setPending(false);
     setEmail('');
     setRole('viewer');
     setMessage('');
-    if (!initial)
-      void readWorkspaceAccess({ data: { workspaceId } })
-        .then((value) => {
-          if (active) setAccess(value);
-        })
-        .catch(() => {
-          if (active) setMessage('Could not load members. Retrying automatically.');
-        });
-    return () => {
-      active = false;
-    };
   }, [workspaceId, initial]);
 
   async function run(command: AccessCommand) {
@@ -174,6 +212,7 @@ export function WorkspaceMembers({
         document.getElementById('member-search')?.focus();
       setAdding(false);
       setRemoving(undefined);
+      setRoleChange(undefined);
     } catch {
       if (scope === currentProject.current && version === generation.current)
         setMessage('Could not confirm the change. Check the member list before trying again.');
@@ -183,7 +222,7 @@ export function WorkspaceMembers({
   }
 
   async function loadMore() {
-    if (pending || !access?.ok || !access.nextMemberCursor) return;
+    if (pending || !access.ok || !access.nextMemberCursor) return;
     const scope = workspaceId;
     const version = generation.current;
     readEpoch.current += 1;
@@ -199,7 +238,7 @@ export function WorkspaceMembers({
       }
       loadedPages.current += 1;
       setAccess((old) =>
-        old?.ok
+        old.ok
           ? {
               ...old,
               members: [
@@ -230,7 +269,9 @@ export function WorkspaceMembers({
   }
 
   const allowed =
-    access?.ok && access.projects.some((p) => p.id === workspaceId && p.role === 'admin');
+    access.ok && access.projects.some((p) => p.id === workspaceId && p.role === 'admin');
+  // A read-only console refuses every membership and invitation change, so it lists without them.
+  const editable = allowed && access.editsEnabled;
 
   async function readMemberWindow(scope: string): Promise<AccessState> {
     const pages = loadedPages.current;
@@ -342,7 +383,7 @@ export function WorkspaceMembers({
   }, [workspaceId, allowed, initial]);
 
   async function invite(command: InvitationCommand) {
-    if (pending || !allowed) return;
+    if (pending || !editable) return;
     const version = generation.current;
     readEpoch.current += 1;
     const scope = workspaceId;
@@ -356,6 +397,7 @@ export function WorkspaceMembers({
         return;
       }
       setAdding(false);
+      setRevokingInvitation(undefined);
       setMessage(
         command.kind === 'revoke'
           ? 'Invitation revoked.'
@@ -377,8 +419,17 @@ export function WorkspaceMembers({
       if (version === generation.current) setPending(false);
     }
   }
-  const members = (access?.ok && access.members) || [];
-  const workspaceName = access?.ok
+  function membershipCommand(member: VerifiedUser, role: Role): AccessCommand {
+    return {
+      kind: 'setMembership',
+      workspaceId,
+      userId: member.id,
+      role,
+      confirmedIdentity: { issuer: member.issuer, subject: member.subject },
+    };
+  }
+  const members = (access.ok && access.members) || [];
+  const workspaceName = access.ok
     ? (access.projects.find((project) => project.id === workspaceId)?.name ?? workspaceId)
     : workspaceId;
   const search = query.trim().toLowerCase();
@@ -403,7 +454,8 @@ export function WorkspaceMembers({
         title="Members"
         description="Choose who can view, edit, and manage this workspace."
         actions={
-          allowed && (
+          allowed &&
+          (editable ? (
             <div className="member-invite-action">
               <Button
                 ref={addTrigger}
@@ -425,17 +477,19 @@ export function WorkspaceMembers({
                 </p>
               )}
             </div>
-          )
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              Member changes are disabled for this console.
+            </p>
+          ))
         }
       />
-      {access && !allowed ? (
+      {!allowed ? (
         <p role="alert" className="rounded-lg border p-4">
           {!access.ok
             ? access.message
             : 'Workspace membership management requires a workspace administrator.'}
         </p>
-      ) : !access ? (
-        <p role="status">{message || 'Loading members…'}</p>
       ) : (
         <Panel
           className="workspace-members-panel"
@@ -538,69 +592,80 @@ export function WorkspaceMembers({
                     </TableCell>
                     <TableCell>
                       <span className="members-cell-label">Role</span>
-                      <DropdownMenu modal={false}>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-disabled={pending}
-                            aria-busy={pending}
-                            onPointerDown={(event) => {
-                              if (pending) event.preventDefault();
-                            }}
-                            onKeyDown={(event) => {
-                              if (
-                                pending &&
-                                ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key)
-                              )
-                                event.preventDefault();
-                            }}
-                            className="member-role-trigger"
-                            aria-label={`Role for ${memberName(member)}, user ID ${member.id}: ${roleName(member.role)}`}
-                          >
-                            <StatusBadge>{roleName(member.role)}</StatusBadge>
-                            <ChevronDown
-                              aria-hidden="true"
-                              className="size-3.5 text-muted-foreground"
-                            />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start" className="member-role-menu">
-                          <DropdownMenuLabel>{memberName(member)}</DropdownMenuLabel>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuRadioGroup
-                            value={member.role ?? ''}
-                            onValueChange={(value) => {
-                              if (value !== member.role)
-                                void run({
-                                  kind: 'setMembership',
-                                  workspaceId,
-                                  userId: member.id,
-                                  role: value as Role,
-                                  confirmedIdentity: {
-                                    issuer: member.issuer,
-                                    subject: member.subject,
-                                  },
-                                });
-                            }}
-                          >
-                            {ROLES.map((option) => (
-                              <DropdownMenuRadioItem
-                                key={option.value}
-                                value={option.value}
-                                disabled={pending}
-                              >
-                                <span>
-                                  <span className="block font-medium">{option.label}</span>
-                                  <span className="block text-muted-foreground">
-                                    {option.description}
+                      {editable ? (
+                        <DropdownMenu modal={false}>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-disabled={pending}
+                              aria-busy={pending}
+                              onPointerDown={(event) => {
+                                if (pending) event.preventDefault();
+                              }}
+                              onKeyDown={(event) => {
+                                if (
+                                  pending &&
+                                  ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key)
+                                )
+                                  event.preventDefault();
+                              }}
+                              className="member-role-trigger"
+                              ref={(node) => {
+                                if (node) roleTriggers.current.set(member.id, node);
+                                else roleTriggers.current.delete(member.id);
+                              }}
+                              aria-label={`Role for ${memberName(member)}, user ID ${member.id}: ${roleName(member.role)}`}
+                            >
+                              <StatusBadge>{roleName(member.role)}</StatusBadge>
+                              <ChevronDown
+                                aria-hidden="true"
+                                className="size-3.5 text-muted-foreground"
+                              />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" className="member-role-menu">
+                            <DropdownMenuLabel>{memberName(member)}</DropdownMenuLabel>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuRadioGroup
+                              value={member.role ?? ''}
+                              onValueChange={(value) => {
+                                if (value === member.role) return;
+                                const reason = roleChangeConfirmation(
+                                  member,
+                                  value,
+                                  access.identity.userId,
+                                );
+                                if (!reason) {
+                                  void run(membershipCommand(member, value as Role));
+                                  return;
+                                }
+                                setMessage('');
+                                roleChangeTrigger.current =
+                                  roleTriggers.current.get(member.id) ?? null;
+                                setRoleChange({ member, role: value as Role, reason });
+                              }}
+                            >
+                              {ROLES.map((option) => (
+                                <DropdownMenuRadioItem
+                                  key={option.value}
+                                  value={option.value}
+                                  disabled={pending}
+                                >
+                                  <span>
+                                    <span className="block font-medium">{option.label}</span>
+                                    <span className="block text-muted-foreground">
+                                      {option.description}
+                                    </span>
                                   </span>
-                                </span>
-                              </DropdownMenuRadioItem>
-                            ))}
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                                </DropdownMenuRadioItem>
+                              ))}
+                            </DropdownMenuRadioGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      ) : (
+                        <StatusBadge>{roleName(member.role)}</StatusBadge>
+                      )}
                     </TableCell>
                     <TableCell className="text-right">
                       <span className="members-cell-label">Actions</span>
@@ -626,33 +691,22 @@ export function WorkspaceMembers({
                           <TooltipContent>Member actions</TooltipContent>
                         </Tooltip>
                         <DropdownMenuContent align="end">
-                          <DropdownMenuLabel className="break-words">
-                            {memberName(member)}
-                          </DropdownMenuLabel>
-                          <DropdownMenuItem
-                            onSelect={() => {
+                          <MemberActionItems
+                            name={memberName(member)}
+                            editable={editable}
+                            onIdentity={() => {
                               identityTrigger.current =
                                 actionTriggers.current.get(member.id) ?? null;
                               setIdentityMember(member);
                             }}
-                          >
-                            Identity details
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onSelect={() => void copyUserId(member)}>
-                            Copy user ID
-                          </DropdownMenuItem>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            className="text-destructive"
-                            onSelect={() => {
+                            onCopy={() => void copyUserId(member)}
+                            onRemove={() => {
                               setMessage('');
                               removalTrigger.current =
                                 actionTriggers.current.get(member.id) ?? null;
                               setRemoving(member);
                             }}
-                          >
-                            Remove access
-                          </DropdownMenuItem>
+                          />
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </TableCell>
@@ -722,23 +776,29 @@ export function WorkspaceMembers({
           invitations={invitations}
           mailAvailable={mailAvailable}
           invitationError={invitationError}
+          editsEnabled={editable}
           pending={pending}
           roleName={roleName}
           onInvite={(command) => void invite(command)}
+          onRevoke={(invitation, trigger) => {
+            setMessage('');
+            invitationRevokeTrigger.current = trigger;
+            setRevokingInvitation(invitation);
+          }}
         />
       )}
-      {message && !adding && !removing && (
+      {message && !adding && !removing && !roleChange && !revokingInvitation && (
         <p role="status" className="member-feedback">
           {message}
         </p>
       )}
       <Dialog
-        open={adding && Boolean(allowed)}
+        open={adding && editable}
         onOpenChange={(open) => {
           if (!pending) setAdding(open);
         }}
       >
-        <DialogContent returnFocusRef={addTrigger} className="member-add-dialog">
+        <DialogContent returnFocusRef={addTrigger}>
           <DialogHeader>
             <DialogTitle>Invite member</DialogTitle>
             <DialogDescription>
@@ -812,7 +872,7 @@ export function WorkspaceMembers({
         </DialogContent>
       </Dialog>
       <AlertDialog
-        open={Boolean(removing && allowed)}
+        open={Boolean(removing && editable)}
         onOpenChange={(open) => {
           if (!pending && !open) setRemoving(undefined);
         }}
@@ -859,7 +919,170 @@ export function WorkspaceMembers({
           )}
         </AlertDialogContent>
       </AlertDialog>
+      <AlertDialog
+        open={Boolean(roleChange && editable)}
+        onOpenChange={(open) => {
+          if (!pending && !open) setRoleChange(undefined);
+        }}
+      >
+        <AlertDialogContent returnFocusRef={roleChangeTrigger}>
+          {roleChange && (
+            <RoleChangeConfirmation
+              change={roleChange}
+              name={memberName(roleChange.member)}
+              pending={pending}
+              message={message}
+              onConfirm={() => void run(membershipCommand(roleChange.member, roleChange.role))}
+            />
+          )}
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog
+        open={Boolean(revokingInvitation && editable)}
+        onOpenChange={(open) => {
+          if (!pending && !open) setRevokingInvitation(undefined);
+        }}
+      >
+        <AlertDialogContent returnFocusRef={invitationRevokeTrigger}>
+          {revokingInvitation && (
+            <InvitationRevokeConfirmation
+              invitation={revokingInvitation}
+              roleName={roleName(revokingInvitation.role)}
+              pending={pending}
+              message={message}
+              onConfirm={() =>
+                void invite({ kind: 'revoke', workspaceId, id: revokingInvitation.id })
+              }
+            />
+          )}
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
+  );
+}
+
+/** A member's action menu: identity reads always, and removal only when the console allows edits. */
+export function MemberActionItems({
+  name,
+  editable,
+  onIdentity,
+  onCopy,
+  onRemove,
+}: {
+  name: string;
+  editable: boolean;
+  onIdentity: () => void;
+  onCopy: () => void;
+  onRemove: () => void;
+}) {
+  return (
+    <>
+      <DropdownMenuLabel className="break-words">{name}</DropdownMenuLabel>
+      <DropdownMenuItem onSelect={onIdentity}>Identity details</DropdownMenuItem>
+      <DropdownMenuItem onSelect={onCopy}>Copy user ID</DropdownMenuItem>
+      {editable && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem className="text-destructive" onSelect={onRemove}>
+            Remove access
+          </DropdownMenuItem>
+        </>
+      )}
+    </>
+  );
+}
+
+/** The body of the confirmation shown before a role change that needs one. */
+export function RoleChangeConfirmation({
+  change,
+  name,
+  pending,
+  message,
+  onConfirm,
+}: {
+  change: { member: VerifiedUser; role: string; reason: RoleChangeReason };
+  name: string;
+  pending: boolean;
+  message: string;
+  onConfirm: () => void;
+}) {
+  const copy = roleChangeCopy(change.reason, change.member, name, change.role);
+  return (
+    <>
+      <AlertDialogHeader>
+        <AlertDialogTitle>{copy.title}</AlertDialogTitle>
+        <AlertDialogDescription>{copy.description}</AlertDialogDescription>
+      </AlertDialogHeader>
+      <div className="member-details removal-identity">
+        <div>Name: {name}</div>
+        <div>User ID: {change.member.id}</div>
+        <div>Current role: {roleName(change.member.role)}</div>
+        <div>New role: {roleName(change.role)}</div>
+      </div>
+      <AlertDialogFooter>
+        <AlertDialogCancel disabled={pending}>Keep current role</AlertDialogCancel>
+        <AlertDialogAction
+          variant="destructive"
+          disabled={pending}
+          onClick={(event) => {
+            event.preventDefault();
+            onConfirm();
+          }}
+        >
+          {pending ? 'Changing role…' : 'Change role'}
+        </AlertDialogAction>
+      </AlertDialogFooter>
+      {message && (
+        <p role="alert" className="text-sm text-destructive">
+          {message}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** The body of the confirmation shown before an invitation is revoked. */
+export function InvitationRevokeConfirmation({
+  invitation,
+  roleName,
+  pending,
+  message,
+  onConfirm,
+}: {
+  invitation: Invitation;
+  roleName: string;
+  pending: boolean;
+  message: string;
+  onConfirm: () => void;
+}) {
+  return (
+    <>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Revoke invitation?</AlertDialogTitle>
+        <AlertDialogDescription>
+          The {roleName} invitation for {invitation.email} will stop working. You can invite them
+          again later.
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      <AlertDialogFooter>
+        <AlertDialogCancel disabled={pending}>Keep invitation</AlertDialogCancel>
+        <AlertDialogAction
+          variant="destructive"
+          disabled={pending}
+          onClick={(event) => {
+            event.preventDefault();
+            onConfirm();
+          }}
+        >
+          {pending ? 'Revoking…' : 'Revoke invitation'}
+        </AlertDialogAction>
+      </AlertDialogFooter>
+      {message && (
+        <p role="alert" className="text-sm text-destructive">
+          {message}
+        </p>
+      )}
+    </>
   );
 }
 

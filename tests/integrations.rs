@@ -54,10 +54,7 @@ async fn call_with_key(
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, common::response_json(status, &bytes))
 }
 /// Send raw body bytes with an optional content type, for malformed-body checks.
 async fn raw(
@@ -85,10 +82,7 @@ async fn raw(
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, common::response_json(status, &bytes))
 }
 fn message(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap_or("")

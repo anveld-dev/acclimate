@@ -5,6 +5,8 @@ use support::{evaluate, incumbent, model, prepare, proposal, retained, screen};
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds() {
     let mut f = Fixture::new().await;
+    // The proposals run concurrently, so the reply that carries the shared diagnosis lands on
+    // whichever sample's call arrives second. The selector adopts that sample.
     let server = model(&mut f, |n, data| {
         let turn = n % 7;
         let round = n / 7;
@@ -21,7 +23,7 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
                 )
             }
             5 => screen(data, false),
-            _ => json!({"decision":"adopt","sample":2,"reason":"Prefer sample two."}),
+            _ => json!({"decision":"adopt","sample":structured_sample(data),"reason":"Prefer the structured review."}),
         };
         (StatusCode::OK, output)
     })
@@ -48,6 +50,7 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
         if n == 1 {
             incumbent(&f, n).await;
         }
+        let mut chosen = 0;
         for sample in 1..=5 {
             let item = f.item("evolve", n).await;
             assert_eq!(item["sample"], sample);
@@ -58,7 +61,14 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
             for candidate in round["candidates"].as_array().unwrap() {
                 assert_eq!(candidate["diagnosis"]["predicted"], json!(["a", "b"]));
             }
-            let scores = if sample == 2 { (1.0, 0.0) } else { (0.0, 1.0) };
+            if sample == 1 {
+                chosen = structured_sample(&round).as_i64().unwrap();
+            }
+            let scores = if sample == chosen {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            };
             evaluate(&f, &item, &[result("a", scores.0), result("b", scores.1)]).await;
         }
         if n == 2 {
@@ -67,10 +77,10 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
         let round = retained(&f, n).await;
         assert_eq!(round["decision"], "adopted");
         assert_eq!(round["heldOutScore"], 0.0);
-        assert_eq!(round["selection"]["sample"], 2);
+        assert_eq!(round["selection"]["sample"], chosen);
         assert_eq!(
             round["adoptedVersionId"],
-            round["candidates"][1]["versionId"]
+            round["candidates"][chosen as usize - 1]["versionId"]
         );
         assert_ne!(round["adoptedVersionId"], round["parentVersionId"]);
         assert_eq!(round["incumbentReused"], n == 2);
@@ -87,7 +97,7 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
         assert_eq!(problem["id"], "P1");
         assert_eq!(problem["attempts"].as_array().unwrap().len(), n as usize);
         let attempt = &problem["attempts"][n as usize - 1];
-        assert_eq!(attempt["sample"], 2);
+        assert_eq!(attempt["sample"], chosen);
         assert_eq!(
             attempt["fixed"],
             if n == 1 { json!(["a"]) } else { json!([]) }
@@ -193,7 +203,29 @@ async fn adoption_releases_only_selected_sample_and_merges_memory_across_rounds(
     );
     assert_eq!(calls[7]["history"][0]["selection"]["decision"], "adopt");
     assert_eq!(calls[7]["improvementMemory"]["memoryRevision"], 1);
-    assert_eq!(calls[6]["candidates"][1]["evolve"]["fixed"], json!(["a"]));
+    let first = structured_sample(&calls[6]).as_u64().unwrap() as usize;
+    assert_eq!(
+        calls[6]["candidates"][first - 1]["evolve"]["fixed"],
+        json!(["a"])
+    );
+}
+
+/// The sample whose diagnosis names the review-structure root cause, with whitespace collapsed.
+fn structured_sample(data: &Value) -> Value {
+    data["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| {
+            candidate["diagnosis"]["problem"]["new"]
+                .as_str()
+                .is_some_and(|root| {
+                    root.split_whitespace().collect::<Vec<_>>().join(" ")
+                        == "The harness needs review structure"
+                })
+        })
+        .expect("one sample carries the shared diagnosis")["sample"]
+        .clone()
 }
 
 #[tokio::test]
@@ -266,18 +298,22 @@ async fn every_generated_sample_can_be_screened_out() {
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn all_samples_drop_with_retry_and_scanner_findings() {
     let mut f = Fixture::new().await;
-    let server = model(&mut f, |n, data| {
-        let output = match n {
-            0 | 1 => {
-                assert_eq!(data.get("parserError").is_some(), n == 1);
-                json!({"bad":"private provider response"})
+    // The proposals run concurrently, so each reply goes to whichever call arrives next. A
+    // malformed reply's retry carries `parserError` and gets the malformed reply again.
+    let first_attempts = std::sync::atomic::AtomicUsize::new(0);
+    let server = model(&mut f, move |_, data| {
+        let output = if data.get("parserError").is_some() {
+            json!({"bad":"private provider response"})
+        } else {
+            match first_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => json!({"bad":"private provider response"}),
+                1 => proposal("Call person@example.test", "A broad issue"),
+                2 => proposal("General review update.", "Contact person@example.test"),
+                _ => proposal(
+                    "Review the supplied diff and support every finding.\n",
+                    "A broad issue",
+                ),
             }
-            2 => proposal("Call person@example.test", "A broad issue"),
-            3 => proposal("General review update.", "Contact person@example.test"),
-            _ => proposal(
-                "Review the supplied diff and support every finding.\n",
-                "A broad issue",
-            ),
         };
         (StatusCode::OK, output)
     })
@@ -287,21 +323,37 @@ async fn all_samples_drop_with_retry_and_scanner_findings() {
     f.ok("POST", "/pause", "admin", None, Value::Null).await;
     let round = retained(&f, 1).await;
     assert_eq!(round["reason"], "no-candidates");
-    assert_eq!(round["candidates"][0]["dropReason"], "format-rejected");
+    let candidates = round["candidates"].as_array().unwrap();
+    let with = |reason: &str| -> Vec<&Value> {
+        candidates
+            .iter()
+            .filter(|c| c["dropReason"] == reason)
+            .collect()
+    };
+    assert_eq!(with("format-rejected").len(), 1);
+    assert_eq!(with("no-change").len(), 2);
+    let rejected = with("scanner-rejected");
+    assert_eq!(rejected.len(), 2);
+    // A finding in the file text keeps the diagnosis. One in the root cause drops it.
+    let text = rejected
+        .iter()
+        .find(|c| !c["diagnosis"].is_null())
+        .expect("the text finding keeps its diagnosis");
+    assert_eq!(text["scan"]["findings"][0]["rule"], "email");
+    assert_eq!(text["scan"]["findings"][0]["field"], "text");
     assert_eq!(
-        round["candidates"][1]["scan"]["findings"][0]["rule"],
-        "email"
+        rejected.iter().filter(|c| c["diagnosis"].is_null()).count(),
+        1
     );
-    assert_eq!(
-        round["candidates"][1]["scan"]["findings"][0]["field"],
-        "text"
-    );
-    assert_eq!(round["candidates"][2]["diagnosis"], Value::Null);
-    assert_eq!(round["candidates"][4]["dropReason"], "no-change");
     assert!(!round.to_string().contains("person@example.test"));
     let calls = server.requests.lock().unwrap();
     assert_eq!(calls.len(), 6);
-    let mut retry = calls[1].clone();
+    let retries: Vec<&Value> = calls
+        .iter()
+        .filter(|c| c.get("parserError").is_some())
+        .collect();
+    assert_eq!(retries.len(), 1);
+    let mut retry = retries[0].clone();
     retry.as_object_mut().unwrap().remove("parserError");
     assert_eq!(calls[0], retry);
 }
@@ -370,7 +422,10 @@ async fn context_overflow_pauses_immediately() {
     assert_eq!(round["reason"], "optimizer-context-too-large");
     let stopped = f.ok("GET", "", "reader", None, Value::Null).await;
     assert_eq!(stopped["pauseReason"], "optimizer-context-too-large");
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    // The first overflow fails the round and cancels the samples not yet sent. The calls already
+    // in flight, at most the workspace's three, still reached the provider.
+    let sent = server.requests.lock().unwrap().len();
+    assert!((1..=3).contains(&sent), "{sent} requests");
 }
 
 #[tokio::test]

@@ -27,7 +27,6 @@ import type { BundlePayload } from '@anveld/acclimate-sdk';
 import { OperationRecoveryPanel } from './operation-recovery-panel';
 import { BundleCreateForm, EMPTY_IMPORT, type BundleSource } from './bundle-create-form';
 
-export { BundleCreateForm };
 const targetLabels: Record<CompatibilityTarget, string> = {
   generic: 'Generic',
   codex: 'Codex',

@@ -145,7 +145,7 @@ export function BundleContent({
                 onClick={async () => {
                   setQuery('');
                   await router.navigate({
-                    href: link({ q: undefined, kind: undefined, path: undefined }),
+                    href: link({ q: undefined, path: undefined }),
                   });
                   requestAnimationFrame(() => document.getElementById('file-search')?.focus());
                 }}
@@ -373,11 +373,7 @@ export function BundleContent({
                                     requestedSourceFocus.current = file.path;
                                     if (file.path !== selected.path)
                                       await router.navigate({
-                                        href: link({
-                                          path: file.path,
-                                          q: undefined,
-                                          kind: undefined,
-                                        }),
+                                        href: link({ path: file.path, q: undefined }),
                                       });
                                     setView('source');
                                   }}

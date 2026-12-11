@@ -63,9 +63,12 @@ pub(super) async fn set_provider(
     .await
     .map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidInput {
-            invalid(e.to_string())
-        } else {
-            db(e)
+            return invalid(e.to_string());
+        }
+        // The store reports its database errors as `io::Error`.
+        match e.downcast::<sqlx::Error>() {
+            Ok(e) => db(e),
+            Err(e) => crate::internal(e),
         }
     })?;
     commands::audit_mutation(

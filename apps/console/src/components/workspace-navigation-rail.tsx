@@ -317,7 +317,6 @@ export function WorkspaceNavigationRail({
           <AccountMenu
             access={nav.access}
             returnTo={returnTo}
-            compact
             iconOnly
             suppressTooltip={railExpanded || workspaceMenuOpen}
           />

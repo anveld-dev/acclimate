@@ -14,8 +14,6 @@ const scope = { workspaceId: 'workspace', bundleId: 'bundle', channel: 'canary' 
 test('channel switch retains Content filters and selected path without leaking unrelated detail', () => {
   const search = channelSwitchSearch('content', {
     q: 'review',
-    query: 'legacy',
-    kind: 'skill',
     path: 'skills/review/SKILL.md',
     draft: 'old',
     comparison: 'old',
@@ -24,8 +22,6 @@ test('channel switch retains Content filters and selected path without leaking u
   assert.equal(url.pathname, '/w/workspace/bundles/bundle/channels/canary/content');
   assert.deepEqual(Object.fromEntries(url.searchParams), {
     q: 'review',
-    query: 'legacy',
-    kind: 'skill',
     path: 'skills/review/SKILL.md',
   });
 });

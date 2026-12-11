@@ -99,8 +99,8 @@ export async function archiveStarters(root, output, metadata) {
       const dirname = `${starter.name}-starter`;
       const destination = join(workspace, dirname);
       const source = starter.name;
-      // Each starter's own tests and qualification notes stay in the repository.
-      const omitted = new Set(['QUALIFICATION.md', 'test']);
+      // Each starter's own tests stay in the repository.
+      const omitted = new Set(['test']);
       await copyStarter(join(root, 'examples', source), destination, inventories[starter.name], omitted);
       const packageFile = join(destination, 'package.json');
       try {

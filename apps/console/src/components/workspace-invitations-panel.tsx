@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { MailOpen, MoreHorizontal } from 'lucide-react';
 import type { Invitation, InvitationCommand } from '../server/invitation-core';
 import { Panel } from './panel';
@@ -17,23 +18,29 @@ export function WorkspaceInvitationsPanel({
   invitations,
   mailAvailable,
   invitationError,
+  editsEnabled,
   pending,
   roleName,
   onInvite,
+  onRevoke,
 }: {
   workspaceId: string;
   invitations: Invitation[];
   mailAvailable: boolean | undefined;
   invitationError: string;
+  /** False on a read-only console: the list stays, without resend and revoke. */
+  editsEnabled: boolean;
   pending: boolean;
   roleName: (role: string | null) => string;
   onInvite: (command: InvitationCommand) => void;
+  /** Asks to confirm revoking; focus returns to the row's action trigger. */
+  onRevoke: (invitation: Invitation, trigger: HTMLElement | null) => void;
 }) {
+  const triggers = useRef(new Map<string, HTMLButtonElement>());
   return (
     <>
       {invitationError && <p role="alert">{invitationError}</p>}
       <Panel
-        className="members-invitations"
         title={
           <>
             Pending invitations
@@ -58,9 +65,11 @@ export function WorkspaceInvitationsPanel({
                 <TableHead>Email</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Delivery</TableHead>
-                <TableHead>
-                  <span className="sr-only">Invitation actions</span>
-                </TableHead>
+                {editsEnabled && (
+                  <TableHead>
+                    <span className="sr-only">Invitation actions</span>
+                  </TableHead>
+                )}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -104,44 +113,53 @@ export function WorkspaceInvitationsPanel({
                       </span>
                     </div>
                   </TableCell>
-                  <TableCell className="text-right">
-                    <span className="members-cell-label">Actions</span>
-                    <DropdownMenu modal={false}>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          disabled={pending}
-                          aria-label={`Invitation actions for ${invitation.email}`}
-                        >
-                          <MoreHorizontal aria-hidden="true" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem
-                          disabled={
-                            !mailAvailable ||
-                            pending ||
-                            ['queued', 'sending'].includes(invitation.deliveryStatus)
-                          }
-                          onSelect={() =>
-                            onInvite({ kind: 'resend', workspaceId, id: invitation.id })
-                          }
-                        >
-                          Resend invitation
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          className="text-destructive"
-                          disabled={pending}
-                          onSelect={() =>
-                            onInvite({ kind: 'revoke', workspaceId, id: invitation.id })
-                          }
-                        >
-                          Revoke invitation
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </TableCell>
+                  {editsEnabled && (
+                    <TableCell className="text-right">
+                      <span className="members-cell-label">Actions</span>
+                      <DropdownMenu modal={false}>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={pending}
+                            ref={(node) => {
+                              if (node) triggers.current.set(invitation.id, node);
+                              else triggers.current.delete(invitation.id);
+                            }}
+                            aria-label={`Invitation actions for ${invitation.email}`}
+                          >
+                            <MoreHorizontal aria-hidden="true" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem
+                            disabled={
+                              !mailAvailable ||
+                              pending ||
+                              invitation.deliveryStatus === 'sending' ||
+                              // A queued invitation can be resent once it has expired.
+                              (invitation.deliveryStatus === 'queued' &&
+                                Date.parse(invitation.expiresAt) > Date.now())
+                            }
+                            onSelect={() =>
+                              onInvite({ kind: 'resend', workspaceId, id: invitation.id })
+                            }
+                          >
+                            Resend invitation
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            className="text-destructive"
+                            disabled={pending}
+                            onSelect={() =>
+                              onRevoke(invitation, triggers.current.get(invitation.id) ?? null)
+                            }
+                          >
+                            Revoke invitation
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </TableCell>
+                  )}
                 </TableRow>
               ))}
             </TableBody>

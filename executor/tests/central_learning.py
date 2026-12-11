@@ -379,10 +379,18 @@ class CentralLearning(unittest.TestCase):
             time.sleep(0.5)
         rows = json.loads(h.sql("SELECT json_agg(l) FROM learning_rollouts l"))
         if failure:
-            failed = [r for r in rows if r["status"] == "failed" and r["attempts"] == 2]
-            self.assertEqual(len(failed), 1, rows)
-            self.assertEqual(failed[0]["error_code"], "gateway-upstream")
-            self.assertIsNone(failed[0]["score"])
+            failed = {r["id"]: r for r in rows if r["status"] == "failed" and r["attempts"] == 2}
+            first, second = list(calls)[:2]
+            # The first rollout's upstream answers 502 on every attempt and fails the evaluation.
+            self.assertIn(first, failed, rows)
+            self.assertEqual(failed[first]["error_code"], "gateway-upstream")
+            self.assertIsNone(failed[first]["score"])
+            # The second one's reply lacks token usage. Its own failure is recorded too when the
+            # executor finishes it before the worker settles the failed evaluation.
+            for other in set(failed) - {first}:
+                self.assertEqual(other, second, rows)
+                self.assertEqual(failed[other]["error_code"], "provider-rejected")
+                self.assertIsNone(failed[other]["score"])
             self.assertTrue(all(r["status"] in ("scored", "failed", "cancelled") for r in rows))
             self.assertEqual(
                 h.sql(f"SELECT status FROM learning_evaluations WHERE id='{data['evaluation']}'"),

@@ -5,13 +5,14 @@ pub fn valid_channel(c: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+use crate::extract::Path;
 use crate::{
     ApiResult, AppState, ChannelResolution, PromoteRequest, Promotion, PromotionPage, db, err, path,
 };
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, RawQuery, State},
+    extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -224,7 +225,7 @@ pub(crate) async fn promote_in_tx(
     }
     let vr=sqlx::query("SELECT id,bundle_id,parent_version_id,digest,payload,created_at FROM versions WHERE project_id=$1 AND bundle_id=$2 AND id=$3").bind(p).bind(bid).bind(vid).fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(||err(StatusCode::NOT_FOUND,"not_found","Version not found"))?;
     let payload: crate::BundlePayload =
-        serde_json::from_slice(&vr.get::<Vec<u8>, _>("payload")).map_err(db)?;
+        serde_json::from_slice(&vr.get::<Vec<u8>, _>("payload")).map_err(crate::internal)?;
     crate::compatibility::validate_in_tx(tx, p, bid, &payload).await?;
     let nr = revision + 1;
     sqlx::query("INSERT INTO channels(project_id,bundle_id,name,revision,version_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id,bundle_id,name) DO UPDATE SET revision=EXCLUDED.revision,version_id=EXCLUDED.version_id").bind(p).bind(bid).bind(c).bind(nr).bind(vid).execute(&mut **tx).await.map_err(db)?;

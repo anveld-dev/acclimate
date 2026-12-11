@@ -419,3 +419,102 @@ async fn trial_leases_resolve_admission_and_validate_material() {
         .unwrap();
     assert_eq!(retried["admissionReason"], "check-failed");
 }
+
+/// PostgreSQL rejects `\u0000` in `jsonb`, so nothing on the lease path may cast stored bundle
+/// bytes or bind reported model text unchecked.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn nul_characters_in_a_stored_bundle_or_model_output_do_not_stall_leasing() {
+    let mut f = Fixture::new().await;
+    support::prepare(&mut f).await;
+    let item = f.item("evolve", 1).await;
+    f.crash_worker().await;
+    assert_eq!(item["versionId"], f.version.to_string());
+    // A version stored before bundle validation rejected NUL.
+    sqlx::query("UPDATE versions SET payload=$1 WHERE id=$2")
+        .bind(&b"{\"schemaVersion\":1,\"files\":[{\"path\":\"guide.md\",\"kind\":\"instruction\",\"text\":\"a\\u0000b\"}]}\n"[..])
+        .bind(f.version)
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+    let app = f.internal();
+    let (status, lease) = post(&app, "", &f.token, json!({"executor":Fixture::identity()})).await;
+    assert_eq!(status, 200, "{lease}");
+    assert_eq!(lease["bundle"]["files"][0]["text"], "a\u{0}b");
+
+    let log = json!({"at":0,"route":"chat/completions","model":"task","status":200,"request":"a\u{0}b","response":{"text\u{0}":"c\u{0}d"},"usage":{}});
+    let (status, grader) = act(
+        &app,
+        &lease,
+        "output",
+        json!({"output":"re\u{0}ply","stop":"completed","gatewayLog":[log]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{grader}");
+    let rollout: Uuid = lease["rolloutId"].as_str().unwrap().parse().unwrap();
+    let (output, gateway_log): (String, Value) =
+        sqlx::query_as("SELECT output,gateway_log FROM learning_rollouts WHERE id=$1")
+            .bind(rollout)
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+    assert_eq!(output, "re\u{fffd}ply");
+    assert_eq!(gateway_log[0]["request"], "a\u{fffd}b");
+    assert_eq!(gateway_log[0]["response"]["text\u{fffd}"], "c\u{fffd}d");
+
+    let (status, reply) = act(
+        &app,
+        &lease,
+        "result",
+        json!({"verdict":{"score":0,"passed":false,"reasons":["judge\u{0}reason"]},"judgeLog":[{"at":0,"route":"chat/completions","model":"judge","status":200,"request":"x\u{0}","response":"y","usage":{}}],"tokens":{"task":{"input":1,"output":2},"judge":{"input":1,"output":2}}}),
+    )
+    .await;
+    assert_eq!(status, 204, "{reply}");
+    let reasons: Value = sqlx::query_scalar("SELECT reasons FROM learning_rollouts WHERE id=$1")
+        .bind(rollout)
+        .fetch_one(&f.state.db)
+        .await
+        .unwrap();
+    assert_eq!(reasons, json!(["judge\u{fffd}reason"]));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn an_unreadable_stored_bundle_fails_its_rollout_and_the_next_one_is_leased() {
+    let mut f = Fixture::new().await;
+    support::prepare(&mut f).await;
+    f.item("evolve", 1).await;
+    f.crash_worker().await;
+    let db = &f.state.db;
+    // A try of a version whose stored bytes are not JSON is first in the queue.
+    let broken = Uuid::new_v4();
+    sqlx::query("INSERT INTO versions(id,project_id,bundle_id,digest,payload,created_by) VALUES($1,$2,$3,$4,$5,'test')")
+        .bind(broken).bind(&f.project).bind(f.bundle).bind(DIGEST).bind(&b"{\"schemaVersion\":1,"[..])
+        .execute(db).await.unwrap();
+    let trial: Uuid = sqlx::query_scalar("INSERT INTO learning_trials(project_id,bundle_id,version_id,kind,runtime) SELECT project_id,bundle_id,$1,'try',runtime FROM learning_rounds RETURNING id")
+        .bind(broken).fetch_one(db).await.unwrap();
+    let unreadable: Uuid = sqlx::query_scalar("INSERT INTO learning_rollouts(trial_id,task_id,rollout,input,grader) VALUES($1,'try',1,'\"try\"','{\"type\":\"exact\",\"expected\":\"x\"}') RETURNING id")
+        .bind(trial).fetch_one(db).await.unwrap();
+
+    let (status, lease) = post(
+        &f.internal(),
+        "",
+        &f.token,
+        json!({"executor":Fixture::identity()}),
+    )
+    .await;
+    assert_eq!(status, 200, "{lease}");
+    assert_ne!(lease["rolloutId"], unreadable.to_string());
+    assert_eq!(lease["kind"], "rollout");
+    let (state, code, message): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status,error_code,error_message FROM learning_rollouts WHERE id=$1")
+            .bind(unreadable)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), code.as_deref()),
+        ("failed", Some("invalid-bundle"))
+    );
+    assert!(message.unwrap().contains("cannot be read"));
+}

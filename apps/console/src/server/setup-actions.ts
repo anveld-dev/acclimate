@@ -57,7 +57,7 @@ export const reconcileSetup = createServerFn({ method: 'POST' })
       }
       return { ok: true, status: outcome.status };
     } catch (error) {
-      return { ok: false, message: setupError(error) };
+      return { ok: false, message: setupError(error, 'setup.reconcile') };
     }
   });
 
@@ -76,6 +76,6 @@ export const closeSetup = createServerFn({ method: 'POST' })
       }
       return { ok: true, status: outcome.status };
     } catch (error) {
-      return { ok: false, message: setupError(error) };
+      return { ok: false, message: setupError(error, 'setup.close') };
     }
   });

@@ -697,6 +697,102 @@ async fn bundle_creation_enforces_strict_fields_and_name_bounds() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn malformed_path_and_query_inputs_return_the_typed_error_contract() {
+    let h = Harness::new().await;
+    let bundle = h.bundle().await;
+    let base = format!("/v1/workspaces/{}", h.project);
+    for (method, uri) in [
+        ("POST", format!("{base}/connections/not-a-uuid/revoke")),
+        ("POST", format!("{base}/connections/not-a-uuid/credentials")),
+        ("GET", format!("{base}/connections/not-a-uuid/receipts")),
+        ("GET", format!("{base}/connections?limit=abc")),
+        ("GET", format!("{base}/connections?cursor=not-a-uuid")),
+        ("GET", format!("{base}/connections?unknown=1")),
+        ("GET", format!("{base}/connection-observations?limit=abc")),
+        ("GET", format!("{base}/bundles?limit=abc")),
+        ("GET", format!("{base}/bundles/{bundle}/channels?limit=abc")),
+        ("GET", "/v1/workspaces?limit=abc".to_owned()),
+        ("GET", format!("{base}/operations/op-1?unknown=1")),
+        (
+            "GET",
+            format!("{base}/bundles/{bundle}/learning/tasks?flagged=maybe"),
+        ),
+        ("GET", "/v1/workspaces/%FF/bundles".to_owned()),
+    ] {
+        let (status, bytes, headers) = h
+            .req(method, &uri, Some("rw"), Some("malformed"), json!({}), None)
+            .await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {text}");
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+            "{method} {uri}: {text}"
+        );
+        let body = common::response_json(status, &bytes);
+        assert_eq!(body["error"]["code"], "invalid_content", "{method} {uri}");
+    }
+}
+
+/// PostgreSQL stores a NUL character in neither `text` nor `jsonb`. A request that carries one
+/// is invalid content, never the 503 that the SDKs read as an outage.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn nul_characters_are_invalid_content_and_not_an_outage() {
+    let h = Harness::new().await;
+    let bundle = h.bundle().await;
+    let version = h.version(&bundle, Value::Null, "hello", "nul-base").await;
+    let payload = json!({"schemaVersion":1,"files":[{"path":"guide.md","kind":"instruction","text":"a\u{0}b"}]});
+    let cases = [
+        // Rejected by bundle validation, before anything is stored.
+        (
+            format!("{}/{bundle}/versions", h.root()),
+            json!({"parentVersionId":null,"payload":payload}),
+            "File text contains a NUL character",
+        ),
+        (
+            format!("/v1/workspaces/{}/bundle-setups", h.project),
+            json!({"name":"setup","origin":"created","channel":"stable","payload":payload,"reason":"first"}),
+            "File text contains a NUL character",
+        ),
+        // Rejected by PostgreSQL and mapped from its SQLSTATE.
+        (
+            h.root(),
+            json!({"name":"a\u{0}b"}),
+            "Text contains a character that cannot be stored, such as NUL",
+        ),
+        (
+            format!("{}/{bundle}/channels/stable/releases", h.root()),
+            json!({"versionId":version["id"],"expectedRevision":"0","unevaluatedReason":"a\u{0}b"}),
+            "Text contains a character that cannot be stored, such as NUL",
+        ),
+    ];
+    for (i, (uri, body, message)) in cases.into_iter().enumerate() {
+        let (status, bytes, _) = h
+            .req(
+                "POST",
+                &uri,
+                Some("rw"),
+                Some(&format!("nul-{i}")),
+                body,
+                None,
+            )
+            .await;
+        let body = common::response_json(status, &bytes);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_content", "{uri}");
+        assert_eq!(body["error"]["message"], message, "{uri}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM versions WHERE project_id=$1")
+        .bind(&h.project)
+        .fetch_one(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn openapi_operations_are_registered_in_the_router() {
     let h = Harness::new().await;
     let spec: Value = serde_json::from_str(include_str!("../contracts/openapi.json")).unwrap();

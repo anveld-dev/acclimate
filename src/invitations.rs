@@ -1,9 +1,10 @@
 //! Email addresses select invitation recipients; issuer + subject still identify accounts.
+use crate::extract::Path;
 use crate::{ApiResult, AppState, auth, db, err, workspaces::audit};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post},
 };

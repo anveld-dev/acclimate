@@ -30,14 +30,17 @@ tempfile = "3"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
-[lints.clippy]
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true
 
 [workspace]
 members = ["executor", "executor/protocol"]
 resolver = "3"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.dev]
 debug = "line-tables-only"

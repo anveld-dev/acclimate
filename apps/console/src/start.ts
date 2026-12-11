@@ -2,10 +2,17 @@ import { createCsrfMiddleware, createMiddleware, createStart } from '@tanstack/r
 
 const canonicalHost = createMiddleware({ type: 'request' }).server(async ({ request, next }) => {
   if (!['/health', '/ready'].includes(new URL(request.url).pathname)) {
-    const { canonicalRequestUrl } = await import('./server/configuration');
+    const { canonicalRequestUrl, ConsoleConfigurationError } = await import(
+      './server/configuration'
+    );
     try {
       canonicalRequestUrl(request, process.env);
-    } catch {
+    } catch (error) {
+      // A wrong Host is the caller's doing. A missing setting fails every request, so name it.
+      if (error instanceof ConsoleConfigurationError) {
+        const { reportFailure } = await import('./server/failure-log');
+        reportFailure(error, 'console.configuration');
+      }
       return new Response('Invalid request host.', { status: 400 });
     }
   }

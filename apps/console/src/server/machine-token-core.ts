@@ -1,4 +1,9 @@
-import { accessDenied, AccessServiceError, accessTransport } from './access-core';
+import {
+  accessDenied,
+  AccessServiceError,
+  accessTransport,
+  reportAccessFailure,
+} from './access-core';
 import type { Environment } from './selection';
 import { MACHINE_TOKEN_RIGHTS, type MachineTokenRight } from '../lib/machine-token-rights';
 import { isUuid, isWorkspaceId } from '../lib/identifiers';
@@ -115,6 +120,7 @@ export async function machineTokenCommand(
       error.message
     )
       return { ok: false, message: error.message };
+    reportAccessFailure(error, `machine-token.${input.kind}`);
     const denied = accessDenied(error);
     return {
       ok: false,

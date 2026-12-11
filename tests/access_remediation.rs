@@ -38,10 +38,7 @@ async fn call(
         .unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, common::response_json(status, &bytes))
 }
 async fn user(db: &sqlx::PgPool, project: &str, role: Option<&str>) -> (Uuid, String) {
     let id = Uuid::new_v4();
@@ -437,4 +434,32 @@ async fn lost_issuance_returns_only_typed_original_metadata_and_revocation_state
         serde_json::from_slice(&to_bytes(bad_membership.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(err_json["error"]["code"], "invalid_content");
     db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
+async fn membership_for_an_unknown_user_is_not_found_and_not_an_outage() {
+    let (db, app, p) = fixture().await;
+    let (_, admin) = user(&db, &p, Some("admin")).await;
+    let missing = Uuid::new_v4();
+    let (status, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/workspaces/{p}/memberships/{missing}"),
+        Some(&admin),
+        "unknown-user",
+        json!({"role":"viewer"}),
+    )
+    .await;
+    // The SDKs read 503 as an outage and fall back to their cache.
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["message"], "User not found");
+    let members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM project_memberships WHERE project_id=$1")
+            .bind(&p)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(members, 1);
 }

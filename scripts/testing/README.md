@@ -31,9 +31,42 @@ also supports native persistent Chrome contexts. It never injects session cookie
 Operator fixtures explicitly adopt their registered disposable project through the
 production audited adoption route; ordinary roles use real memberships.
 
-Run:
+## Unit tests
+
+`npm run test:scripts` runs every `test_*.py` file below `scripts/`, found by name, and CI
+calls it once. A new unit test needs no entry in `package.json` or the workflow. The run needs
+`behave` (`scripts/bdd/requirements.txt`), Node and the Docker CLI with Compose, which the
+deployment tests use to read the Compose files without starting anything. Keep the
+`test_` prefix for tests that need no PostgreSQL server, running Docker daemon, browser or Keycloak;
+the gates that need them have other names and their own CI jobs. Pass directories to run a
+subset, as `npm run test:local` and `npm run test:identity:contracts` do.
+
+## Missing prerequisites
+
+Locally, the executor gates in `executor/tests/` skip when Docker or the PostgreSQL server
+tools are missing. In CI (`CI=true`), or with `ACCLIMATE_TEST_REQUIRE=1`, the same condition
+fails the gate, because a skipped gate exits zero having checked nothing.
+`ACCLIMATE_TEST_REQUIRE=0` keeps the skips in a shell that sets `CI`.
+
+## After a failure
+
+The fixture logs (`service.log`, `postgres.log`, the console, Keycloak, Mailpit and executor
+logs) live in the harness directory, which is deleted on exit. Set
+`ACCLIMATE_TEST_ARTIFACTS=/a/directory` to keep copies after a failed gate. Nothing is kept
+after a passing one. CI sets the variable and uploads the directory.
+
+`diagnostics.redact()` filters every kept file and every log excerpt in an error message. It
+removes the credentials the fixture generated or was given, the values of credential
+variables in the caller's environment, and text shaped like a bearer token, URL password,
+credential parameter or long random string. A fixture that creates another credential passes
+it to `Harness.add_secrets()`. Redaction cannot recognize a short secret that the service
+issued and no fixture recorded. Such a value dies with the fixture, but read a kept log
+before you share it.
+
+## Run
 
 ```sh
+npm run test:scripts
 python3 -m unittest scripts.testing.test_identity
 python3 scripts/testing/console_protocol.py --pg-bin /path/to/postgresql/bin
 python3 scripts/productization/rust_tests.py --pg-bin /path/to/postgresql/bin

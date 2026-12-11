@@ -422,7 +422,13 @@ async fn adopt(
         },
     )
     .await
-    .map_err(|error| invariant(format!("Round {} promotion failed: {}", round.id, error.2)))?;
+    .map_err(|error| {
+        invariant(format!(
+            "Round {} promotion failed: {}",
+            round.id,
+            error.detail()
+        ))
+    })?;
     sqlx::query("UPDATE learning_rounds SET decision='adopted',adopted_sample=$2,adopted_version_id=$3,
         selection=$4,state='scoring_held_out' WHERE id=$1 AND state='selecting' AND selection IS NULL")
         .bind(round.id)

@@ -184,7 +184,7 @@ class Connection(TypedDict):
     displayName: str
     enabled: bool
     createdAt: str
-    credentials: NotRequired[list[ConnectionCredentialSummary]]
+    credentials: list[ConnectionCredentialSummary]
 
 
 class CreateConnectionRequest(TypedDict):
@@ -307,10 +307,10 @@ class LearningRoundSummary(TypedDict):
     heldOutError: str | None
     createdAt: str
     endedAt: str | None
-    progress: NotRequired[_LearningProgress]
-    reverted: NotRequired[bool]
-    confirmedParentScore: NotRequired[float | None]
-    confirmedAdoptionScore: NotRequired[float | None]
+    progress: _LearningProgress
+    reverted: bool
+    confirmedParentScore: float | None
+    confirmedAdoptionScore: float | None
 
 
 class LearningFailureCause(TypedDict):
@@ -345,7 +345,7 @@ class LearningLoop(TypedDict):
     nextRoundAt: NotRequired[str | None]
     evolveTasksNeeded: NotRequired[int | None]
     alert: _LearningAlert | _IncompleteCheck | None
-    optimizerConfigured: NotRequired[bool]
+    optimizerConfigured: bool
     admittedEvolve: int
     admittedHeldOut: int
     workspaceId: str

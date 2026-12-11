@@ -35,7 +35,7 @@ async fn import(
     let bytes = to_bytes(reply.into_body(), 2_097_152).await.unwrap();
     (
         status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        common::response_json(StatusCode::from_u16(status).unwrap(), &bytes),
     )
 }
 

@@ -117,6 +117,30 @@ pub(super) async fn prepare(f: &mut Fixture) {
     f.spawn_worker();
 }
 
+/// Edits these evolve tasks at task revision 2: retires each and adds its replacement. Like the
+/// service, it does so in one transaction that first locks the loop. Between separate statements
+/// the task set is below the start floor, and a worker tick in that moment pauses the loop with
+/// `tasks-required`, after which no wait for a scheduling state can end.
+pub(super) async fn revise_evolve_tasks(f: &Fixture, tasks: &str) {
+    let mut tx = f.state.db.begin().await.unwrap();
+    sqlx::query("UPDATE learning_loops SET task_revision=2")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE learning_tasks SET retired_revision=2 WHERE task_id IN ({tasks})"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(&format!(r#"INSERT INTO learning_tasks(project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,added_revision)
+        SELECT project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,2 FROM learning_tasks WHERE task_id IN ({tasks})"#))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 pub(super) async fn await_sql(f: &Fixture, query: &str, round: Uuid) {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -153,7 +177,7 @@ pub(super) async fn post(app: &axum::Router, path: &str, token: &str, body: Valu
     let bytes = to_bytes(response.into_body(), 2_097_152).await.unwrap();
     (
         status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        common::response_json(StatusCode::from_u16(status).unwrap(), &bytes),
     )
 }
 pub(super) async fn act(

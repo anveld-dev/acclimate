@@ -10,6 +10,7 @@ import type {
   Page,
 } from '@anveld/acclimate-sdk';
 import { requireSession, actorScope, type Environment } from './selection';
+import { reportFailure } from './failure-log';
 import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 export type IntegrationCommand =
@@ -39,7 +40,7 @@ export type IntegrationResult =
     };
 // Preserve the terminal page allowed after 1000 continuation cursors.
 const MAX_LISTING_PAGES = 1001;
-function failure(error?: unknown): IntegrationResult {
+function failure(error: unknown, context: string): IntegrationResult {
   if (error instanceof ApiError && error.code === 'credential_already_issued')
     return {
       ok: false,
@@ -47,6 +48,7 @@ function failure(error?: unknown): IntegrationResult {
         'This credential was already issued. Its secret is unavailable. Confirm revocation before creating a replacement.',
       issuedCredential: issuedMetadata(error.details),
     };
+  reportFailure(error, context);
   return {
     ok: false,
     message:
@@ -209,7 +211,7 @@ export async function integrationCommand(
     }
     return { ok: true };
   } catch (error) {
-    return failure(error);
+    return failure(error, 'connections.command');
   }
 }
 
@@ -352,7 +354,7 @@ export async function readConnectionsState(
       },
     };
   } catch (error) {
-    const result = failure(error);
+    const result = failure(error, 'connections.state');
     return { ok: false, message: result.ok ? 'Connections unavailable.' : result.message };
   }
 }

@@ -111,7 +111,7 @@ Provider PUT permits omission of `apiKey` when the stored URL matches. Changing 
 | Round `reason` with state `failed` | `incumbent-evaluation-failed`, `provider-unavailable`, `optimizer-unavailable`, `optimizer-context-too-large`, `selector-unavailable`, `no-matching-executor` |
 | Round `reason` with state `stopped` | `stopped`, unless a decision was already recorded |
 | Round `heldOutError` | `rollout-failed`, `regression-check-incomplete`, `no-matching-executor` |
-| Round `failureCause.code` and trial `error.code` | `gateway-upstream` (the model provider was unavailable, rate limited or timed out), `provider-rejected` (the provider refused the request or sent an unusable reply), `sandbox-start`, `executor`, `judge-budget`, `judge-invalid-reply`. A trial can also report `cancelled` |
+| Round `failureCause.code` and trial `error.code` | `gateway-upstream` (the model provider was unavailable, rate limited or timed out), `provider-rejected` (the provider refused the request or sent an unusable reply), `sandbox-start`, `executor`, `judge-budget`, `judge-invalid-reply`, `invalid-bundle` (the stored bundle version cannot be read). A trial can also report `cancelled` |
 | Loop `waiting` | `no-new-evidence`, `daily-cap`, `no-executor`, `models-not-allowed`, `provider-unavailable` |
 | Loop `pauseReason` | `operator`, `failed-rounds`, `optimizer-context-too-large`, `tasks-required` |
 | Task confirmation `result` | `confirmed`, `already-confirmed`, `not-held-out`, `not-found` |

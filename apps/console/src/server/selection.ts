@@ -1,4 +1,5 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { seal, unseal } from './sealed';
 import { rejectObsoleteConsoleModes } from './configuration';
 import { getCookie, setCookie } from '@tanstack/react-start/server';
 import { isScopeIdentifier } from '../lib/identifiers';
@@ -29,30 +30,13 @@ export function bundleEnvironment(env: Environment, scope: BundleScope): Environ
 }
 const SESSION_COOKIE = 'acclimate_session';
 const COOKIE = 'acclimate_selection';
-function key(env: Environment) {
-  return createHash('sha256')
-    .update(`acclimate-selection:${env.CONSOLE_SERVICE_TOKEN || ''}`)
-    .digest();
-}
+const SELECTION_PURPOSE = 'acclimate-selection';
 export function sealSelection(env: Environment, selection: Selection): string {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key(env), iv);
-  const body = Buffer.concat([cipher.update(JSON.stringify(selection)), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url');
+  return seal(env, SELECTION_PURPOSE, selection);
 }
 export function openSelection(env: Environment, cookie?: string): Selection | null {
-  try {
-    if (!cookie || !env.CONSOLE_SERVICE_TOKEN) return null;
-    const bytes = Buffer.from(cookie, 'base64url');
-    const decipher = createDecipheriv('aes-256-gcm', key(env), bytes.subarray(0, 12));
-    decipher.setAuthTag(bytes.subarray(12, 28));
-    const value = JSON.parse(
-      Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString(),
-    );
-    return validSelection(value) ? value : null;
-  } catch {
-    return null;
-  }
+  const value = unseal(env, SELECTION_PURPOSE, cookie);
+  return validSelection(value) ? value : null;
 }
 export function validSelection(value: unknown): value is Selection {
   return (
@@ -96,6 +80,7 @@ export function storeSelection(env: Environment, selection: Selection) {
 export class SessionRequiredError extends Error {
   constructor() {
     super('Sign in to access your workspaces.');
+    this.name = 'SessionRequiredError';
   }
 }
 export function requireSession(env: Environment) {

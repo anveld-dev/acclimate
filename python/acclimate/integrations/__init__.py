@@ -1,8 +1,8 @@
 """Framework integrations for Acclimate Python deliveries.
 
-All integrations accept a ``VerifiedVersion``, ``Delivery``, ``PreparedDelivery``,
-``AsyncDelivery``, or ``AsyncPreparedDelivery`` and require no third-party packages
-at import time.
+All integrations accept a ``Job``, ``AsyncJob``, ``Delivery``, ``PreparedDelivery``,
+``AsyncDelivery``, ``AsyncPreparedDelivery`` or ``VerifiedVersion`` and require no
+third-party packages at import time.
 """
 
 from __future__ import annotations
@@ -13,8 +13,10 @@ from dataclasses import dataclass
 import threading
 from typing import Any, Self
 
-from ..async_client import AsyncDelivery
+from .._jobs import Job
+from ..async_client import AsyncDelivery, AsyncJob
 from ..delivery import Delivery, validate_payload
+from ..errors import UsageError
 from ..skills import (
     BundleSkill,
     SkillLookup,
@@ -25,7 +27,7 @@ from ..skills import (
 from ..telemetry import telemetry_attributes
 from ..types import BundlePayload, DeliveryReceiptRequest, VerifiedVersion
 
-DeliveryInput = VerifiedVersion | Delivery | AsyncDelivery
+DeliveryInput = VerifiedVersion | Delivery | AsyncDelivery | Job | AsyncJob
 
 
 def unwrap_source(
@@ -35,17 +37,27 @@ def unwrap_source(
     Callable[[], DeliveryReceiptRequest | None],
     Callable[[], None],
 ]:
-    """Split a verified version or delivery handle into version + lifecycle callbacks."""
-    if isinstance(source, AsyncDelivery):
+    """Split a job, delivery handle or verified version into version + lifecycle callbacks.
+
+    Raises ``UsageError`` for any other input.
+    """
+    if isinstance(source, (AsyncDelivery, AsyncJob)):
         return source.version, source.report_started, source.cleanup_sync
-    if isinstance(source, Delivery):
+    if isinstance(source, (Delivery, Job)):
         return source.version, source.report_started, source.cleanup
-    return source, (lambda: None), (lambda: None)
+    # A verified version is a plain dict at runtime; the helpers below read it as one.
+    if isinstance(source, dict) and "version" in source and "payload" in source:
+        return source, (lambda: None), (lambda: None)
+    raise UsageError(
+        "source must be a Job, AsyncJob, Delivery, PreparedDelivery, AsyncDelivery, "
+        f"AsyncPreparedDelivery or VerifiedVersion, not {type(source).__name__}",
+        "source",
+    )
 
 
 def notify_delivery_prepared(source: DeliveryInput) -> None:
-    """Emit the optional ``prepared`` receipt once for a non-materialized delivery handle."""
-    if isinstance(source, (Delivery, AsyncDelivery)):
+    """Emit the optional ``prepared`` receipt once for a job or non-materialized delivery handle."""
+    if isinstance(source, (Delivery, AsyncDelivery, Job, AsyncJob)):
         source._notify_prepared()
 
 

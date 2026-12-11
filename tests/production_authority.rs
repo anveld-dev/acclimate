@@ -37,7 +37,7 @@ async fn call(
         .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    (status, common::response_json(status, &body))
 }
 fn state(db: sqlx::PgPool, project: String) -> AppState {
     let grants = vec![Grant {

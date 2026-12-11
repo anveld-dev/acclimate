@@ -1,3 +1,4 @@
+use crate::extract::{Path, Query};
 use crate::{
     ApiResult, AppState, auth,
     commands::{self, DurableCommand},
@@ -5,7 +6,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
+    extract::{State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post},
 };
@@ -589,7 +590,7 @@ async fn list_rounds(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
     h: auth::RequestAuth,
-    query: Result<Query<RoundPage>, axum::extract::rejection::QueryRejection>,
+    query: Result<Query<RoundPage>, crate::ApiErr>,
 ) -> Reply {
     let Query(query) = query.map_err(|_| invalid("Invalid round page"))?;
     let limit = query.limit.unwrap_or(20);
@@ -632,7 +633,8 @@ async fn get_round(
     .map_err(db)?
     .ok_or_else(|| missing("Learning round not found"))?;
     let evals = evaluations::round_documents(&mut tx, &project, bundle, round, requested).await?;
-    let mut result = serde_json::to_value(RoundSummary::from_row(&row).map_err(db)?).map_err(db)?;
+    let mut result =
+        serde_json::to_value(RoundSummary::from_row(&row).map_err(db)?).map_err(crate::internal)?;
     let pins = json!({
         "channel": row.get::<String,_>("channel"), "channelRevision": row.get::<i64,_>("channel_revision").to_string(),
         "evolveRevision": row.get::<i64,_>("task_revision"), "memoryRevision": row.get::<i64,_>("memory_revision"),

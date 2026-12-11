@@ -1,6 +1,7 @@
 import { consoleClient } from './console-client';
 import { actorScope, requireSession } from './selection';
 import { allPages } from './listing';
+import { reportFailure } from './failure-log';
 import { createHash } from 'node:crypto';
 import { ApiError, DeliveryError, verifyPayloadBytes } from '@anveld/acclimate-sdk';
 import type {
@@ -110,6 +111,7 @@ export async function readChannel(
       history,
     };
   } catch (error) {
+    reportFailure(error, 'channel.read');
     if (error instanceof DeliveryError && error.code === 'digest_mismatch')
       return {
         status: 'error',

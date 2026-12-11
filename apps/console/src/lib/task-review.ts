@@ -99,6 +99,8 @@ const trialErrors: Record<string, string> = {
     'The executor could not start a sandbox. Ask the operator to check the executor host, then try again.',
   executor:
     'The executor stopped before finishing. Ask the operator to check the executor, then try again.',
+  'invalid-bundle':
+    'The stored bundle version could not be read. Release a new version of the bundle, then try again.',
   cancelled:
     'The trial was cancelled because the provider settings or the executor changed. Try again.',
 };

@@ -4,6 +4,7 @@ import { consoleClient } from './console-client';
 import { publicReport } from './delivery-detail-core';
 import { allPages } from './listing';
 import { requireSession, type Environment } from './selection';
+import { reportFailure } from './failure-log';
 import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 export type DeliveryObservationsResult =
@@ -62,6 +63,7 @@ export async function readDeliveryObservationsState(
     };
     return { ok: true, workspaceId: project.id, workspaceName: project.name, page };
   } catch (error) {
+    reportFailure(error, 'delivery.observations');
     return {
       ok: false,
       message:

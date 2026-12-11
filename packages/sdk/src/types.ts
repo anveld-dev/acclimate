@@ -79,7 +79,8 @@ export interface ListOptions {
 export interface Workspace {
   id: string;
   name: string;
-  role: 'incumbent' | 'candidate' | 'retained' | (string & {});
+  /** The caller's membership role, or `operator` when a machine token lists its workspaces. */
+  role: 'viewer' | 'editor' | 'admin' | 'operator' | (string & {});
 }
 export type BundleOrigin = 'created' | 'example' | 'imported' | 'unknown';
 export interface BundleSetupRequest {
@@ -103,7 +104,7 @@ export interface Channel {
   versionId: string;
 }
 export interface Connection {
-  credentials?: Array<{
+  credentials: Array<{
     id: string;
     kind: ConnectionCredentialKind;
     createdAt: string;
@@ -208,7 +209,7 @@ export interface LearningLoop extends Omit<LearningLoopRequest, 'taskModel' | 'j
   /** While waiting with `no-new-evidence`, how many more evolve tasks must be added or changed. */
   evolveTasksNeeded?: number | null;
   /** False when the service has no optimizer model; Start is refused until an operator configures one. */
-  optimizerConfigured?: boolean;
+  optimizerConfigured: boolean;
   taskRevision: number;
   workspaceId: string;
   bundleId: string;
@@ -243,10 +244,10 @@ export interface LearningRoundSummary {
     | 'optimizer-context-too-large' | 'selector-unavailable' | 'provider-unavailable' | 'stopped' | null;
   /** The first failed rollout of the evaluation that ended the round. A held-out failure has no message. */
   failureCause?: LearningFailureCause | null;
-  progress?: { scored: number; total: number };
-  reverted?: boolean;
-  confirmedParentScore?: number | null;
-  confirmedAdoptionScore?: number | null;
+  progress: { scored: number; total: number };
+  reverted: boolean;
+  confirmedParentScore: number | null;
+  confirmedAdoptionScore: number | null;
   parentVersionId: string;
   adoptedSample: number | null;
   adoptedVersionId: string | null;
@@ -257,7 +258,7 @@ export interface LearningRoundSummary {
   endedAt: string | null;
 }
 export interface LearningFailureCause {
-  code: 'gateway-upstream' | 'provider-rejected' | 'sandbox-start' | 'executor' | 'judge-budget' | 'judge-invalid-reply' | (string & {});
+  code: 'gateway-upstream' | 'provider-rejected' | 'sandbox-start' | 'executor' | 'judge-budget' | 'judge-invalid-reply' | 'invalid-bundle' | (string & {});
   message: string | null;
 }
 export interface LearningRound extends LearningRoundSummary {
@@ -396,7 +397,7 @@ export interface LearningTaskEdit {
 
 export interface LearningTask {
   taskId: string;
-  group?: string;
+  group: string;
   input: Json;
   grader: {type:'exact';expected:Json} | {type:'criteria';criteria:string[];reference?:Json};
   source: 'console' | 'import' | (string & {});

@@ -114,7 +114,8 @@ def workspace(context):
     image = build_test_image(
         context.add_cleanup, "-f", "executor/Dockerfile", ".", env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE"
     )
-    start_worker(context.add_cleanup, runner, image, token, internal, concurrency=8)
+    w.h.add_secrets(token)
+    start_worker(context.add_cleanup, runner, image, token, internal, concurrency=8, log_dir=w.h.dir)
     w.learning = w.bundle + "/learning"
     w.learning_page = "/w/" + w.h.project + "/bundles/" + w.setup["bundle"]["id"] + "/learning"
 

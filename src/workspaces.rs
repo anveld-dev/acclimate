@@ -1,8 +1,9 @@
+use crate::extract::{Path, Query};
 use crate::{ApiResult, AppState, auth, db, err};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -399,7 +400,17 @@ async fn change_membership(
         }
     }
     if let Some(role) = role {
-        sqlx::query("INSERT INTO project_memberships(project_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT(project_id,user_id) DO UPDATE SET role=EXCLUDED.role").bind(&project).bind(target).bind(role).execute(&mut *tx).await.map_err(db)?;
+        sqlx::query("INSERT INTO project_memberships(project_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT(project_id,user_id) DO UPDATE SET role=EXCLUDED.role").bind(&project).bind(target).bind(role).execute(&mut *tx).await.map_err(|e| {
+            // The membership names a user who has never signed in.
+            let unknown_user = e
+                .as_database_error()
+                .is_some_and(|e| e.constraint() == Some("project_memberships_user_id_fkey"));
+            if unknown_user {
+                err(StatusCode::NOT_FOUND, "not_found", "User not found")
+            } else {
+                db(e)
+            }
+        })?;
     } else {
         sqlx::query("DELETE FROM project_memberships WHERE project_id=$1 AND user_id=$2")
             .bind(&project)

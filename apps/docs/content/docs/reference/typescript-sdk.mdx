@@ -53,13 +53,13 @@ Send `systemPrompt(job.version.payload)` as your system message: it is the messa
 
 It also accepts the [client options](#options) `retries`, `timeoutMs`, `maxPayloadBytes`, `maxJsonResponseBytes` and `fetch`.
 
-On each call, `acclimate.job(bundleName, options)` lists bundles in the workspace until it finds the bundle, then resolves the release, downloads the version if it is not cached and verifies its digest without writing a temporary directory. It throws `AcclimateUsageError` when no bundle or more than one has that name.
+On each call, `acclimate.job(bundleName, options)` lists bundles in the workspace until it finds the bundle, then resolves the release, downloads the version if it is not cached and verifies its digest without writing a temporary directory. It throws `AcclimateUsageError` when no bundle or more than one has that name. Each job records the bundle's ID in the cache under its name, so a later job with `versionId` and `offline` can run from the cache when the service is unreachable.
 
 | Option | Value |
 | --- | --- |
 | `channel` or `versionId` | Exactly one. `versionId` reruns a job on the version it first used. |
 | `reporter` | Optional receipt reporter from `createReceiptReporter` |
-| `offline` | Optional `{ pinnedVersionId }` for [offline fallback](#cache-and-offline-fallback) |
+| `offline` | Optional `{ pinnedVersionId }` for [offline fallback](#cache-and-offline-fallback). Pass it with the same `versionId`. |
 | `maxCacheBytes` | Optional cache trim limit, default 20 MiB (at most 1 GiB) |
 
 | Job member | What it is |
@@ -125,7 +125,12 @@ A job that names a channel always confirms the release with the service. A job t
 
 ```ts
 await client.prepare({ workspaceId, bundleId, versionId: pinned, offline: { pinnedVersionId: pinned } });
+await acclimate.job('Support agent', { versionId: pinned, offline: { pinnedVersionId: pinned } });
 ```
+
+`acclimate.job()` falls back the same way. It looks up the bundle's name first and, after the same kinds of failure, reads the ID an earlier job recorded in the same cache directory with the same `scope`. Without that record it throws `DeliveryError` with code `cache_miss`.
+
+The cache directory and a `destination` must be private to the current user. A symlink in their path is refused unless only root could have created it, as with `/tmp` on macOS: root owns the link and the directory holding it, and nobody else can write that directory. The paths the SDK returns are canonical, so a `destination` of `/tmp/job` on macOS returns files under `/private/tmp/job`.
 
 ### Methods
 
@@ -248,3 +253,4 @@ Instead of the environment, `--config` can name a JSON file only its owner can r
 - `serviceUrl` is the API's HTTPS origin with no path. Plain HTTP is accepted only for `localhost`, `127.0.0.1` and `[::1]`.
 - `cacheDir` must be an absolute path.
 - Supply the token as the `ACCLIMATE_TOKEN` variable, a `token` field or a `tokenFile` field with the absolute path of an owner-only file, but not both fields.
+- The config file and the token file cannot be symlinks. A symlink in the path to either one's directory is refused unless only root could have created it, as with `/tmp` on macOS: root owns the link and the directory holding it, and nobody else can write that directory. A refused file fails with `config.permissions`.

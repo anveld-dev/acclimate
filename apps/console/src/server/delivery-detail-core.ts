@@ -2,6 +2,7 @@ import type { ConnectionObservation, Page } from '@anveld/acclimate-sdk';
 import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import { requireSession, type Environment } from './selection';
+import { reportFailure } from './failure-log';
 import { isScopeIdentifier, isUuid } from '../lib/identifiers';
 
 type Observation = NonNullable<ConnectionObservation['latestObservation']>;
@@ -62,7 +63,8 @@ export async function readSetupReportState(
       app: latest.displayName,
       appId: latest.id,
     };
-  } catch {
+  } catch (error) {
+    reportFailure(error, 'delivery.setup-report');
     return { state: 'error' };
   }
 }
@@ -72,6 +74,10 @@ export async function readDeliveryDetailState(
   input: { workspaceId: string; connectionId: string; cursor?: string },
   fetcher: typeof fetch = fetch,
 ): Promise<DetailResult> {
+  const unavailable = {
+    ok: false as const,
+    message: 'Could not verify receipt history and the current channel release. Refresh to retry.',
+  };
   try {
     requireSession(env);
     if (
@@ -80,7 +86,7 @@ export async function readDeliveryDetailState(
       !isUuid(input.connectionId) ||
       (input.cursor !== undefined && !isUuid(input.cursor))
     )
-      throw Error();
+      return unavailable;
     const api = consoleClient(env, fetcher);
     // Resolve bundle and channel from the public integration directory using this user's session.
     const apps = await allPages((cursor) =>
@@ -124,11 +130,8 @@ export async function readDeliveryDetailState(
           : null,
       },
     };
-  } catch {
-    return {
-      ok: false,
-      message:
-        'Could not verify receipt history and the current channel release. Refresh to retry.',
-    };
+  } catch (error) {
+    reportFailure(error, 'delivery.detail');
+    return unavailable;
   }
 }

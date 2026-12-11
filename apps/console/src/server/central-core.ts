@@ -3,6 +3,7 @@ import { consoleClient } from './console-client';
 import type { Environment } from './selection';
 import { describeLearning, type CentralRequest } from '../lib/central-learning';
 import { allPages } from './listing';
+import { actionFailure, actionLabel, UserMessage } from './action-failure';
 
 export async function centralRequest(env: Environment, data: CentralRequest, fetcher = fetch) {
   const api = consoleClient(env, fetcher);
@@ -14,7 +15,7 @@ export async function centralRequest(env: Environment, data: CentralRequest, fet
     ) &&
     env.CONSOLE_ALLOW_EDITS !== 'true'
   )
-    throw Error('Console edits are disabled.');
+    throw new UserMessage('Console edits are disabled.');
   switch (data.action) {
     case 'loop':
       return api.getLearningLoop(ws, bundle);
@@ -26,13 +27,13 @@ export async function centralRequest(env: Environment, data: CentralRequest, fet
       } catch (error) {
         if (error instanceof ApiError) {
           if (error.status === 403)
-            throw Error('A workspace administrator must change the provider.');
+            throw new UserMessage('A workspace administrator must change the provider.');
           if (error.code === 'provider-unavailable')
-            throw Error(
+            throw new UserMessage(
               'The service cannot store provider keys. Ask the operator to check the encryption key.',
             );
           if (error.code === 'invalid_content')
-            throw Error('Check the provider settings. ' + error.message);
+            throw new UserMessage('Check the provider settings. ' + error.message);
         }
         throw error;
       }
@@ -43,7 +44,7 @@ export async function centralRequest(env: Environment, data: CentralRequest, fet
         return await api.startLearningLoop(ws, bundle);
       } catch (error) {
         if (error instanceof ApiError && error.code === 'optimizer-required')
-          throw Error(describeLearning(error.code));
+          throw new UserMessage(describeLearning(error.code));
         throw error;
       }
     case 'stop':
@@ -57,7 +58,9 @@ export async function centralRequest(env: Environment, data: CentralRequest, fet
       if (head?.version.id === round.parentVersionId)
         return { message: 'The previous version is already live. No rollback was needed.' };
       if (!round.adoptedVersionId || head?.version.id !== round.adoptedVersionId)
-        throw Error('This round is no longer the current release. Refresh the channel history.');
+        throw new UserMessage(
+          'This round is no longer the current release. Refresh the channel history.',
+        );
       await api.rollbackLearningRound(ws, bundle, request);
       return {
         message: 'Rollback request completed. Check the release history for the resulting version.',
@@ -90,5 +93,21 @@ export async function centralRequest(env: Environment, data: CentralRequest, fet
       return api.unblockLearningVersion(ws, bundle, data.id);
     default:
       throw Error('Unknown learning action.');
+  }
+}
+
+/** The action result the browser receives. Never return raw errors: they name the service address. */
+export async function centralResult(env: Environment, data: CentralRequest, fetcher = fetch) {
+  try {
+    return { ok: true as const, value: await centralRequest(env, data, fetcher) };
+  } catch (error) {
+    const action = actionLabel(data?.action);
+    return actionFailure(
+      error,
+      `learning.${action}`,
+      ['provider', 'saveProvider'].includes(action)
+        ? 'Could not confirm the workspace model provider. Refresh to check its current state before trying again.'
+        : 'Could not complete the learning request. Refresh to check the current state before trying again.',
+    );
   }
 }

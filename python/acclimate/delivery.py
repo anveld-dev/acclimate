@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from ._validation import (
     MAX_PAYLOAD_BYTES as _MAX_PAYLOAD_BYTES,
     validate_payload as validate_payload,
@@ -99,31 +99,130 @@ def verify_payload_bytes(data: bytes, expected_digest: str) -> BundlePayload:
     return cast(BundlePayload, payload)
 
 
-def _private_dir(path: str, *, code: DeliveryErrorCode = "unsafe_destination") -> int:
+# Owner of the symlinks the operating system ships, such as macOS's /tmp and /var.
+_SYSTEM_UID = 0
+# Linux's limit on symlinks in one lookup. It also ends a loop of links.
+_MAX_SYSTEM_SYMLINKS = 40
+
+
+class _NotADirectory(DeliveryError):
+    """A part of the path is a file or other non-directory, not a symlink."""
+
+
+def _runs_as_root() -> bool:
+    return os.geteuid() == 0
+
+
+def _system_symlink_target(fd: int, name: str) -> str | None:
+    """Return where ``name`` in directory ``fd`` points if only root could have put it there.
+
+    Root must own the link, and root must own the directory holding it with nobody else
+    able to write that directory. Another local user cannot create a root-owned link,
+    and cannot place any entry (such as a hard link to an existing root-owned symlink)
+    in a directory only root can write. The same holds between this check and the walk
+    that follows the link, so the link cannot be swapped in between.
+
+    A process running as root owns every link its own tools create, such as one checked
+    out from a repository, so ownership proves nothing there. It follows only a link held
+    directly in ``/``, which covers ``/tmp`` and ``/var`` on macOS and ``/home`` on an
+    image-based Linux.
+    """
+    try:
+        link = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        parent = os.fstat(fd)
+        if (
+            not stat.S_ISLNK(link.st_mode)
+            or link.st_uid != _SYSTEM_UID
+            or parent.st_uid != _SYSTEM_UID
+            or parent.st_mode & 0o022
+        ):
+            return None
+        if _runs_as_root():
+            root = os.stat("/")
+            if (parent.st_dev, parent.st_ino) != (root.st_dev, root.st_ino):
+                return None
+        return os.readlink(name, dir_fd=fd)
+    except OSError:
+        return None
+
+
+def _is_symlink(fd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _open_directory(
+    path: str,
+    *,
+    code: DeliveryErrorCode,
+    create: bool,
+    refusal: str = "Path contains a symlink or non-directory",
+) -> int:
+    """Open the absolute ``path`` as a directory, crossing no symlink another user could have made.
+
+    The walk opens every part without following symlinks. It follows a symlink only when
+    root alone could have created it (see ``_system_symlink_target``), as with ``/tmp`` on
+    macOS, and then walks each part of the link's target the same way. Any other symlink
+    is refused with ``code``, so another local user cannot redirect the directory through a
+    link they planted. The TypeScript SDK's ``ensurePrivateDirectory`` applies the same rule.
+
+    With ``create``, a missing part is made as a directory private to the current user.
+    Without it, nothing is created and a missing part raises ``FileNotFoundError``.
+    A part that is a file, not a symlink, is refused as ``_NotADirectory``.
+    """
     if os.name != "posix":
         raise DeliveryError(
             "unsupported_platform", "Private filesystem helpers require POSIX"
         )
-    path = os.path.abspath(path)
+    pending = [segment for segment in path.split("/") if segment not in ("", ".")]
+    followed = 0
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in Path(path).parts[1:]:
-            try:
-                os.mkdir(part, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
+        while pending:
+            part = pending.pop(0)
+            if create and part != "..":
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
             try:
                 child = os.open(
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
             except OSError as e:
-                if e.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise DeliveryError(
-                        code, "Path contains a symlink or non-directory"
-                    ) from e
-                raise
+                if e.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                target = _system_symlink_target(fd, part)
+                followed += 1
+                if target is None or followed > _MAX_SYSTEM_SYMLINKS:
+                    kind = DeliveryError if _is_symlink(fd, part) else _NotADirectory
+                    raise kind(code, refusal) from e
+                if target.startswith("/"):
+                    root = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+                    os.close(fd)
+                    fd = root
+                pending[:0] = [segment for segment in target.split("/") if segment not in ("", ".")]
+                continue
             os.close(fd)
             fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _private_dir(
+    path: str, *, code: DeliveryErrorCode = "unsafe_destination", create: bool = True
+) -> int:
+    """Open ``path`` as a directory that is private to the current user and owned by them.
+
+    ``_open_directory`` walks the path, so a symlink is followed only when root alone could
+    have created it. Missing parts are created unless ``create`` is false.
+    """
+    fd = _open_directory(os.path.abspath(path), code=code, create=create)
+    try:
         metadata = os.fstat(fd)
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise DeliveryError(
@@ -236,6 +335,62 @@ def _offline_pin(offline: Any, channel: str | None) -> str | None:
     raise UsageError("Offline reads require an exact version. New jobs resolve the channel online.", "offline")
 
 
+def _pins_version(offline: Any, version_id: str | None) -> bool:
+    """Whether ``offline`` permits reading ``version_id`` from the cache during an outage."""
+    try:
+        return version_id is not None and _offline_pin(offline, None) == version_id
+    except UsageError:
+        return False
+
+
+def _bundle_name_key(client: AcclimateClient, workspace_id: str, name: str) -> str:
+    return _key(client, workspace_id, "bundle-name", name)
+
+
+def _remember_bundle_name(
+    client: AcclimateClient, cache_dir: str, workspace_id: str, name: str, bundle_id: str
+) -> None:
+    """Record which bundle a name resolved to, beside the versions cached for it.
+
+    A pinned offline job then finds its bundle without the service. Call it only with an ID
+    the service just returned. The TypeScript SDK's ``rememberBundleName`` keeps the same record.
+    """
+    fd = _private_dir(cache_dir, code="unsafe_cache")
+    try:
+        _write(
+            fd,
+            _bundle_name_key(client, workspace_id, name),
+            {"name": name, "bundleId": bundle_id, "cachedAt": time.time()},
+        )
+    finally:
+        os.close(fd)
+
+
+def _recall_bundle_name(
+    client: AcclimateClient, cache_dir: str, workspace_id: str, name: str
+) -> str | None:
+    """The bundle ID last recorded for this name by ``_remember_bundle_name``, if the cache still has it."""
+    key = _bundle_name_key(client, workspace_id, name)
+    fd = _private_dir(cache_dir, code="unsafe_cache")
+    try:
+        try:
+            entry = _read(fd, key)
+        except DeliveryError as e:
+            if e.code != "invalid_cache":
+                raise
+            try:
+                os.unlink(key, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            return None
+    finally:
+        os.close(fd)
+    if not isinstance(entry, dict) or entry.get("name") != name:
+        return None
+    bundle_id = entry.get("bundleId")
+    return bundle_id if isinstance(bundle_id, str) and bundle_id else None
+
+
 def _resolve_and_cache_with_binding(
     client: AcclimateClient,
     workspace_id: str,
@@ -247,8 +402,12 @@ def _resolve_and_cache_with_binding(
     offline: OfflinePolicy | None = None,
     max_cache_bytes: int = 20 * 1024 * 1024,
     reporter: DeliveryReporter | None = None,
+    keep: Sequence[str] = (),
 ) -> tuple[VerifiedVersion, Any | None]:
-    """Resolve a channel online or inspect an exact version, returning any bound reporter explicitly."""
+    """Resolve a channel online or inspect an exact version, returning any bound reporter explicitly.
+
+    ``keep`` names further cache entries that eviction must leave in place.
+    """
     if (channel is None) == (version_id is None):
         raise UsageError("Select exactly one channel or version_id", "selection")
     offline_pinned_version = _offline_pin(offline, channel)
@@ -381,7 +540,7 @@ def _resolve_and_cache_with_binding(
                 version_index_key,
                 {"version": version, "cachedAt": now},
             )
-        protected = {payload_key, version_index_key}
+        protected = {payload_key, version_index_key, *keep}
         if channel_key is not None:
             protected.add(channel_key)
         # Evict oldest regular entries without following symlinks; preserve active entries.
@@ -543,22 +702,11 @@ def system_prompt(payload: BundlePayload) -> str:
     return "\n\n".join(f"# {file['path']}\n{file['text']}" for file in files)
 
 
-class Delivery(AbstractContextManager["Delivery"]):
-    """Verified delivery handle for one job without staged files on disk."""
+class _ReceiptHooks:
+    """The once-only ``prepared`` and ``started`` receipts of one job, shared by ``Delivery`` and ``Job``."""
 
-    def __init__(
-        self,
-        version: VerifiedVersion,
-        *,
-        binding: Any = None,
-        prepared_reported: bool = False,
-    ):
-        # The verified version this job runs. Its metadata is ``version["version"]``.
-        self.version = version
-        # The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it.
-        self.instructions = _instructions(version["payload"])
-        self.system_prompt = system_prompt(version["payload"])
-        self._binding = binding if binding is not None else lookup_delivery_binding(version)
+    def _bind_receipts(self, binding: Any, *, prepared_reported: bool = False) -> None:
+        self._binding = binding
         self._started = False
         self._started_receipt: DeliveryReceiptRequest | None = None
         self._start_lock = threading.Lock()
@@ -598,6 +746,27 @@ class Delivery(AbstractContextManager["Delivery"]):
                 if self._started_receipt is not None
                 else None
             )
+
+
+class Delivery(_ReceiptHooks, AbstractContextManager["Delivery"]):
+    """Verified delivery handle for one job without staged files on disk."""
+
+    def __init__(
+        self,
+        version: VerifiedVersion,
+        *,
+        binding: Any = None,
+        prepared_reported: bool = False,
+    ):
+        # The verified version this job runs. Its metadata is ``version["version"]``.
+        self.version = version
+        # The instruction files' text only. ``system_prompt`` is the whole bundle as the loop sends it.
+        self.instructions = _instructions(version["payload"])
+        self.system_prompt = system_prompt(version["payload"])
+        self._bind_receipts(
+            binding if binding is not None else lookup_delivery_binding(version),
+            prepared_reported=prepared_reported,
+        )
 
     def cleanup(self) -> None:
         return None
@@ -641,7 +810,11 @@ class PreparedDelivery(Delivery):
 
 
 def _stage_delivery(
-    version: VerifiedVersion, destination: str | Path | None, *, binding: Any = None
+    version: VerifiedVersion,
+    destination: str | Path | None,
+    *,
+    binding: Any = None,
+    on_prepared: Callable[[], None] | None = None,
 ) -> PreparedDelivery:
     resolved_binding = binding if binding is not None else lookup_delivery_binding(version)
     if destination is None:
@@ -649,7 +822,9 @@ def _stage_delivery(
     else:
         directory = os.path.abspath(destination)
     try:
-        staged = _prepare_files(version, directory, binding=resolved_binding)
+        staged = _prepare_files(
+            version, directory, binding=resolved_binding, on_prepared=on_prepared
+        )
     except BaseException:
         if destination is None:
             _remove_job_directory(directory)
@@ -670,8 +845,14 @@ def prepare_files(version: VerifiedVersion, destination: str | Path) -> Prepared
 
 
 def _prepare_files(
-    version: VerifiedVersion, destination: str, *, binding: Any = None
+    version: VerifiedVersion,
+    destination: str,
+    *,
+    binding: Any = None,
+    on_prepared: Callable[[], None] | None = None,
 ) -> PreparedFiles:
+    """Stage the files, then report ``prepared``: through ``on_prepared`` when the caller
+    keeps its own once-only record, as a job does, or else straight to the binding."""
     validate_payload(version["payload"])
     root = os.path.abspath(destination)
     root_fd = _private_dir(root, code="unsafe_destination")
@@ -739,7 +920,9 @@ def _prepare_files(
             finally:
                 os.close(current)
         reporter = binding if binding is not None else lookup_delivery_binding(version)
-        if reporter is not None:
+        if on_prepared is not None:
+            on_prepared()
+        elif reporter is not None:
             try:
                 reporter.report_prepared()
             except Exception:

@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { machineTokenCommand } from '../src/server/machine-token-core';
-import { consoleEnvironment } from './console-fixture';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Dialog } from '../src/components/ui/dialog';
+import {
+  failureTarget,
+  IssueTokenForm,
+  RevokeTokenForm,
+  TokenListStatus,
+} from '../src/components/workspace-machine-tokens';
+import { machineTokenCommand, type MachineToken } from '../src/server/machine-token-core';
+import { consoleEnvironment, reportedFailures } from './console-fixture';
+import { parseHtml } from './html-query';
 
 const id = '12345678-1234-4234-8234-123456789012';
 const env = {
@@ -103,4 +113,95 @@ test('invalid input never reaches the service and service messages surface', asy
     Response.json({ error: { code: 'denied', message: 'no', requestId: 'r' } }, { status: 403 }),
   );
   assert.equal(denied.ok === false && denied.denied, true);
+});
+
+test('a refused issue or revoke is shown inside its dialog, where the person is looking', () => {
+  // The page behind an open dialog is covered and hidden from assistive technology.
+  assert.equal(failureTarget('issue'), 'dialog');
+  assert.equal(failureTarget('revoke'), 'dialog');
+  assert.equal(failureTarget('rotate'), 'page');
+  const none = () => {};
+  const dialog = (form: ReturnType<typeof createElement>) =>
+    parseHtml(renderToStaticMarkup(createElement(Dialog, { open: true }, form)));
+  const refusal = 'This workspace already has 50 active machine tokens.';
+  const issue = (error: string) =>
+    dialog(
+      createElement(IssueTokenForm, { pending: false, error, onSubmit: none, onCancel: none }),
+    );
+  const revoke = (error: string) =>
+    dialog(
+      createElement(RevokeTokenForm, {
+        token: { ...token, id } as MachineToken,
+        pending: false,
+        error,
+        onSubmit: none,
+        onCancel: none,
+      }),
+    );
+  for (const [name, render] of [
+    ['issue', issue],
+    ['revoke', revoke],
+  ] as const) {
+    const form = render(refusal).byTag('form')[0];
+    assert.deepEqual(
+      form.byRole('alert').map((alert) => alert.text()),
+      [refusal],
+      name,
+    );
+    assert.equal(render('').byRole('alert').length, 0, name);
+  }
+  // Each opening mounts the form afresh with its default values.
+  assert.equal(issue('').byId('token-name')?.attr('value'), 'delivery-client');
+  assert.equal(revoke('').byId('revoke-reason')?.attr('value'), '');
+  assert.ok(revoke('').text().includes('Revoke ci'));
+});
+
+test('a failed token list shows its error with a retry instead of loading forever', () => {
+  const status = (error: string) =>
+    parseHtml(renderToStaticMarkup(createElement(TokenListStatus, { error, onRetry: () => {} })));
+  const loading = status('');
+  assert.equal(loading.byRole('status')[0]?.text(), 'Loading machine tokens…');
+  assert.equal(loading.byTag('button').length, 0);
+  const failed = status('Could not load machine tokens.');
+  assert.equal(failed.text().includes('Loading machine tokens'), false);
+  const alert = failed.byRole('alert')[0];
+  assert.ok(alert.text().includes('Could not load machine tokens.'));
+  assert.deepEqual(
+    alert.byTag('button').map((button) => button.text()),
+    ['Retry'],
+  );
+});
+
+test('an unconfirmed token change is reported with the request ID; a refusal is not', async () => {
+  reportedFailures.length = 0;
+  const list = { kind: 'list', workspaceId: 'p' } as const;
+  const failed = await machineTokenCommand(env, list, async () =>
+    Response.json(
+      { error: { code: 'unavailable', message: 'private', requestId: 'req-3' } },
+      { status: 503 },
+    ),
+  );
+  assert.deepEqual(failed, {
+    ok: false,
+    message: 'Could not confirm the token change. Refresh the token list before trying again.',
+  });
+  assert.equal(
+    (await machineTokenCommand(env, list, async () => new Response('bad gateway', { status: 502 })))
+      .ok,
+    false,
+  );
+  assert.deepEqual(reportedFailures, [
+    'console_failure context=machine-token.list name=AccessServiceError code=unavailable status=503 request_id=req-3',
+    'console_failure context=machine-token.list name=AccessServiceError code=http_error status=502',
+  ]);
+  reportedFailures.length = 0;
+  for (const response of [
+    () => Response.json({ error: { code: 'denied', message: 'no' } }, { status: 403 }),
+    () => new Response(null, { status: 403 }),
+    () => Response.json({ error: { code: 'invalid_session', message: 'no' } }, { status: 401 }),
+    () =>
+      Response.json({ error: { code: 'not_found', message: 'Token not found' } }, { status: 404 }),
+  ])
+    assert.equal((await machineTokenCommand(env, list, async () => response())).ok, false);
+  assert.deepEqual(reportedFailures, []);
 });

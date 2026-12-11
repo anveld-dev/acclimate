@@ -16,6 +16,7 @@ mod channels;
 mod commands;
 pub mod compatibility;
 pub mod executor;
+mod extract;
 mod integrations;
 mod invitations;
 mod learning;
@@ -50,23 +51,49 @@ pub struct AppState {
     pub provider_key: Option<Arc<crate::executor::ProviderKey>>,
     pub provider_http_hosts: Arc<str>,
 }
+/// An error response: status, contract code, public message, optional typed details, and the
+/// private cause, which is logged with the request ID and never sent. The optional parts are
+/// boxed to keep every `ApiResult` small.
 #[derive(Debug)]
-pub(crate) struct ApiErr(StatusCode, &'static str, String, Option<Value>);
+pub(crate) struct ApiErr(
+    StatusCode,
+    &'static str,
+    String,
+    Option<Box<Value>>,
+    Option<Box<str>>,
+);
 impl ApiErr {
     pub(crate) fn with_details(mut self, details: Value) -> Self {
-        self.3 = Some(details);
+        self.3 = Some(Box::new(details));
         self
+    }
+    fn caused_by(mut self, cause: impl std::fmt::Display) -> Self {
+        self.4 = Some(cause.to_string().into());
+        self
+    }
+    /// The public message followed by the private cause, for a caller that reports the failure
+    /// somewhere other than an HTTP response.
+    pub(crate) fn detail(&self) -> String {
+        match &self.4 {
+            Some(cause) => format!("{}: {cause}", self.2),
+            None => self.2.clone(),
+        }
     }
 }
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
         let request_id = Uuid::new_v4().to_string();
-        if self.0.is_server_error() {
+        // One line ties the request ID the client receives to the cause it does not.
+        if self.0.is_server_error() || self.4.is_some() {
             eprintln!(
-                "request_id={request_id} status={} code={} message={}",
+                "request_id={request_id} status={} code={} message={}{}",
                 self.0.as_u16(),
                 self.1,
-                self.2
+                self.2,
+                self.4
+                    .as_deref()
+                    .map(|cause| format!(" cause={cause}"))
+                    .unwrap_or_default()
             );
         }
         let b = Json(ApiError {
@@ -74,7 +101,7 @@ impl IntoResponse for ApiErr {
                 code: self.1.into(),
                 message: self.2,
                 request_id,
-                details: self.3,
+                details: self.3.map(|details| *details),
             },
         });
         (self.0, b).into_response()
@@ -82,7 +109,7 @@ impl IntoResponse for ApiErr {
 }
 pub(crate) type ApiResult<T> = Result<T, ApiErr>;
 pub(crate) fn err(status: StatusCode, code: &'static str, msg: impl Into<String>) -> ApiErr {
-    ApiErr(status, code, msg.into(), None)
+    ApiErr(status, code, msg.into(), None, None)
 }
 
 /// Parse a JSON request body with the standard error envelope instead of axum's
@@ -290,14 +317,42 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub(crate) fn db(e: impl std::fmt::Display) -> ApiErr {
-    eprintln!("database error: {e}");
-    ApiErr(
+/// SQLSTATE 22021 and 22P05: PostgreSQL cannot store a NUL character in `text` or `jsonb`.
+fn unstorable_text(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| matches!(code.as_ref(), "22021" | "22P05"))
+}
+
+/// The response for a failed database statement. Text PostgreSQL cannot store is the request's
+/// fault; every other failure reads as an outage, which clients may retry or serve from cache.
+/// A constraint violation that means something to the caller is handled where it occurs.
+pub(crate) fn db(e: sqlx::Error) -> ApiErr {
+    if unstorable_text(&e) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_content",
+            "Text contains a character that cannot be stored, such as NUL",
+        )
+        .caused_by(e);
+    }
+    err(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
-        "Database operation failed".into(),
-        None,
+        "Database operation failed",
     )
+    .caused_by(e)
+}
+
+/// The response for a failure inside the service that is not a database error, such as a stored
+/// value that no longer parses.
+pub(crate) fn internal(cause: impl std::fmt::Display) -> ApiErr {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "Service could not complete the request",
+    )
+    .caused_by(cause)
 }
 
 #[cfg(test)]
@@ -358,6 +413,63 @@ mod validation_tests {
         })
         .unwrap();
         assert_eq!(with_details["error"]["details"]["field"], "name");
+    }
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+    impl std::fmt::Display for Sqlstate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SQLSTATE {}", self.0)
+        }
+    }
+    impl std::error::Error for Sqlstate {}
+    impl sqlx::error::DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            "fixture"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+    #[test]
+    fn database_errors_blame_the_request_only_for_text_postgres_cannot_store() {
+        for code in ["22021", "22P05"] {
+            let e = db(sqlx::Error::Database(Box::new(Sqlstate(code))));
+            assert_eq!((e.0, e.1), (StatusCode::BAD_REQUEST, "invalid_content"));
+        }
+        // A constraint violation has no one meaning, so its call site decides. Unhandled, it
+        // stays an outage, as does a failure to reach the database.
+        for error in [
+            sqlx::Error::Database(Box::new(Sqlstate("23503"))),
+            sqlx::Error::Database(Box::new(Sqlstate("23505"))),
+            sqlx::Error::Database(Box::new(Sqlstate("22P02"))),
+            sqlx::Error::PoolTimedOut,
+        ] {
+            let e = db(error);
+            assert_eq!((e.0, e.1), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
+            assert_eq!(e.2, "Database operation failed");
+        }
+        // The cause is kept for the log line and never becomes the public message.
+        let e = db(sqlx::Error::Database(Box::new(Sqlstate("23503"))));
+        assert_eq!(
+            e.detail(),
+            "Database operation failed: error returned from database: SQLSTATE 23503"
+        );
+        let e = internal("stored value is not JSON");
+        assert_eq!((e.0, e.1), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
+        assert_eq!(e.2, "Service could not complete the request");
+        assert_eq!(e.4.as_deref(), Some("stored value is not JSON"));
     }
     #[test]
     fn path_requires_canonical_36_char_hyphenated_uuid() {

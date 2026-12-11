@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Literal, get_args, get_origin
+from typing import Literal, get_args, get_origin, is_typeddict
 import unittest
 
 try:
@@ -296,6 +296,111 @@ class NamespaceTest(unittest.TestCase):
         self.assertFalse(hasattr(error, "requestId"))
 
 
+def contract_schemas() -> dict[str, dict]:
+    """The contract's object schemas by name. A ``oneOf`` or enum schema has no properties to compare."""
+    schemas = json.loads((ROOT / "contracts" / "openapi.json").read_text())["components"]["schemas"]
+    return {name: schema for name, schema in schemas.items() if "properties" in schema}
+
+
+# Every TypedDict that acclimate.types defines, without aliases such as OfflinePolicy. The contract
+# tests below compare each one with the schema of the same name, so a new class is checked without
+# being added to a list here.
+WIRE_TYPES = {
+    name: value for name, value in vars(types).items()
+    if is_typeddict(value) and value.__module__ == "acclimate.types" and value.__name__ == name
+}
+
+# Classes whose contract schema has another name.
+SCHEMA_NAME = {
+    "ConnectionCredential": "IssuedConnectionCredential",
+    "CreateReleaseRequest": "PromoteRequest",
+    "Release": "Promotion",
+    "ReleasePage": "PromotionPage",
+}
+
+# Classes with no schema of their own in components.schemas: SDK-side shapes, and wire shapes the
+# contract describes inline or not at all. Nothing compares these with the contract. Move a name
+# out of this set when the contract gains its schema.
+NO_SCHEMA = {
+    "BlockedLearningVersion",
+    "BundleFile",
+    "ConnectionCredentialSummary",
+    "LearningFailureCause",
+    "LearningHeldOutRollout",
+    "LearningImport",
+    "LearningImportSummary",
+    "LearningRollback",
+    "LearningRoundPage",
+    "LearningTaskConfirmation",
+    "LearningTaskEdit",
+    "LearningTaskPage",
+    "LearningTaskReceipt",
+    "LearningTaskRecheck",
+    "LearningTaskRequest",
+    "LearningTaskRevision",
+    "LearningTrial",
+    "LearningTrialReceipt",
+    "LearningUsage",
+    "LearningUsageDay",
+    "ModelProvider",
+    "ModelProviderRequest",
+    "OfflinePinnedVersion",
+    "OperationClosed",
+    "OperationCommitted",
+    "OperationNotObserved",
+    "Page",
+    "ReleaseResult",
+    "VerifiedVersion",
+    "VerifiedVersionConnection",
+    # Private classes for objects the contract nests inside another schema.
+    "_IncompleteCheck",
+    "_LearningAlert",
+    "_LearningCaseReport",
+    "_LearningCaseSummary",
+    "_LearningEdit",
+    "_LearningEvaluationIdentity",
+    "_LearningFileDelete",
+    "_LearningFileWrite",
+    "_LearningFinding",
+    "_LearningImprovementMemory",
+    "_LearningMemoryProblem",
+    "_LearningMemoryProvenance",
+    "_LearningMemoryRecord",
+    "_LearningMemoryStoredProvenance",
+    "_LearningMemoryWhat",
+    "_LearningNewProblem",
+    "_LearningProblemId",
+    "_LearningProgress",
+    "_LearningScan",
+    "_LearningScreen",
+    "_LearningSettingRequest",
+    "_LearningTaskConfirmationResult",
+    "_LearningTrialError",
+    "_LearningTrialVerdict",
+    "_ProviderVerification",
+    "_SetAsideRow",
+    "_VerifiedModel",
+}
+
+# Deliberate differences, as "Class.field" and what the SDK declares. Each one must still differ
+# from the contract, so an entry cannot outlive its reason.
+DELIBERATE = {
+    # The service fills these four from the path, the credential's connection and the version when
+    # a body omits them. The SDK's reporter always sends them, and report_started() returns this
+    # type as the complete receipt an application stores with its job, so they stay required. The
+    # TypeScript SDK's contract test lists the same four.
+    "DeliveryReceiptRequest.connectionId": "required",
+    "DeliveryReceiptRequest.workspaceId": "required",
+    "DeliveryReceiptRequest.bundleId": "required",
+    "DeliveryReceiptRequest.digest": "required",
+}
+
+
+def schema_name(name: str) -> str:
+    """The contract schema a class is compared with. A private class drops its underscore."""
+    return SCHEMA_NAME.get(name, name.removeprefix("_"))
+
+
 class OpenApiContractTest(unittest.TestCase):
     def test_release_request_schema_matches_both_sdks(self):
         schemas = json.loads((ROOT / "contracts" / "openapi.json").read_text())["components"]["schemas"]
@@ -307,65 +412,56 @@ class OpenApiContractTest(unittest.TestCase):
         body = re.search(r"export interface CreateReleaseRequest \{(.*?)\n\}", ts_types, re.S).group(1)
         self.assertEqual(set(re.findall(r"^\s+(\w+):", body, re.M)), fields)
 
-    def test_core_sdk_schemas_match_openapi_contract(self):
-        schemas = json.loads((ROOT / "contracts" / "openapi.json").read_text())["components"]["schemas"]
-        ts_types = (ROOT / "packages" / "sdk" / "src" / "types.ts").read_text()
-        mappings = [
-            ("BundlePayload", types.BundlePayload, "BundlePayload"),
-            ("CreateBundleRequest", types.CreateBundleRequest, None),
-            ("Bundle", types.Bundle, "Bundle"),
-            ("VersionMetadata", types.VersionMetadata, "VersionMetadata"),
-            ("ChannelResolution", types.ChannelResolution, "ChannelResolution"),
-            ("CreateVersionRequest", types.CreateVersionRequest, "CreateVersionRequest"),
-            ("Promotion", types.Release, "Release"),
-            ("PromotionPage", types.ReleasePage, "ReleasePage"),
-            ("Workspace", types.Workspace, "Workspace"),
-            ("Channel", types.Channel, "Channel"),
-            ("BundleSetupRequest", types.BundleSetupRequest, "BundleSetupRequest"),
-            ("BundleSetup", types.BundleSetup, "BundleSetup"),
-            ("CreateConnectionRequest", types.CreateConnectionRequest, "CreateConnectionRequest"),
-            ("Connection", types.Connection, "Connection"),
-            ("ConnectionObservation", types.ConnectionObservation, "ConnectionObservation"),
-            ("DeliveryReceiptRequest", types.DeliveryReceiptRequest, "DeliveryReceiptRequest"),
-            ("DeliveryReceipt", types.DeliveryReceipt, "DeliveryReceipt"),
-            ("LearningSetting", types.LearningSetting, "LearningSetting"),
-            ("LearningLoopRequest", types.LearningLoopRequest, "LearningLoopRequest"),
-            ("LearningRoundSummary", types.LearningRoundSummary, "LearningRoundSummary"),
-            ("LearningLoop", types.LearningLoop, "LearningLoop"),
-            ("LearningRound", types.LearningRound, "LearningRound"),
-            ("LearningDiagnosis", types.LearningDiagnosis, "LearningDiagnosis"),
-            ("LearningSelection", types.LearningSelection, "LearningSelection"),
-            ("LearningCandidate", types.LearningCandidate, "LearningCandidate"),
-            ("LearningMemory", types.LearningMemory, "LearningMemory"),
-            ("LearningEvaluation", types.LearningEvaluation, "LearningEvaluation"),
-            ("LearningRollout", types.LearningRollout, "LearningRollout"),
-            ("LearningTask", types.LearningTask, "LearningTask"),
-        ]
-        for oa_name, py_td, ts_name in mappings:
-            with self.subTest(schema=oa_name):
-                oa_fields = set(schemas[oa_name]["properties"])
-                py_fields = set(py_td.__annotations__)
-                self.assertEqual(oa_fields, py_fields)
-                if ts_name is not None:
-                    match = re.search(
-                        rf"export interface {ts_name}(?: extends [^\{{]+)? \{{(.*?)\n\}}",
-                        ts_types,
-                        re.S,
-                    )
-                    self.assertIsNotNone(match, ts_name)
-                    ts_fields = set(re.findall(r"^  (\w+)\??:", match.group(1), re.M))
-                    if ts_name == "DeliveryReceipt":
-                        ts_fields |= set(schemas["DeliveryReceiptRequest"]["properties"])
-                    elif ts_name == "LearningRound":
-                        ts_fields |= set(schemas["LearningRoundSummary"]["properties"])
-                    elif ts_name == "LearningLoop":
-                        ts_fields |= set(schemas["LearningLoopRequest"]["properties"]) - {
-                            "taskModel",
-                            "judgeModel",
-                        }
-                    elif ts_name == "LearningRollout":
-                        ts_fields |= {"score", "passed"}
-                    self.assertEqual(oa_fields, ts_fields)
+    def test_every_wire_type_is_compared_with_the_contract_or_listed_as_having_no_schema(self):
+        schemas = contract_schemas()
+        unclassified = sorted(
+            name for name in WIRE_TYPES if schema_name(name) not in schemas and name not in NO_SCHEMA
+        )
+        self.assertEqual(unclassified, [], "add a contract schema, a SCHEMA_NAME entry or a NO_SCHEMA entry")
+        stale = sorted(
+            name for name in NO_SCHEMA if name not in WIRE_TYPES or schema_name(name) in schemas
+        )
+        self.assertEqual(stale, [], "NO_SCHEMA names a class that is gone or now has a schema")
+        for name, renamed in SCHEMA_NAME.items():
+            self.assertIn(name, WIRE_TYPES, "SCHEMA_NAME names a missing class")
+            self.assertIn(renamed, schemas, "SCHEMA_NAME names a missing schema")
+
+    def test_wire_types_match_openapi_contract_on_field_names_and_requiredness(self):
+        schemas = contract_schemas()
+        differences: list[str] = []
+        used: set[str] = set()
+        compared = 0
+        for name, wire_type in WIRE_TYPES.items():
+            schema = schemas.get(schema_name(name))
+            if schema is None:
+                continue
+            compared += 1
+            # Both sets include the keys a TypedDict inherits.
+            declared = {
+                **{field: "required" for field in wire_type.__required_keys__},
+                **{field: "optional" for field in wire_type.__optional_keys__},
+            }
+            for field in schema["properties"]:
+                contract = "required" if field in schema.get("required", []) else "optional"
+                sdk = declared.get(field)
+                key = f"{name}.{field}"
+                if sdk is None:
+                    differences.append(f"{key}: missing from types.py, {contract} in the contract")
+                elif sdk != contract:
+                    if DELIBERATE.get(key) == sdk:
+                        used.add(key)
+                    else:
+                        differences.append(f"{key}: {sdk} in types.py, {contract} in the contract")
+            differences += [
+                f"{name}.{field}: in types.py, missing from the contract"
+                for field in declared if field not in schema["properties"]
+            ]
+        self.assertEqual(differences, [])
+        self.assertEqual(
+            sorted(set(DELIBERATE) - used), [], "DELIBERATE lists a difference that no longer exists"
+        )
+        # Guards the matching: a regression that matched nothing would otherwise pass.
+        self.assertGreaterEqual(compared, 30)
 
     def test_key_enums_and_metadata_match_openapi_contract(self):
         spec = json.loads((ROOT / "contracts" / "openapi.json").read_text())

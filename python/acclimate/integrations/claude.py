@@ -14,7 +14,7 @@ import threading
 from typing import Any
 
 from ..compatibility import assert_compatible
-from ..delivery import DeliveryError, validate_payload
+from ..delivery import DeliveryError, _open_directory, validate_payload
 from ..skills import _select_approved_memory_validated
 from ..types import DeliveryReceiptRequest
 from . import (
@@ -38,34 +38,22 @@ _OVERLAY_MAX_BYTES = 1024 * 1024
 _OVERLAY_MAX_DEPTH = 16
 
 
-def _open_dir_nofollow(absolute_dir: str) -> int:
-    """Open an absolute directory by traversing every component with O_NOFOLLOW."""
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for segment in Path(absolute_dir).parts[1:]:
-            try:
-                child = os.open(segment, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise DeliveryError(
-                        "invalid_overlay",
-                        f"base_dir contains a symlink or non-directory: {absolute_dir}",
-                    ) from exc
-                raise
-            os.close(fd)
-            fd = child
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def _copy_overlay(root: str, base_dir: str, paths: Sequence[str]) -> list[dict[str, Any]]:
-    """Copy allowlisted project files without following symlinks at any path component."""
+    """Copy allowlisted project files without following a symlink another user could have made.
+
+    On the way to ``base_dir`` a symlink is followed only when root alone could have created
+    it, as with ``/tmp`` on macOS: ``_open_directory`` applies the rule of the cache directory.
+    Below ``base_dir``, no symlink is followed at all.
+    """
     if not os.path.isabs(base_dir):
         raise DeliveryError("invalid_overlay", f"base_dir must be absolute: {base_dir}")
     copied: list[dict[str, Any]] = []
-    base_fd = _open_dir_nofollow(base_dir)
+    base_fd = _open_directory(
+        base_dir,
+        code="invalid_overlay",
+        create=False,
+        refusal=f"base_dir contains a symlink or non-directory: {base_dir}",
+    )
 
     def copy_from_fd(dir_fd: int, name: str, relative: str, depth: int = 0) -> None:
         if depth > _OVERLAY_MAX_DEPTH:

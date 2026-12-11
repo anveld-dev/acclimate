@@ -165,6 +165,8 @@ const failureCauses: Record<string, string> = {
     'The judge model ran out of its token limit while grading. Check the judge model and its limits.',
   'judge-invalid-reply':
     'The judge model did not return a valid judgment. Check the judge model, or choose another one in learning setup.',
+  'invalid-bundle':
+    'The stored bundle version could not be read. Release a new version of the bundle, then start learning again.',
 };
 export function describeFailureCause(code: string) {
   return (

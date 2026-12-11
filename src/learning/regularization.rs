@@ -416,6 +416,11 @@ pub(super) fn compute_signals(
                     }
                     _ => None,
                 };
+                // A round that failed or was stopped before its decision rejected only what the
+                // screener and the guardrails had already ruled out. Nobody judged the rest.
+                if status == "evaluated" && decision.is_none() && guardrail_reason.is_none() {
+                    continue;
+                }
                 let reason = if status == "screened_out" {
                     cand.screen
                         .as_ref()
@@ -817,6 +822,116 @@ mod tests {
             "token-cost-exceeded"
         );
         assert_eq!(signals.rejected_directions[3]["status"], "screened_out");
+    }
+
+    #[test]
+    fn rejected_directions_need_a_recorded_decision() {
+        let eval = |score: f64| HistoryEvaluation {
+            score: Some(score),
+            mean_task_tokens: Some(3000.0),
+            noise_band: 0.0,
+            summary: json!({"score": score, "meanTaskTokens": 3000.0, "cases": []}),
+        };
+        let candidate = |sample, status: &str, screen, evolve| HistoryCandidate {
+            sample,
+            status: status.into(),
+            drop_reason: None,
+            rationale: Some("Add a checklist.".into()),
+            diagnosis: None,
+            changes: Some(
+                json!({"edits": [], "files": [{"op": "write", "path": "AGENTS.md", "text": "x"}]}),
+            ),
+            screen,
+            evolve,
+        };
+        let round = |number, state: &str, decision: Option<&str>, reason: &str| HistoryRound {
+            number,
+            state: state.into(),
+            decision: decision.map(str::to_owned),
+            reason: Some(reason.into()),
+            parent_version_id: Uuid::from_u128(1),
+            adopted_version_id: None,
+            adopted_sample: None,
+            channel: "learning".into(),
+            channel_revision: 1,
+            reverted: false,
+            setting: json!({}),
+            evolve_revision: 1,
+            runtime: None,
+            optimizer_model: None,
+            optimizer_reasoning_effort: None,
+            selection: decision.map(|_| json!({"decision": "keep", "reason": "No gain."})),
+            incumbent: Some(eval(0.5)),
+            candidates: vec![
+                candidate(1, "evaluated", None, Some(eval(0.6))),
+                candidate(
+                    2,
+                    "screened_out",
+                    Some(json!({"verdict": "skip", "reason": "Hard-codes a case."})),
+                    None,
+                ),
+            ],
+        };
+        // A guardrail's verdict stands without a decision: this candidate scored below the floor.
+        let mut failed_below_floor = round(7, "failed", None, "selector-unavailable");
+        failed_below_floor.candidates = vec![
+            candidate(1, "evaluated", None, Some(eval(0.6))),
+            candidate(2, "evaluated", None, Some(eval(0.2))),
+        ];
+        let signals = compute_signals(
+            &[failed_below_floor],
+            &[],
+            1,
+            0.5,
+            0.5,
+            &report_from(&[("a", &[1.0; 5])]),
+            Some(3000.0),
+        );
+        let listed: Vec<(i64, &Value)> = signals
+            .rejected_directions
+            .iter()
+            .map(|d| (d["sample"].as_i64().unwrap(), &d["reason"]))
+            .collect();
+        assert_eq!(listed, [(2, &json!("below-noise-floor"))]);
+        // Rounds 1 to 4 ended before anyone judged their evaluated candidate.
+        let history = vec![
+            round(1, "failed", None, "selector-unavailable"),
+            round(2, "failed", None, "no-matching-executor"),
+            round(3, "failed", None, "optimizer-context-too-large"),
+            round(4, "stopped", None, "stopped"),
+            round(5, "completed", Some("kept"), "selector-kept"),
+            // The selector decided, then held-out scoring failed.
+            round(6, "failed", Some("kept"), "selector-kept"),
+        ];
+        let report = report_from(&[("a", &[1.0; 5])]);
+        let signals = compute_signals(&history, &[], 1, 0.5, 0.5, &report, Some(3000.0));
+        let listed: Vec<(i64, i64, &Value)> = signals
+            .rejected_directions
+            .iter()
+            .map(|d| {
+                (
+                    d["round"].as_i64().unwrap(),
+                    d["sample"].as_i64().unwrap(),
+                    &d["reason"],
+                )
+            })
+            .collect();
+        let screened = json!("Hard-codes a case.");
+        let kept = json!("No gain.");
+        // The screener's verdict on a sample stands whatever became of its round.
+        assert_eq!(
+            listed,
+            [
+                (1, 2, &screened),
+                (2, 2, &screened),
+                (3, 2, &screened),
+                (4, 2, &screened),
+                (5, 1, &kept),
+                (5, 2, &screened),
+                (6, 1, &kept),
+                (6, 2, &screened),
+            ]
+        );
     }
 
     #[test]

@@ -99,6 +99,8 @@ class SDKTest(unittest.TestCase):
     def setUp(self):
         self.service.reset()
         self.client = AcclimateClient(self.server.url, "secret", "principal")
+        # Retried writes back off between attempts. No test here waits for real.
+        self.retry_sleep = self.enterContext(patch("acclimate._http._sleep"))
 
     def test_prepare_scopes_delivery_and_cleanup_to_the_real_job(self):
         self.client.connection_id = "a7100000-0000-4000-8000-000000000001"
@@ -171,6 +173,7 @@ class SDKTest(unittest.TestCase):
         self.client.create_bundle("p", {"name": "café"}, "key")
         self.assertEqual(len(self.service.calls), 2)
         self.assertEqual(*self.service.calls)
+        self.retry_sleep.assert_called_once()
 
     def test_fixture_cache_policy_and_files(self):
         self.assertEqual(

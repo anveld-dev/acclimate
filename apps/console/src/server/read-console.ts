@@ -41,6 +41,7 @@ export const runReleaseOperation = createServerFn({ method: 'POST' })
     const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { exactOperation } = await import('./exact-operation');
     const { ApiError } = await import('@anveld/acclimate-sdk');
+    const { reportFailure } = await import('./failure-log');
     try {
       const env = bundleEnvironment(await requestEnvironment(), data.scope);
       if (env.CONSOLE_ALLOW_EDITS !== 'true')
@@ -94,6 +95,7 @@ export const runReleaseOperation = createServerFn({ method: 'POST' })
           revisionChanged: true as const,
           uncertain: false,
         };
+      reportFailure(error, 'release.restore');
       return {
         ok: false as const,
         closed: false as const,
@@ -109,6 +111,7 @@ export const reconcileReleaseOperation = createServerFn({ method: 'POST' })
     setResponseHeader('Cache-Control', 'private, no-store');
     const { requestEnvironment, bundleEnvironment } = await import('./selection');
     const { lookupOperation, closeOperation } = await import('./exact-operation');
+    const { reportFailure } = await import('./failure-log');
     try {
       const env = bundleEnvironment(await requestEnvironment(), data.scope);
       const operationPath = releaseOperationPath(data.scope);
@@ -118,7 +121,8 @@ export const reconcileReleaseOperation = createServerFn({ method: 'POST' })
         key: data.key,
       });
       return { ok: true as const, operation };
-    } catch {
+    } catch (error) {
+      reportFailure(error, data.close ? 'release.close' : 'release.reconcile');
       return {
         ok: false as const,
         message: 'Recovery outcome unknown. Keep the operation pending.',

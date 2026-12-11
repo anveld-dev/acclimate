@@ -21,7 +21,9 @@ export function validateReturnDestination(value: string | null | undefined): str
       /^\/auth(?:\/|$)/i.test(path.pathname)
     )
       return null;
-    return `${url.pathname}${url.search}${url.hash}`;
+    // Percent-encoding can lengthen the input. The result must fit the sealed sign-in cookie.
+    const destination = `${url.pathname}${url.search}${url.hash}`;
+    return destination.length > 2048 ? null : destination;
   } catch {
     return null;
   }

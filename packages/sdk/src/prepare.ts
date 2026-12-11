@@ -205,10 +205,11 @@ export async function prepareDelivery(
 ): Promise<PreparedDelivery> {
   const { destination } = options;
   const { verified, receipts } = await resolveVerifiedSelection(client, options);
+  // Canonical either way, so `directory` and each file's `absolutePath` name the same place.
   const directory =
     destination === undefined
       ? await mkdtemp(join(await realpath(tmpdir()), 'acclimate-job-'))
-      : resolve(destination);
+      : await ensurePrivateDirectory(destination, 'unsafe_destination');
   async function removeOwnedDirectory() {
     if (destination !== undefined) return;
     try {

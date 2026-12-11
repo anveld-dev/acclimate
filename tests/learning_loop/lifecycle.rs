@@ -176,13 +176,7 @@ async fn retry_idles_then_task_change_wakes_after_rolling_cap() {
             .len(),
         2
     );
-    sqlx::query("UPDATE learning_tasks SET retired_revision=2 WHERE task_id IN ('extra-3','extra-4','extra-5','extra-6','extra-7')").execute(&f.state.db).await.unwrap();
-    sqlx::query(r#"INSERT INTO learning_tasks(project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,added_revision)
-        SELECT project_id,bundle_id,task_id,"group",input,grader,source,confirmed_by,admission,2 FROM learning_tasks WHERE retired_revision=2"#).execute(&f.state.db).await.unwrap();
-    sqlx::query("UPDATE learning_loops SET task_revision=2")
-        .execute(&f.state.db)
-        .await
-        .unwrap();
+    support::revise_evolve_tasks(&f, "'extra-3','extra-4','extra-5','extra-6','extra-7'").await;
     f.wait_for("", "reader", |r| r["waiting"] == "daily-cap")
         .await;
     sqlx::query("UPDATE learning_rounds SET created_at=now()-interval '25 hours' WHERE bundle_id=$1 AND number=1").bind(f.bundle).execute(&f.state.db).await.unwrap();

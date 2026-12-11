@@ -1,6 +1,7 @@
 mod durable;
 pub(crate) use durable::{DurableCommand, audit_mutation, write_audit};
 
+use crate::extract::{Path, Query};
 use crate::{
     ApiErr, ApiResult, AppState,
     auth::{Actor, RequestAuth},
@@ -9,7 +10,7 @@ use crate::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -287,7 +288,7 @@ pub(crate) async fn finish_mutation(
     status: StatusCode,
     value: impl Serialize,
 ) -> ApiResult<Response> {
-    let bytes = serde_json::to_vec(&value).map_err(db)?;
+    let bytes = serde_json::to_vec(&value).map_err(crate::internal)?;
     if c.retained {
         store_receipt(
             &mut c.tx,
@@ -447,7 +448,7 @@ async fn outcome(
         .await?;
     }
     let value = if let Some(row) = committed {
-        json!({"status":"committed","operationId":id,"path":actual_path,"requestFingerprint":format!("sha256:{}",hex::encode(row.get::<Vec<u8>,_>("fingerprint"))),"result":serde_json::from_slice::<Value>(&row.get::<Vec<u8>,_>("response_body")).map_err(db)?})
+        json!({"status":"committed","operationId":id,"path":actual_path,"requestFingerprint":format!("sha256:{}",hex::encode(row.get::<Vec<u8>,_>("fingerprint"))),"result":serde_json::from_slice::<Value>(&row.get::<Vec<u8>,_>("response_body")).map_err(crate::internal)?})
     } else if closing || row.is_some() {
         if closing {
             sqlx::query("INSERT INTO operation_records(principal_id,project_id,namespace,key,path,status) VALUES($1,$2,$3,$4,$5,'closed') ON CONFLICT DO NOTHING").bind(&actor.principal).bind(&p).bind(namespace(path)).bind(&id).bind(path).execute(&mut *tx).await.map_err(db)?;

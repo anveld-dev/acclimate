@@ -242,7 +242,7 @@ pub(super) async fn get(
     State(s): State<AppState>,
     Path((project, bundle)): Path<(String, String)>,
     headers: auth::RequestAuth,
-    query: Result<Query<MemoryQuery>, axum::extract::rejection::QueryRejection>,
+    query: Result<Query<MemoryQuery>, crate::ApiErr>,
 ) -> Reply {
     let Query(query) = query.map_err(|_| invalid("Invalid memory revision"))?;
     if query.revision.is_some_and(|revision| revision < 0) {

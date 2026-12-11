@@ -15,6 +15,7 @@ import {
   type BundleScope,
   type Environment,
 } from './selection';
+import { reportFailure } from './failure-log';
 
 const COMPATIBILITY_TARGETS = new Set<string>(['generic', 'codex', 'claude', 'pi', 'cursor']);
 const SETUP_BODY_KEYS = new Set([
@@ -53,8 +54,11 @@ export function setupClient(env: Environment, fetcher: typeof fetch = fetch) {
   requireSession(env);
   return consoleClient(env, fetcher);
 }
-export function setupError(error: unknown) {
+export function setupError(error: unknown, context = 'setup') {
   if (error instanceof SessionRequiredError) return error.message;
+  // A rejected or conflicting request is an answer for the person, not a fault.
+  if (!(error instanceof ApiError && [400, 409, 413, 422].includes(error.status)))
+    reportFailure(error, context);
   if (error instanceof ApiError && [401, 403].includes(error.status))
     return 'Access denied. Sign in or ask your workspace administrator for access.';
   return 'Could not confirm the service response. Current state is unknown. Refresh to retry; check Releases before repeating a creation.';
@@ -109,7 +113,7 @@ export async function listSetup(
       requiresSignIn:
         error instanceof SessionRequiredError ||
         (error instanceof ApiError && error.status === 401),
-      message: setupError(error),
+      message: setupError(error, 'setup.list'),
     };
   }
 }
@@ -237,7 +241,8 @@ export function setupFailure(error: unknown) {
   return {
     ok: false as const,
     closed: false as const,
-    message: error instanceof SetupValidationError ? error.message : setupError(error),
+    message:
+      error instanceof SetupValidationError ? error.message : setupError(error, 'setup.create'),
     uncertain: !definitive,
   };
 }

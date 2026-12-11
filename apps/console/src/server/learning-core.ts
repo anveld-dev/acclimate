@@ -3,6 +3,7 @@ import { readVersion } from './release-history';
 import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import type { Environment } from './selection';
+import { reportFailure } from './failure-log';
 import {
   type ActiveEvaluation,
   type LearningScope,
@@ -10,6 +11,7 @@ import {
 } from '../lib/learning';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+class InvalidScope extends Error {}
 function validateScope({ workspaceId, bundleId }: LearningScope) {
   if (
     typeof workspaceId !== 'string' ||
@@ -18,7 +20,7 @@ function validateScope({ workspaceId, bundleId }: LearningScope) {
     typeof bundleId !== 'string' ||
     !uuid.test(bundleId)
   )
-    throw new Error('Invalid learning scope');
+    throw new InvalidScope('Invalid learning scope');
 }
 
 async function inspect(api: AcclimateClient, { workspaceId, bundleId }: LearningScope) {
@@ -32,6 +34,12 @@ async function inspect(api: AcclimateClient, { workspaceId, bundleId }: Learning
 }
 
 function failure(error: unknown) {
+  // A rejected request or a malformed address is an answer for the person, not a fault.
+  if (
+    !(error instanceof InvalidScope) &&
+    !(error instanceof ApiError && [400, 409].includes(error.status))
+  )
+    reportFailure(error, 'learning.state');
   return {
     ok: false as const,
     message:
@@ -93,7 +101,10 @@ async function readRoundDetail(
               improvementMemory.problems.map(({ id, rootCause }) => [id, rootCause]),
             ),
           )
-          .catch(() => null)
+          .catch((error) => {
+            reportFailure(error, 'learning.round-memory');
+            return null;
+          })
       : null;
     const parentFiles = parent?.ok
       ? parent.payload.files
@@ -128,7 +139,8 @@ async function readRoundDetail(
       parentFiles,
       problems: problems as Record<string, string> | null,
     };
-  } catch {
+  } catch (error) {
+    reportFailure(error, 'learning.round');
     return { ok: false as const, message: 'Could not load this learning round.' };
   }
 }
@@ -149,6 +161,7 @@ async function readMemory(
   } catch (error) {
     if (error instanceof ApiError && error.status === 404)
       return { ok: false as const, message: 'This memory revision is unavailable.' };
+    reportFailure(error, 'learning.memory');
     return { ok: false as const, message: 'Could not load improvement memory.' };
   }
 }
@@ -239,10 +252,16 @@ export async function readLearningState(
                   : [];
               }),
             )
-            .catch(() => null)
+            .catch((error) => {
+              reportFailure(error, 'learning.history');
+              return null;
+            })
         : [];
     const blocked = loop
-      ? await api.listBlockedLearningVersions(workspaceId, bundleId).catch(() => null)
+      ? await api.listBlockedLearningVersions(workspaceId, bundleId).catch((error) => {
+          reportFailure(error, 'learning.blocked');
+          return null;
+        })
       : [];
     const openEvaluation = active?.evaluations.find(
       ({ status }) => status === 'queued' || status === 'running',

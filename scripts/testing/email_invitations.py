@@ -23,6 +23,7 @@ def qualify(pg_bin):
         directory = Path(directory)
         try:
             mail = MailpitFixture(directory)
+            h.log_dirs.append(directory)
             h.env.update(ACCLIMATE_SMTP_HOST='127.0.0.1', ACCLIMATE_SMTP_PORT=str(mail.smtp_port), ACCLIMATE_SMTP_TLS='none', ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>', ACCLIMATE_CONSOLE_ORIGIN='https://console.fixture.invalid')
             h.start()
             sessions = {}

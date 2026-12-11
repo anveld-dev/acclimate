@@ -16,12 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from sandbox import build_test_image, docker, requires_docker
+from sandbox import build_test_image, docker, requires_docker, unavailable
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/productization"))
 from qualify import Harness, port
-from executor.tests.worker import start_worker
+from executor.tests.worker import save_logs, start_worker
 
 
 def encryption_key_for(harness):
@@ -42,15 +42,24 @@ class CentralLearning(unittest.TestCase):
             (bin_dir / name).is_file()
             for name in ("initdb", "pg_ctl", "psql", "pg_dump")
         ):
-            raise unittest.SkipTest("PostgreSQL server tools unavailable (set PG_BIN)")
+            unavailable("PostgreSQL server tools unavailable (set PG_BIN)")
         cls.h = Harness(bin_dir)
         cls.addClassCleanup(cls.h.close)
         try:
+            cls.start_fixture()
+        except unittest.SkipTest:
+            raise
+        except BaseException:
+            # The class cleanup runs after this error is reported; keep the fixture logs then.
+            cls.h.failed = True
+            raise
+
+    @classmethod
+    def start_fixture(cls):
+        try:
             cls.h.start_database()
         except subprocess.CalledProcessError as error:
-            raise unittest.SkipTest(
-                "Private PostgreSQL cluster unavailable: " + error.stderr
-            ) from error
+            unavailable("Private PostgreSQL cluster unavailable: " + str(error))
         service = ROOT / "target/debug/acclimate-service"
         skip_build = os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") == "1" or (
             "--skip-build" in sys.argv and service.is_file()
@@ -71,6 +80,14 @@ class CentralLearning(unittest.TestCase):
             env_var="ACCLIMATE_TEST_EXECUTOR_IMAGE",
         )
         cls.database = cls.h.env["DATABASE_URL"]
+
+    def run(self, result=None):
+        # The class fixture closes after the last test, so record a failure for its logs here.
+        before = len(result.failures) + len(result.errors) if result is not None else 0
+        outcome = super().run(result)
+        if result is not None and len(result.failures) + len(result.errors) > before:
+            self.h.failed = True
+        return outcome
 
     def exercise(self, failure):
         h = self.h
@@ -274,7 +291,11 @@ class CentralLearning(unittest.TestCase):
                 "volume=" + volume,
             ).splitlines()
 
+        h.add_secrets(token, key)
+
         def cleanup():
+            for worker in workers:
+                save_logs(worker, h.dir)
             for container in workers + containers():
                 subprocess.run(["docker", "rm", "-f", container], capture_output=True)
 
@@ -523,6 +544,13 @@ class CentralLearning(unittest.TestCase):
     def test_service_runs_two_rounds(self):
         h = Harness(os.environ["PG_BIN"] if os.environ.get("PG_BIN") else Path(shutil.which("initdb")).parent)
         self.addCleanup(h.close)
+        try:
+            self.service_runs_two_rounds(h)
+        except BaseException:
+            h.failed = True
+            raise
+
+    def service_runs_two_rounds(self, h):
         h.start_database()
         provider_key = secrets.token_hex(24)
         probe_gate = threading.Event()
@@ -626,7 +654,8 @@ class CentralLearning(unittest.TestCase):
             )
             with urlopen(req) as response:
                 self.assertEqual(response.status, 200)
-        start_worker(self.addCleanup, self.runner, self.image, token, internal)
+        h.add_secrets(token, provider_key)
+        start_worker(self.addCleanup, self.runner, self.image, token, internal, log_dir=h.dir)
         deadline = time.monotonic() + 1200
         while True:
             state = h.call("GET", base)

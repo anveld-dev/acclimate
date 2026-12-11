@@ -44,7 +44,7 @@ pub(super) async fn upload(
     }
     // Release the authorization transaction while the client streams its body.
     tx.commit().await.map_err(db)?;
-    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(db)?);
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(crate::internal)?);
     let mut stream = body.into_data_stream();
     let mut size = 0usize;
     let mut digest = Sha256::new();
@@ -59,9 +59,9 @@ pub(super) async fn upload(
             ));
         }
         digest.update(&chunk);
-        file.write_all(&chunk).await.map_err(db)?;
+        file.write_all(&chunk).await.map_err(crate::internal)?;
     }
-    file.rewind().await.map_err(db)?;
+    file.rewind().await.map_err(crate::internal)?;
     let file = file.into_std().await;
     let material_format = if format == "text" {
         "conversations"

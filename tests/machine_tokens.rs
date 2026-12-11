@@ -49,10 +49,7 @@ async fn call(
         .unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 2_097_152).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, common::response_json(status, &bytes))
 }
 
 struct Fixture {

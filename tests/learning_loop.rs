@@ -204,13 +204,10 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let status = reply.status().as_u16();
+        let reply_status = reply.status();
+        let status = reply_status.as_u16();
         let bytes = to_bytes(reply.into_body(), 2_097_152).await.unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
-        )
+        (status, common::response_json(reply_status, &bytes))
     }
 
     async fn ok(
@@ -304,17 +301,23 @@ impl Fixture {
     }
 
     async fn wait_for(&self, suffix: &str, caller: &str, ready: impl Fn(&Value) -> bool) -> Value {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let mut last = Value::Null;
+        let waited = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let value = self.ok("GET", suffix, caller, None, Value::Null).await;
-                if ready(&value) {
-                    return value;
+                last = self.ok("GET", suffix, caller, None, Value::Null).await;
+                if ready(&last) {
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {suffix}"))
+        .await;
+        // The last document says which state the awaited one never replaced.
+        assert!(
+            waited.is_ok(),
+            "timed out waiting for GET {suffix:?}; last saw {last}"
+        );
+        last
     }
 
     async fn item(&self, split: &str, number: i32) -> Value {

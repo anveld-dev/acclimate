@@ -133,8 +133,14 @@ class ConsoleProcess:
                 start_new_session=True,
             )
             wait_url(self.ready_url, timeout=self.timeout, ca=self.ca, process=self.process)
-        except BaseException:
+        except BaseException as error:
             self.close()
+            if isinstance(error, RuntimeError) and self.log_path is not None:
+                # Readiness errors only say that the console stopped or stalled; its log says why.
+                from scripts.testing.diagnostics import env_secrets, log_tail
+                lines = log_tail(self.log_path, env_secrets(self.env))
+                if lines:
+                    raise RuntimeError(f'{error}. Last lines of the console log, redacted:\n{lines}') from error
             raise
         return self
 

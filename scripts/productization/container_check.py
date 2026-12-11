@@ -4,6 +4,10 @@ Never imported by application runtime. CI runs this file directly, and
 external.py --execute --gate container calls qualify(); source/manifest tests
 must not claim container execution evidence. It also runs the documented backup,
 restore, upgrade and rollback commands verbatim.
+
+A passing run prints none of the commands' output. A failing command's output and the
+containers' last log lines are printed with the fixture's credentials removed, and the
+redacted container logs are kept in ACCLIMATE_TEST_ARTIFACTS when that names a directory.
 """
 import json
 import os
@@ -19,6 +23,7 @@ from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_ope
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
+from testing.diagnostics import command_output, env_secrets, keep, redact, tail
 from testing.identity import IdentityFixture
 from testing.production import service_env
 
@@ -131,7 +136,7 @@ def qualify():
     from playwright.sync_api import sync_playwright
     project = 'acclimate-qual-' + secrets.token_hex(6)
     public_port = port()
-    token, login, transport, password = (secrets.token_hex(32) for _ in range(4))
+    token, login, transport, password, keycloak_password = (secrets.token_hex(32) for _ in range(5))
     with tempfile.TemporaryDirectory(prefix='acclimate-container-') as temporary:
         directory = Path(temporary)
         issuer = IdentityFixture(directory / 'identity', host='host.docker.internal', bind='0.0.0.0')
@@ -150,7 +155,7 @@ def qualify():
         private_write(directory / 'console.env', ''.join(k+'='+v+'\n' for k,v in console.items()))
         # The file names deploy/init.sh writes in the private directory.
         private_write(directory / 'postgres-password', password)
-        private_write(directory / 'keycloak-postgres-password', secrets.token_hex(32))
+        private_write(directory / 'keycloak-postgres-password', keycloak_password)
         private_write(directory / 'keycloak.env', '')
         private_write(directory / 'empty.env', '')
         # Fixture-only TLS certificate. Production Caddyfile always uses real public TLS.
@@ -177,10 +182,19 @@ https://127.0.0.1 {
                            CONSOLE_HOST='localhost', API_HOST='127.0.0.1', KEYCLOAK_HOST='auth.fixture.invalid',
                            ACME_EMAIL='fixture@example.invalid')
         base_command = ['docker', 'compose', '--env-file', str(directory/'empty.env'), '-p', project]
+        known = {token, login, transport, password, keycloak_password, issuer.client_secret,
+                 *env_secrets(service), *env_secrets(console)}
+        def captured(command, **options):
+            # Output may contain secrets, so a passing run prints none of it. A failing command's
+            # output is the diagnosis: print its last lines with this fixture's credentials removed.
+            try:
+                return subprocess.run(command, check=True, capture_output=True, **options)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                print(command_output(error, known) or 'The failed command wrote no output.',
+                      file=sys.stderr, flush=True)
+                raise
         def execute(command, timeout=900):
-            # Output may contain secrets; it is never retained in gate evidence or logs.
-            return subprocess.run(command, env=environment, cwd=ROOT, check=True,
-                                  capture_output=True, timeout=timeout)
+            return captured(command, env=environment, cwd=ROOT, timeout=timeout)
         command = base_command + ['-f', str(directory/'compose.json')]
         def compose(*args): return execute(command + list(args))
         # The documented commands run as written, with Compose pointed at this project.
@@ -193,8 +207,17 @@ https://127.0.0.1 {
             text = DOCUMENTED[name][1]
             for placeholder, value in placeholders.items():
                 text = text.replace('<' + placeholder + '>', value)
-            return subprocess.run(['sh', '-ec', text], env=shell_environment, cwd=home, check=True,
-                                  capture_output=True, timeout=900)
+            return captured(['sh', '-ec', text], env=shell_environment, cwd=home, timeout=900)
+        def stack_logs():
+            # Why a container was unhealthy or refused a request is in the containers' own output.
+            try:
+                logs = subprocess.run(command + ['logs', '--no-color', '--timestamps', '--tail', '400'],
+                                      env=environment, cwd=ROOT, capture_output=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                return
+            text = (logs.stdout + logs.stderr).decode('utf-8', 'replace')
+            print('Last container log lines, redacted:\n' + tail(redact(text, known), 80), file=sys.stderr, flush=True)
+            keep(known, texts={'compose.log': text})
         def sql(database, query):
             user = 'acclimate' if database.startswith('acclimate') else 'keycloak'
             service = 'postgres' if user == 'acclimate' else 'keycloak-db'
@@ -318,7 +341,12 @@ https://127.0.0.1 {
             require(json.loads(reset)=={'removedProviders':0}, 'Provider key reset did not report its count')
         finally:
             try:
-                if started: compose('down','--volumes','--remove-orphans','--rmi','local')
+                if started:
+                    # Keeping the logs must not stop the stack from being removed.
+                    try:
+                        if sys.exc_info()[0] is not None: stack_logs()
+                    finally:
+                        compose('down','--volumes','--remove-orphans','--rmi','local')
             finally: issuer.close()
     return ['built Rust and standalone Node deployment images', 'canonical complete stack with private backends',
             'fixture TLS proxy and real OIDC client discovery/code/JWKS login/logout',
@@ -329,6 +357,6 @@ https://127.0.0.1 {
 
 
 if __name__ == '__main__':
-    # Failures name the step and the command, never the captured output, which may hold secrets.
+    # A failure prints the failed command's output and the container logs with credentials removed.
     for passed in qualify():
         print('passed:', passed)

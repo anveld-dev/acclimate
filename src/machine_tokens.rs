@@ -3,11 +3,12 @@
 //! Workspace administrators issue, list, rotate and revoke these through the API
 //! without restarting the service. Only a SHA-256 digest of each secret is stored,
 //! and the secret is returned once. Static `ACCLIMATE_AUTH` grants keep working.
+use crate::extract::Path;
 use crate::{ApiResult, AppState, auth, db, err};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},

@@ -2,6 +2,8 @@
 
 Both runners create a private PostgreSQL cluster with test-owned credentials on an ephemeral port, run the real Rust binary on another ephemeral port, and stop/delete both on exit. They never load dotenv files or use an existing `DATABASE_URL`. No provider is configured and no model call is made.
 
+After a failed run, set `ACCLIMATE_TEST_ARTIFACTS=/a/directory` to keep redacted copies of the fixture logs. See [After a failure](../testing/README.md#after-a-failure).
+
 ```sh
 python3 scripts/productization/qualify.py --pg-bin /path/to/postgresql/bin
 npm run build --workspace @acclimate/console

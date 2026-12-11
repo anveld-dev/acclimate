@@ -114,7 +114,7 @@ pub(crate) async fn create_bundle(
             "Invalid name",
         ));
     }
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{project}/bundles");
     let mut command =
         match crate::commands::begin_mutation(&s, &a, &project, &route, &h, &body).await? {
@@ -166,7 +166,7 @@ pub(crate) async fn create_version(
     validate_payload(&req.payload)
         .map_err(|e| crate::err(StatusCode::BAD_REQUEST, "invalid_content", e))?;
     let payload = crate::encode_payload(&req.payload)?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{project}/bundles/{bundle}/versions");
     let mut command =
         match crate::commands::begin_mutation(&s, &a, &project, &route, &h, &body).await? {
@@ -271,7 +271,7 @@ pub(crate) async fn create_setup(
     let a = crate::auth::actor(&h, &s, &p, "write")?;
     crate::auth::actor(&h, &s, &p, "promote")?;
     let req: Setup = serde_json::from_slice(&body).map_err(|_| invalid())?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{p}/bundle-setups");
     let mut cmd = match crate::commands::begin_mutation(&s, &a, &p, &route, &h, &body).await? {
         crate::commands::MutationStart::Execute(command) => command,

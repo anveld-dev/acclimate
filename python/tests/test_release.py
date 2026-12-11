@@ -5,10 +5,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
-try:
-    from _fake_service import canonical_payload_bytes, payload_sha256, serve_fake_http
-except ImportError:
-    from tests._fake_service import canonical_payload_bytes, payload_sha256, serve_fake_http
+from _fake_service import canonical_payload_bytes, payload_sha256, serve_fake_http
 from acclimate import Acclimate, ApiError, UsageError
 from acclimate._jobs import payload_digest
 

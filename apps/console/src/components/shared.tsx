@@ -1,11 +1,8 @@
 import { ReceiptTime } from './receipt-time';
-import { Disclosure, DisclosureTrigger, DisclosureContent } from './ui/disclosure';
-import { Link } from '@tanstack/react-router';
 import { Fragment, type ReactNode } from 'react';
-import { AlertCircle, Bookmark, Code2, FileText, Info } from 'lucide-react';
+import { AlertCircle, Bookmark, Code2, FileText } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import type { BundleFile, FileKind } from '@anveld/acclimate-sdk';
 import type { ConsoleState } from '../server/channel';
 import { WorkspaceMenuButton } from './workspace-chrome';
@@ -29,51 +26,18 @@ export function PageTitle({
     />
   );
 }
-export function ConnectionNotice({ state }: { state: Exclude<ConsoleState, { status: 'ready' }> }) {
-  if (state.status === 'error')
-    return (
-      <Alert variant="destructive" role="alert" className="connection-notice">
-        <AlertCircle aria-hidden="true" />
-        <AlertTitle>Could not connect</AlertTitle>
-        <AlertDescription className="text-sm">
-          <p>{state.message} The connection will retry automatically.</p>
-          <p>
-            {state.lastSuccessfulRead
-              ? <>Last read at <ReceiptTime value={state.lastSuccessfulRead} />. Content is hidden until a verified refresh succeeds.</>
-              : 'No successful read yet. Current state is unknown.'}
-          </p>
-        </AlertDescription>
-      </Alert>
-    );
+export function ConnectionNotice({ state }: { state: Extract<ConsoleState, { status: 'error' }> }) {
   return (
-    <Alert className="connection-notice" role="status">
-      <Info aria-hidden="true" />
-      <AlertTitle>Connect a workspace</AlertTitle>
-      <AlertDescription className="space-y-3 text-sm">
-        <p>No content selected yet. Select a workspace and bundle to view its content.</p>
+    <Alert variant="destructive" role="alert" className="connection-notice">
+      <AlertCircle aria-hidden="true" />
+      <AlertTitle>Could not connect</AlertTitle>
+      <AlertDescription className="text-sm">
+        <p>{state.message} The connection will retry automatically.</p>
         <p>
-          Sign in to view your workspaces. Ask a workspace administrator for access if your
-          workspace is missing.
+          {state.lastSuccessfulRead
+            ? <>Last read at <ReceiptTime value={state.lastSuccessfulRead} />. Content is hidden until a verified refresh succeeds.</>
+            : 'No successful read yet. Current state is unknown.'}
         </p>
-        <Button asChild variant="outline" size="sm">
-          <Link to="/">Open workspace setup</Link>
-        </Button>
-        {state.missing.length > 0 && (
-          <Disclosure className="text-xs">
-            <DisclosureTrigger className="cursor-pointer py-1">
-              Connection requirements
-            </DisclosureTrigger>
-            <DisclosureContent>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {state.missing.map((key) => (
-                  <code key={key} className="id-text">
-                    {key}
-                  </code>
-                ))}
-              </div>
-            </DisclosureContent>
-          </Disclosure>
-        )}
       </AlertDescription>
     </Alert>
   );

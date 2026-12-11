@@ -76,12 +76,12 @@ def shoot_box(page: Page, path: Path, top, bottom) -> None:
     page.screenshot(path=str(path), clip=clip, full_page=True)
 
 
-def model_provider(page, base, ids, path):
+def model_provider(page, base, _ids, path):
     open_page(page, f"{base}/w/{WORKSPACE}/settings/model-provider")
     shoot_box(page, path, panel(page, "Connection"), panel(page, "Model checks"))
 
 
-def issue_token(page, base, ids, path):
+def issue_token(page, base, _ids, path):
     open_page(page, f"{base}/w/{WORKSPACE}/settings/tokens")
     page.get_by_role("button", name="Issue token").click()
     dialog = page.get_by_role("dialog")

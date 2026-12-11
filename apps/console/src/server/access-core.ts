@@ -43,7 +43,6 @@ export type AccessCommand =
       confirmedIdentity: AccessIdentity;
     }
   | { kind: 'createProject'; id: string; name: string }
-  | { kind: 'userLookup'; workspaceId: string; userId: string }
   | {
       kind: 'setMembership';
       workspaceId: string;
@@ -61,13 +60,7 @@ export type WorkspaceAdoption = {
   currentRole: string | null;
 };
 export type AccessResult =
-  | {
-      ok: true;
-      kind: AccessCommand['kind'];
-      project?: AccessProject;
-      user?: VerifiedUser;
-      adoption?: WorkspaceAdoption;
-    }
+  | { ok: true; project?: AccessProject; adoption?: WorkspaceAdoption }
   | { ok: false; message: string };
 class Denied extends Error {}
 class SessionExpired extends Denied {}
@@ -227,13 +220,7 @@ export async function accessCommand(
   if (!env.CONSOLE_SESSION_TOKEN) return failure(new Denied());
   if (
     !input ||
-    ![
-      'adoptWorkspace',
-      'createProject',
-      'userLookup',
-      'setMembership',
-      'removeMembership',
-    ].includes(input.kind)
+    !['adoptWorkspace', 'createProject', 'setMembership', 'removeMembership'].includes(input.kind)
   )
     return { ok: false, message: 'Invalid access action.' };
   try {
@@ -277,7 +264,7 @@ export async function accessCommand(
         typeof adoption.createdAt !== 'string'
       )
         throw new Error('Invalid adoption response');
-      return { ok: true, kind: input.kind, adoption };
+      return { ok: true, adoption };
     }
     if (input.kind === 'createProject') {
       if (
@@ -288,14 +275,13 @@ export async function accessCommand(
       )
         return { ok: false, message: 'Enter a valid workspace ID and name.' };
       const p = await request('/v1/workspaces', 'POST', { id: input.id, name: input.name.trim() });
-      return { ok: true, kind: input.kind, project: { id: p.id, name: p.name, role: p.role } };
+      return { ok: true, project: { id: p.id, name: p.name, role: p.role } };
     }
     if (!isWorkspaceId(input.workspaceId) || !isUuid(input.userId))
       return { ok: false, message: 'Enter a workspace and verified user ID.' };
     const path = `/v1/workspaces/${encodeURIComponent(input.workspaceId)}`;
     const value = await request(`${path}/users/${encodeURIComponent(input.userId)}`);
-    const user: VerifiedUser = safeMember(value);
-    if (input.kind === 'userLookup') return { ok: true, kind: input.kind, user };
+    const user = safeMember(value);
     if (
       !input.confirmedIdentity ||
       input.confirmedIdentity.issuer !== user.issuer ||
@@ -312,7 +298,7 @@ export async function accessCommand(
       input.kind === 'setMembership' ? 'PUT' : 'DELETE',
       input.kind === 'setMembership' ? { role: input.role } : undefined,
     );
-    return { ok: true, kind: input.kind, user };
+    return { ok: true };
   } catch (error) {
     return failure(error, `access.${input.kind}`);
   }

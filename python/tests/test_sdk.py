@@ -9,10 +9,7 @@ import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
-try:
-    from _fake_service import FakeHttpServer, path_only
-except ImportError:
-    from tests._fake_service import FakeHttpServer, path_only
+from _fake_service import FakeHttpServer, path_only
 from acclimate import (
     AcclimateClient,
     ApiError,

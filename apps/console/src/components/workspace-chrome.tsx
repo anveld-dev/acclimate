@@ -36,7 +36,7 @@ export function WorkspaceMenuButton({ inShell = false }: { inShell?: boolean }) 
           aria-label="Open navigation"
         >
           <Menu aria-hidden="true" />
-          <span className="workspace-menu-label">Navigation</span>
+          <span>Navigation</span>
         </Button>
       </SheetTrigger>
     </div>

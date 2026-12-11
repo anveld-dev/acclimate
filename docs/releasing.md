@@ -32,4 +32,6 @@ Nothing publishes without approval. Each job runs in a GitHub environment, `npm`
 2. On PyPI, add a trusted publisher for the `acclimate-sdk` project: owner `anveld-dev`, repository `acclimate`, workflow `release.yaml`, environment `pypi`. For a project that doesn't exist yet, add it as a pending publisher. PyPI then needs no stored token.
 3. On npm, the first publication from CI of each `@anveld` package needs a granular write token authorized for the scope. The token needs bypass 2FA for direct publication. Store it as the `NPM_TOKEN` secret of the `npm` environment for the bootstrap run. After the first release, add a trusted publisher to each package (repository `anveld-dev/acclimate`, workflow `release.yaml`, environment `npm`) with direct publishing allowed. Delete the secret and revoke the bootstrap token.
 
+The tag ruleset that limits who can create a `v*.*.*` tag, and the other repository settings these workflows rely on, are listed in [GitHub Actions pull request security](architecture/ci-pull-request-security.md#configure-acclimate-on-github).
+
 npm provenance requires each published `package.json` to declare a `repository.url` that matches this repository.

@@ -1,7 +1,7 @@
 import uuid
 from behave import given, when, then
 from playwright.sync_api import expect
-from scripts.bdd.interactions import submit_and_wait, create_workspace_action, assert_workspace_selected
+from scripts.bdd.interactions import submit_and_wait, create_workspace_action, assert_workspace_selected, lost_response
 
 @when('the member opens that content in the console')
 def open_member(context):
@@ -128,19 +128,9 @@ def lost_credential(context):
     w=context.world
     p=w.browser_fixture.page
     p.get_by_role('tab',name='Credentials',exact=True).click()
-    dropped=[]
-    def drop(route):
-        if route.request.method=='POST' and not dropped:
-            response=route.fetch()
-            assert response.ok
-            dropped.append(True)
-            route.abort('failed')
-        else: route.continue_()
-    p.route('**/*',drop)
-    p.get_by_role('button',name='Create read credential',exact=True).click()
-    expect(p.get_by_role('alert')).to_contain_text('Outcome unknown')
-    p.unroute('**/*',drop)
-    assert dropped
+    with lost_response(p):
+        p.get_by_role('button',name='Create read credential',exact=True).click()
+        expect(p.get_by_role('alert')).to_contain_text('Outcome unknown')
 
 @when('the administrator reloads and reconciles the original issuance')
 def reconcile_credential(context):
@@ -159,19 +149,9 @@ def replacement_blocked(context):
 def replace_credential(context):
     p=context.world.browser_fixture.page
     p.get_by_role('button',name='Confirm revoke original credential',exact=True).click()
-    dropped=[]
-    def drop(route):
-        if route.request.method=='POST' and not dropped:
-            response=route.fetch()
-            assert response.ok
-            dropped.append(True)
-            route.abort('failed')
-        else: route.continue_()
-    p.route('**/*',drop)
-    p.get_by_role('dialog').get_by_role('button',name='Revoke',exact=True).click()
-    expect(p.get_by_role('alert')).to_contain_text('Outcome unknown')
-    p.unroute('**/*',drop)
-    assert dropped
+    with lost_response(p):
+        p.get_by_role('dialog').get_by_role('button',name='Revoke',exact=True).click()
+        expect(p.get_by_role('alert')).to_contain_text('Outcome unknown')
     expect(p.get_by_role('button',name='Create replacement credential',exact=True)).to_have_count(0)
     p.get_by_role('dialog').get_by_role('button',name='Cancel',exact=True).click()
     p.reload(wait_until='networkidle')

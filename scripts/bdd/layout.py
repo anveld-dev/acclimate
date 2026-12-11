@@ -63,10 +63,6 @@ def assert_layout_metrics(metrics, *, coarse=False):
     return metrics
 
 
-def assert_layout(page, *, coarse=False):
-    return assert_layout_metrics(inspect_layout(page, coarse=coarse), coarse=coarse)
-
-
 def capture_layout(page, directory, name, *, coarse=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -81,22 +77,23 @@ def capture_layout(page, directory, name, *, coarse=False):
     return assert_layout_metrics(metrics, coarse=coarse)
 
 
-def tab_to(page, target, limit=160, *, reverse=False, tree=False):
+TAB_LIMIT=160
+
+
+def tab_to(page, target):
     """Use native Tab, then native tree keys for a roving treeitem target.
 
-    Pass tree=True for an initially unrendered descendant of a folded folder.
     Existing visible treeitem locators are recognized without selector parsing.
     """
     exists=target.count()>0
-    tree_target=tree or (exists and target.evaluate("el=>el.getAttribute('role')==='treeitem'"))
-    if tree_target:
-        return tree_tab_to(page,target,limit=limit,reverse=reverse)
+    if exists and target.evaluate("el=>el.getAttribute('role')==='treeitem'"):
+        return tree_tab_to(page,target)
     if exists and target.evaluate('el => el === document.activeElement'):
         assert_focus_visible(target)
         return
     trace=[]
-    for _ in range(limit):
-        page.keyboard.press('Shift+Tab' if reverse else 'Tab')
+    for _ in range(TAB_LIMIT):
+        page.keyboard.press('Tab')
         if target.evaluate('el => el === document.activeElement'):
             assert_focus_visible(target)
             return
@@ -105,19 +102,19 @@ def tab_to(page, target, limit=160, *, reverse=False, tree=False):
     raise AssertionError('Control was not reachable using Tab: '+str(target)+'; target='+str(target_state)+'; last focus='+str(trace[-12:]))
 
 
-def tree_tab_to(page,target,limit=160,*,reverse=False):
+def tree_tab_to(page,target):
     """Reach treeitems without mouse clicks or programmatic focus injection."""
     tree=page.get_by_role('tree',name='Files',exact=True)
     assert tree.count()==1,'Expected one real Files tree'
-    for _ in range(limit):
+    for _ in range(TAB_LIMIT):
         if tree.evaluate('el=>el.contains(document.activeElement)'):break
-        page.keyboard.press('Shift+Tab' if reverse else 'Tab')
+        page.keyboard.press('Tab')
     else:raise AssertionError('Files tree was not reachable through native Tab')
     if target.count() and target.evaluate('el=>el===document.activeElement'):
         assert_focus_visible(target);return
     page.keyboard.press('Home')
     last=None
-    for _ in range(limit):
+    for _ in range(TAB_LIMIT):
         if target.count() and target.evaluate('el=>el===document.activeElement'):
             assert_focus_visible(target);return
         active=tree.evaluate("el=>({inside:el.contains(document.activeElement),node:document.activeElement.getAttribute('data-tree-node-id'),expanded:document.activeElement.getAttribute('aria-expanded')})")

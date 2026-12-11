@@ -296,14 +296,6 @@ impl Grader {
             }
         }
     }
-
-    /// Returns the number of independent judge runs required for this grader.
-    pub const fn judge_runs(&self) -> usize {
-        match self {
-            Self::Criteria { .. } => CRITERIA_JUDGE_RUNS,
-            Self::Exact { .. } => 0,
-        }
-    }
 }
 
 /// Converted task card emitted by the executor during material conversion.

@@ -14,7 +14,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -23,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.testing.diagnostics import CommandFailed, env_secrets, keep, log_tail, strings
+from scripts.testing.production import machine_grants, service_env
+from scripts.testing.runtime import wait_url
 
 
 def port():
@@ -63,14 +64,13 @@ class Harness:
         self.base = f'http://127.0.0.1:{self.port}'
         self.project = 'product-gate'
         self.tokens = {p: secrets.token_hex(32) for p in ('operator', 'evaluator', 'other', 'outsider')}
-        from scripts.testing.production import service_env
         self.login_token, self.console_token = secrets.token_hex(32), secrets.token_hex(32)
         self.issuer = 'https://identity.example.invalid'
         self._identity = None
+        self.provider_encryption_key = None
         self.env = service_env(database_url=f'postgresql://qualification@127.0.0.1:{self.pg_port}/postgres',
-            bind=f'127.0.0.1:{self.port}', project=self.project, tokens={},
+            bind=f'127.0.0.1:{self.port}', project=self.project, tokens=self.tokens,
             login_token=self.login_token, console_token=self.console_token, issuer=self.issuer)
-        self.configure_grants()
         self.service = None
         self.log = open(self.dir / 'service.log', 'w+')
 
@@ -101,7 +101,7 @@ class Harness:
     def secrets(self):
         """Every credential this fixture generated or was given."""
         known = set(self._secrets) | set(strings(self.tokens)) | env_secrets(self.env)
-        known.update(strings(self.login_token, self.console_token, getattr(self, 'provider_encryption_key', None)))
+        known.update(strings(self.login_token, self.console_token, self.provider_encryption_key))
         if self._identity is not None:
             known.add(self._identity.client_secret)
         return known
@@ -115,17 +115,13 @@ class Harness:
         return keep(self.secrets(), logs, self.notes)
 
     def configure_grants(self, outsider_prefix='other-'):
-        self.env['ACCLIMATE_AUTH'] = json.dumps([
-            dict(
-                token=token,
-                principalId=principal,
-                workspaceId=outsider_prefix + self.project if principal == 'outsider' else self.project,
-                rights=['read'] if principal in ('viewer', 'outsider') else
-                ['read', 'write'] if principal in ('evaluator', 'other') else
-                ['read', 'write', 'promote'],
-            )
-            for principal, token in self.tokens.items()
-        ])
+        self.env['ACCLIMATE_AUTH'] = machine_grants(self.tokens, self.project, outsider_prefix)
+
+    def provider_key(self):
+        """One key for the life of a database. The service refuses to start with a different one."""
+        if self.provider_encryption_key is None:
+            self.provider_encryption_key = secrets.token_hex(32)
+        return self.provider_encryption_key
 
     def pg(self, tool, *args):
         command = [str(self.pg_bin / tool), *args]
@@ -165,16 +161,10 @@ class Harness:
     def restart(self):
         self.stop_service()
         self.service = subprocess.Popen([str(ROOT / 'target/debug/acclimate-service')], cwd=ROOT, env=self.env, stdout=self.log, stderr=self.log)
-        for _ in range(200):
-            try:
-                if urlopen(self.base + '/ready', timeout=1).status == 200:
-                    return
-            except OSError:
-                if self.service.poll() is not None:
-                    raise RuntimeError(f'Private service exited with status {self.service.returncode} before readiness.'
-                                       + self._service_log()) from None
-                time.sleep(.1)
-        raise RuntimeError('Private service was not ready in time.' + self._service_log())
+        try:
+            wait_url(self.base + '/ready', timeout=20, process=self.service, name='Private service')
+        except RuntimeError as error:
+            raise RuntimeError(f'{error}.' + self._service_log()) from None
 
     def _service_log(self):
         self.log.flush()

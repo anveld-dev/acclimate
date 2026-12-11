@@ -122,8 +122,7 @@ try {
 // 4. Import the tickets. Each row has `input` and a short `expected`, so it becomes an exact-match task.
 //    Importing the same bytes again returns the first import, so a second run adds nothing.
 const tickets = await readFile(join(here, 'tickets.csv'));
-const data = tickets.buffer.slice(tickets.byteOffset, tickets.byteOffset + tickets.byteLength) as ArrayBuffer;
-let imported = await client.importLearningTasks(workspaceId, bundleId, data, 'text/csv', 'tickets.csv');
+let imported = await client.importLearningTasks(workspaceId, bundleId, tickets, 'text/csv', 'tickets.csv');
 while (imported.pending > 0 && imported.status !== 'failed') {
   await sleep(2000);
   imported = await client.getLearningImport(workspaceId, bundleId, imported.importId);

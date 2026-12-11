@@ -9,7 +9,6 @@
  */
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { Options, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { AcclimateClient, createReceiptReporter } from '@anveld/acclimate-sdk';
@@ -26,7 +25,7 @@ const sessionPolicy = {
   persistSession: false,
 } satisfies Options;
 
-export interface ClaudeRun {
+interface ClaudeRun {
   output: string;
   status: 'completed' | 'task_failed';
   sessionId: string | null;
@@ -44,15 +43,11 @@ function requiredModel(): string {
  * removed only after the query finished; if its end is unknown the files stay for
  * inspection and the error propagates.
  */
-export async function runClaude(
+async function runClaude(
   input: NativeInput,
-  { prompt, model, signal }: { prompt: string; model: string; signal?: AbortSignal },
+  { prompt, model }: { prompt: string; model: string },
 ): Promise<ClaudeRun> {
   const prepared = await prepare(input);
-  const abortController = new AbortController();
-  const onAbort = () => abortController.abort(signal?.reason);
-  if (signal?.aborted) abortController.abort(signal.reason);
-  else signal?.addEventListener('abort', onAbort, { once: true });
   let finished = false;
   try {
     let sessionId: string | null = null;
@@ -60,7 +55,7 @@ export async function runClaude(
     const memory = prepared.memoryFiles.map((file) => file.absolutePath);
     for await (const message of query({
       prompt: memory.length ? `${prompt}\nApproved memory files:\n${memory.join('\n')}` : prompt,
-      options: { ...claudeSessionOptions(prepared), ...sessionPolicy, model, abortController },
+      options: { ...claudeSessionOptions(prepared), ...sessionPolicy, model },
     })) {
       if (message.type === 'system' && message.subtype === 'init') {
         sessionId = message.session_id;
@@ -81,7 +76,6 @@ export async function runClaude(
       ? { output: result.result, status: 'completed', sessionId, usage }
       : { output: result.errors.join('\n'), status: 'task_failed', sessionId, usage };
   } finally {
-    signal?.removeEventListener('abort', onAbort);
     if (finished) await prepared.cleanup();
     else console.error(`Claude session end is unknown; inputs kept at ${prepared.cwd}`);
   }
@@ -146,4 +140,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
+await main();

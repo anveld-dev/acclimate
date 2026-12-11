@@ -8,7 +8,6 @@ import {
 } from '../lib/central-learning';
 import {
   checkFailed,
-  describeAdmissionReason,
   describeTrialError,
   needsConfirmation as awaitsConfirmation,
   scoreText,
@@ -126,7 +125,7 @@ export function TaskEditor({
           data-tone={card.admission === 'set-aside' ? 'danger' : 'neutral'}
           className="rounded-md border px-3 py-2 text-sm"
         >
-          {describeAdmissionReason(card.admissionReason)}
+          {describeLearning(card.admissionReason)}
         </p>
       )}
       <div className="space-y-1.5">

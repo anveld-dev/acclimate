@@ -9,10 +9,7 @@ import tempfile
 from typing import Literal, get_args, get_origin, is_typeddict
 import unittest
 
-try:
-    from _fake_service import FakeHttpServer
-except ImportError:
-    from tests._fake_service import FakeHttpServer
+from _fake_service import FakeHttpServer
 import acclimate
 from acclimate import AcclimateClient, ApiError, resolve_and_cache, types
 from acclimate._python_version import require_supported_python

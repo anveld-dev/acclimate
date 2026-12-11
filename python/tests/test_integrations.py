@@ -9,10 +9,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-try:
-    from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
-except ImportError:
-    from tests._fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
+from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
 from acclimate import (
     Acclimate,
     AcclimateClient,
@@ -31,10 +28,7 @@ from acclimate import (
 from acclimate import delivery
 from acclimate.integrations import claude, langchain, openai_agents, pydantic_ai
 
-try:
-    from test_private_dir import _system_symlink_ancestor
-except ImportError:
-    from tests.test_private_dir import _system_symlink_ancestor
+from test_private_dir import _system_symlink_ancestor
 
 
 def _verified_bundle() -> dict:

@@ -53,8 +53,6 @@ import { Field } from './ui/field';
 import { Button } from './ui/button';
 import { TaskEditor, lines, pretty } from './task-editor';
 
-export { TaskEditor };
-
 const maxImportBytes = 64 * 1024 * 1024;
 
 /** A file chooser in a drop zone that shows the chosen file name. */

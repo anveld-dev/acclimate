@@ -125,8 +125,7 @@ async function waitForIdle(): Promise<LearningLoop> {
 
 async function importStage(stage: number) {
   const bytes = await readFile(join(here, 'stages', `${stage}.csv`));
-  const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  let imported = await client.importLearningTasks(workspaceId, bundleId, data, 'text/csv', `stage-${stage}.csv`);
+  let imported = await client.importLearningTasks(workspaceId, bundleId, bytes, 'text/csv', `stage-${stage}.csv`);
   while (imported.pending > 0 && imported.status !== 'failed') {
     await sleep(2000);
     imported = await client.getLearningImport(workspaceId, bundleId, imported.importId);

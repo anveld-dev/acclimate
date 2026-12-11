@@ -95,16 +95,6 @@ export function loadPending(storage: PendingStorage, scope: PendingScope): Pendi
   if (record.body && Date.now() - record.createdAt > MAX_AGE) return forgetPending(storage, scope);
   return record;
 }
-export function freezePending(
-  storage: PendingStorage,
-  scope: PendingScope,
-  action: string,
-  body: unknown,
-  key: string = crypto.randomUUID(),
-): PendingOperation {
-  return freezePendingExact(storage, scope, action, JSON.stringify(body), key);
-}
-
 // Accept already serialized requests so recovery replays retain their exact bytes.
 export function freezePendingExact(
   storage: PendingStorage,

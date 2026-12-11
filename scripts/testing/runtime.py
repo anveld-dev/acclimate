@@ -8,7 +8,7 @@ import ssl
 import subprocess
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 
 def ensure_venv_python(min_version, venv_dir, hint, *, require_module=None, script=None):
@@ -24,23 +24,25 @@ def ensure_venv_python(min_version, venv_dir, hint, *, require_module=None, scri
     sys.exit(hint)
 
 
-def wait_url(url, timeout=30, headers=None, *, ca=None, process=None, interval=0.2):
+def wait_url(url, timeout=30, *, ca=None, process=None, name='Owned process'):
     """Poll an HTTP(S) URL until 2xx, or fail early if process exits or deadline passes."""
     deadline = time.monotonic() + timeout
     context = ssl.create_default_context(cafile=str(ca)) if ca else None
-    request = Request(url, headers=headers) if headers else url
-    while time.monotonic() < deadline:
+
+    def check_running():
         if process is not None and process.poll() is not None:
-            raise RuntimeError('Owned process exited before readiness')
+            raise RuntimeError(f'{name} exited with status {process.returncode} before readiness')
+
+    while time.monotonic() < deadline:
+        check_running()
         try:
-            with urlopen(request, timeout=2, context=context) as response:
+            with urlopen(url, timeout=2, context=context) as response:
                 if 200 <= response.status < 300:
                     return
         except OSError:
-            if process is not None and process.poll() is not None:
-                raise RuntimeError('Owned process exited before readiness')
-            time.sleep(interval)
-    raise RuntimeError('Owned process readiness timed out')
+            check_running()
+            time.sleep(0.2)
+    raise RuntimeError(f'{name} was not ready in time')
 
 
 def stop_process_group(proc, timeout=5):

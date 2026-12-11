@@ -79,7 +79,7 @@ export function WorkspaceDelivery({
       }, undefined);
   const home = workspaceHref(workspaceId, 'delivery');
   return (
-    <section className="workspace-delivery delivery-console space-y-4">
+    <section className="workspace-delivery space-y-4">
       <PageTitle
         title="Delivery"
         description="Compare the version an app reported with its current channel release."

@@ -198,13 +198,7 @@ class KeycloakFixture:
         )
         if getattr(self.args, 'email', False):
             self.mailpit = MailpitFixture(self.h.dir)
-            self.h.env.update(
-                ACCLIMATE_SMTP_HOST='127.0.0.1',
-                ACCLIMATE_SMTP_PORT=str(self.mailpit.smtp_port),
-                ACCLIMATE_SMTP_TLS='none',
-                ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>',
-                ACCLIMATE_CONSOLE_ORIGIN=self.console_proxy.base,
-            )
+            self.h.env.update(self.mailpit.smtp_env(self.console_proxy.base))
         self.h.start()
         self.h.sql('CREATE DATABASE keycloak')
         self._prepare_realm_import()

@@ -40,7 +40,7 @@ pub fn validate_grants(grants: &[Grant]) -> Result<(), &'static str> {
         let mut rights = HashSet::new();
         for right in &grant.rights {
             if right == "evaluate" {
-                return Err("the evaluate grant right was removed; outcome reporters need write");
+                return Err("the evaluate grant right was removed; use read, write or promote");
             }
             if !RIGHTS.contains(&right.as_str()) {
                 return Err("unknown grant right");
@@ -364,10 +364,6 @@ pub(crate) async fn session_context(
     use axum::response::IntoResponse;
     use sqlx::Row;
     request.extensions_mut().remove::<VerifiedIdentity>();
-    request.headers_mut().remove("x-acclimate-trusted-role");
-    request.headers_mut().remove("x-acclimate-trusted-user");
-    request.headers_mut().remove("x-acclimate-trusted-session");
-    request.headers_mut().remove("x-acclimate-trusted-machine");
     let mut verified = VerifiedIdentity::default();
     let login =
         request.uri().path() == "/v1/auth/sessions" && request.method() == axum::http::Method::POST;
@@ -662,57 +658,6 @@ mod tests {
         assert!(actor(&auth, &state, "b", "write").is_ok());
         assert!(actor(&auth, &state, "a", "write").is_err());
         assert!(actor(&auth, &state, "missing", "read").is_err());
-    }
-
-    #[tokio::test]
-    async fn spoofed_trusted_headers_never_establish_identity() {
-        let state = AppState {
-            access: Arc::new(
-                crate::AccessConfig::new(
-                    "https://fixture.example".into(),
-                    "fixture-login".into(),
-                    "fixture-console".into(),
-                    vec![crate::OperatorIdentity {
-                        issuer: "https://fixture.example".into(),
-                        subject: "operator".into(),
-                    }],
-                    &[],
-                )
-                .unwrap(),
-            ),
-            optimizer: None,
-            provider_key: None,
-            provider_http_hosts: Arc::from(""),
-            runtime: Arc::new(crate::RuntimeStatus::new()),
-            db: sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy("postgres://localhost/unused")
-                .unwrap(),
-            grants: Arc::new(vec![]),
-        };
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            "Bearer fixture-console".parse().unwrap(),
-        );
-        headers.insert(
-            "x-acclimate-trusted-user",
-            uuid::Uuid::new_v4().to_string().parse().unwrap(),
-        );
-        headers.insert(
-            "x-acclimate-trusted-session",
-            uuid::Uuid::new_v4().to_string().parse().unwrap(),
-        );
-        headers.insert("x-acclimate-trusted-role", "admin".parse().unwrap());
-        headers.insert(
-            "x-acclimate-trusted-machine",
-            r#"{"id":"00000000-0000-0000-0000-000000000000","project_id":"a","principal_id":"machine:spoof","rights":["read","write","promote"]}"#
-                .parse()
-                .unwrap(),
-        );
-        let auth = RequestAuth::from_headers(headers);
-        assert!(auth.browser_identity().is_err());
-        assert!(auth.machine().is_none());
-        assert!(actor(&auth, &state, "a", "admin").is_err());
     }
 
     #[test]

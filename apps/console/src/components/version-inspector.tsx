@@ -269,7 +269,7 @@ function ScopedVersionInspector({
                             <p className="break-all">{selected.path}</p>
                           )}
                         </div>
-                        <div className="version-file-actions flex flex-wrap gap-2">
+                        <div className="flex flex-wrap gap-2">
                           <CopyButton value={fileReference} label="Copy file reference" />
                           <CopyButton value={selected.text} label="Copy content" iconOnly />
                           <Button variant="outline" size="sm" onClick={download}>

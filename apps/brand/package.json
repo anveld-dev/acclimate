@@ -6,7 +6,6 @@
   "type": "module",
   "exports": {
     "./tokens.css": "./tokens.css",
-    "./mark": "./acclimate-mark.tsx",
-    "./favicon.svg": "./favicon.svg"
+    "./mark": "./acclimate-mark.tsx"
   }
 }

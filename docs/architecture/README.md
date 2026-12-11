@@ -6,5 +6,6 @@ Acclimate is a PostgreSQL-backed Rust service, an authenticated TanStack Start c
 - [Shared contracts](contracts.md) describes the wire format and payload verification.
 - [SDK and native plugins](sdk.md) covers client preparation, caching and native integration.
 - [Run locally](../development.md) covers setup and verification.
+- [GitHub Actions pull request security](ci-pull-request-security.md) lists the repository settings the workflows depend on.
 
 The [central learning architecture](central-learning/README.md) covers tasks, executor isolation and release decisions. The [experiment plan](../../examples/self-improvement-memory/experiment.md) describes the parked W1 workload.

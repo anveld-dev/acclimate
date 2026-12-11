@@ -11,6 +11,7 @@ Each example runs against an Acclimate service. The quickest service is the [loc
 | [`delivery-check.ts`](delivery-check.ts), [`delivery_check.py`](../python/examples/delivery_check.py) | Preparing a released version for a connection and reading back the verified files. | A connection and its content-read credential. |
 | [`claude-agent.ts`](claude-agent.ts), [`codex-agent.ts`](codex-agent.ts), [`cursor-agent.ts`](cursor-agent.ts) | Running a coding agent on prepared files with the native plugins. See [native integration](native-integration.md). | The agent's SDK and credentials. |
 | [`native-repository/`](native-repository/README.md) | A starter that stages an existing repository for Codex, Claude, Cursor or Pi, with an offline replay harness. | Node.js 22.22 or later. |
-| [`self-improvement-memory/`](self-improvement-memory/README.md) | A parked experiment that used the removed application-side loop. It does not run on this build. | |
 
 Run the TypeScript examples from the repository root with `npx tsx`, after `npm ci --ignore-scripts`. The Python examples need Python 3.11 or later and the SDK, installed with `python -m pip install ./python`.
+
+[`self-improvement-memory/experiment.md`](self-improvement-memory/experiment.md) is the plan of a parked experiment on the removed application-side loop. Its code is no longer in the tree.

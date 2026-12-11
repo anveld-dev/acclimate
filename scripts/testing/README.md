@@ -1,10 +1,9 @@
 # Disposable production fixtures
 
 `production.service_env()` supplies mandatory production access configuration and
-removes ambient service, console and database settings. Its JSON-stdin CLI supports
-Node test runners without embedding secrets in command arguments. The caller must
-supply the owned database URL and distinct authority credentials. Empty machine
-grants are valid; browser identity still requires every production access field.
+removes ambient service, console and database settings. The caller must supply the
+owned database URL and distinct authority credentials. Empty machine grants are valid;
+browser identity still requires every production access field.
 
 `productization.qualify.Harness` owns one private PostgreSQL cluster and real Rust
 process. Existing fields (`env`, `tokens`, `dir`, `base`, `pg_port`, `project`) remain
@@ -17,7 +16,7 @@ pin changed. Machine tests never need a browser, issuer process or console.
 `close()`. Optional `host`/`bind` support container gates. Its HTTPS discovery,
 code exchange, PKCE proof, single-use codes and RS256 JWKS use disposable keys and
 subjects that exist only in test code. `TLSProxy(directory, target, api_target)`
-exposes `base`/`origin` and TLS paths; it strips forwarding headers and preserves
+exposes `base` and TLS paths; it strips forwarding headers and preserves
 Host so the real console must reject noncanonical requests.
 
 `bdd.browser.BrowserFixture` uses that issuer and TLS proxy for built or Vite

@@ -153,7 +153,7 @@ export function ConnectionDirectory({
             access={access}
             bundleName={bundleName}
           />
-          <div className="connection-index-tools bg-card">
+          <div className="bg-card">
             {searchable && (
               <ListToolbar count={`${rows.length} of ${scopedRows.length} connections`}>
                 <DirectorySearch
@@ -220,7 +220,7 @@ export function ConnectionDirectory({
               )}
             </div>
           ) : (
-            <div className="connection-list connection-ledger divide-y">
+            <div className="connection-ledger divide-y">
               <div className="connection-index-head directory-heading" aria-hidden="true">
                 <span>App</span>
                 <span>Bundle</span>

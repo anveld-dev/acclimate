@@ -4,7 +4,7 @@ import re
 from urllib.parse import quote
 from behave import when, then
 from playwright.sync_api import expect
-from scripts.bdd.interactions import reveal
+from scripts.bdd.interactions import lost_response, reveal
 
 
 def records(page):
@@ -12,17 +12,7 @@ def records(page):
 
 
 def lose_response(page, click):
-    dropped = []
-    def drop(route):
-        if route.request.method == 'POST' and not dropped:
-            response = route.fetch()
-            assert response.ok
-            dropped.append(True)
-            route.abort('failed')
-        else:
-            route.continue_()
-    page.route('**/*', drop)
-    try:
+    with lost_response(page):
         click()
         expect(page.get_by_text(re.compile(r'^(Submission needs confirmation|Restore needs confirmation)$'))).to_be_visible()
         # Wait until the response rejection has reached the UI before editing/retrying.
@@ -31,9 +21,6 @@ def lose_response(page, click):
         reveal(retry)
         expect(retry).to_be_visible()
         expect(retry).to_be_enabled()
-    finally:
-        page.unroute('**/*', drop)
-    assert dropped
 
 
 @when('the browser loses a successful restore response')

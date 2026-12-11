@@ -4,22 +4,16 @@ import { consoleClient } from './console-client';
 import { allPages } from './listing';
 import type { Environment } from './selection';
 import { reportFailure } from './failure-log';
+import { isUuid, isWorkspaceId } from '../lib/identifiers';
 import {
   type ActiveEvaluation,
   type LearningScope,
   type LearningReadOptions,
 } from '../lib/learning';
 
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 class InvalidScope extends Error {}
 function validateScope({ workspaceId, bundleId }: LearningScope) {
-  if (
-    typeof workspaceId !== 'string' ||
-    !/^[A-Za-z0-9_.-]{1,128}$/.test(workspaceId) ||
-    ['.', '..'].includes(workspaceId) ||
-    typeof bundleId !== 'string' ||
-    !uuid.test(bundleId)
-  )
+  if (!isWorkspaceId(workspaceId) || !isUuid(bundleId))
     throw new InvalidScope('Invalid learning scope');
 }
 
@@ -220,7 +214,7 @@ export async function readLearningState(
     const [active, detail, memory] = await Promise.all([
       activeRead,
       loop && detailId
-        ? uuid.test(detailId)
+        ? isUuid(detailId)
           ? readRoundDetail(
               env,
               api,

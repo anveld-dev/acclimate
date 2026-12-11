@@ -1,6 +1,6 @@
 # Documentation
 
-[Open the HTML docs](site/index.html) for searchable guides to Acclimate’s learning loop and versioned delivery, or read the [live documentation](https://acclimate.anveld.dev) ([Fumadocs source](../apps/docs/README.md)). The local HTML pages open directly from disk.
+The guides to Acclimate’s learning loop and versioned delivery are in the [live documentation](https://acclimate.anveld.dev) ([Fumadocs source](../apps/docs/README.md)). The pages below cover the design and development of this repository.
 
 - [Get started with versioned delivery](getting-started.md)
 - [Run Acclimate locally](development.md)
@@ -10,14 +10,4 @@
 - [Explore the implementation architecture](architecture/README.md)
 - [Publish an Acclimate release](releasing.md)
 
-## Rebuild the HTML export
-
-From the repository root, install the build dependencies and regenerate the checked-in export after editing a source page.
-
-```sh
-python3 -m pip install -r scripts/docs-requirements.txt
-python3 scripts/build_docs.py
-python3 scripts/check_docs.py
-```
-
-[The export source guide](site-src/README.md) covers page registration, diagram fragments, and shared styles.
+`npm run lint:docs` checks the relative links and heading anchors in these pages and in every other Markdown file in the repository.

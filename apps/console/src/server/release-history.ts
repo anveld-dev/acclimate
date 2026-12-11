@@ -8,16 +8,6 @@ import type { BundlePayload, ReleasePage, VersionMetadata } from '@anveld/acclim
 type Env = Record<string, string | undefined>;
 type Failure = { ok: false; message: string };
 
-function configuredClient(env: Env, fetcher: typeof fetch) {
-  if (
-    !env.CONSOLE_SERVICE_TOKEN?.trim() ||
-    !env.CONSOLE_WORKSPACE?.trim() ||
-    !env.CONSOLE_BUNDLE?.trim()
-  )
-    throw new Error('Missing configuration');
-  return consoleClient(env, fetcher);
-}
-
 export async function readVersion(
   env: Env,
   input: unknown,
@@ -32,7 +22,7 @@ export async function readVersion(
     return { ok: false, message: 'Choose a version to inspect.' };
   try {
     requireSession(env);
-    const client = configuredClient(env, fetcher);
+    const client = consoleClient(env, fetcher);
     const id = (input as { versionId: string }).versionId;
     const version = await client.getVersion(env.CONSOLE_WORKSPACE!, env.CONSOLE_BUNDLE!, id);
     const bytes = await client.getPayload(env.CONSOLE_WORKSPACE!, env.CONSOLE_BUNDLE!, id);
@@ -59,7 +49,7 @@ export async function readHistory(
     return { ok: false, message: 'Invalid history cursor.' };
   try {
     requireSession(env);
-    const client = configuredClient(env, fetcher);
+    const client = consoleClient(env, fetcher);
     const page = await client.listReleases(
       env.CONSOLE_WORKSPACE!,
       env.CONSOLE_BUNDLE!,

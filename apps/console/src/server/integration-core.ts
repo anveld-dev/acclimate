@@ -92,7 +92,7 @@ async function context(env: Environment, fetcher: typeof fetch) {
 }
 async function workspaceContext(env: Environment, workspaceId: string, fetcher: typeof fetch) {
   requireSession(env);
-  if (!isScopeIdentifier(workspaceId) || !env.CONSOLE_SERVICE_TOKEN) throw Error('Select a workspace');
+  if (!isScopeIdentifier(workspaceId)) throw Error('Select a workspace');
   const client = consoleClient(env, fetcher);
   const projects = await allPages(
     (cursor) => client.listWorkspaces({ limit: 100, cursor }),

@@ -1,5 +1,5 @@
 import type { LearningImportSummary, LearningTaskConfirmation } from '@anveld/acclimate-sdk';
-import { describeLearning, type TaskCard } from './central-learning';
+import type { TaskCard } from './central-learning';
 
 export type TaskReviewCommand =
   | { action: 'confirm'; taskIds: string[] }
@@ -111,11 +111,3 @@ export function describeTrialError(code?: string | null) {
 
 export const scoreText = (score?: number) =>
   typeof score === 'number' ? 'Score ' + (Math.round(score * 1000) / 1000).toFixed(3) : '';
-
-export function describeImportReason(reason: string) {
-  return describeLearning(reason);
-}
-
-export function describeAdmissionReason(reason: string) {
-  return describeLearning(reason);
-}

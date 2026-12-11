@@ -29,14 +29,12 @@ test('release archives contain installed-app source and native harnesses, exclud
     await writeFile(join(root, 'examples/native-repository/node_modules/private-cache.txt'), 'not distributable');
     await mkdir(join(root, 'examples/native-repository/test/fixture'), { recursive: true });
     await writeFile(join(root, 'examples/native-repository/test/fixture/input.txt'), 'test repository');
-    await writeFile(join(root, 'examples/native-repository/QUALIFICATION.md'), 'internal evidence');
     const artifacts = await archiveStarters(root, output, metadata);
     assert.equal(artifacts.length, 1);
     const archive = join(output, metadata.starters[0].file);
     const listing = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
     const native = listing;
     assert.ok(!native.includes('/test/'));
-    assert.ok(!native.includes('QUALIFICATION.md'));
     // The replay harness's fixture repository and the SDK install check ship for consumers.
     for (const file of ['smoke.mjs', 'fixture/replay.json', 'fixture/tests/retry.test.mjs'])
       assert.ok(native.includes(`native-repository-starter/${file}`), file);
@@ -53,13 +51,15 @@ test('release archives contain installed-app source and native harnesses, exclud
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('unlisted files cannot silently ship private local state', async () => {
-  const { root, metadata, output } = await fixture();
-  try {
-    await writeFile(join(root, 'examples/native-repository/provider-credentials.json'), 'secret-canary');
-    await assert.rejects(archiveStarters(root, output, metadata), /Unreviewed file/);
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
+for (const name of ['provider-credentials.json', 'QUALIFICATION.md']) {
+  test(`unlisted file ${name} cannot silently ship private local state`, async () => {
+    const { root, metadata, output } = await fixture();
+    try {
+      await writeFile(join(root, 'examples/native-repository', name), 'secret-canary');
+      await assert.rejects(archiveStarters(root, output, metadata), /Unreviewed file/);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
 
 test('starter bytes are reproducible across source timestamps and output locations', async () => {
   const { root, metadata, output } = await fixture();

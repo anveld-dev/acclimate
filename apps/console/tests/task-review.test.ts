@@ -2,12 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { TaskEditor } from '../src/components/learning-tasks';
+import { TaskEditor } from '../src/components/task-editor';
 import { ImportList } from '../src/components/task-review';
 import {
   confirmationSummary,
-  describeAdmissionReason,
-  describeImportReason,
   describeTrialError,
   filterCards,
   linkedTask,
@@ -249,8 +247,7 @@ test('past imports are listed from the service with their set-aside rows', async
   assert.ok(docText.includes('Row 3: The row is over 64 KiB.'));
   assert.ok(docText.includes('Conversion failed Fix the material and import it again.'));
   assert.equal(docText.includes('Set-aside rows'), false);
-  assert.equal(describeImportReason('no-reference').startsWith('No usable reference'), true);
-  assert.equal(describeAdmissionReason('check-failed'), describeLearning('check-failed'));
+  assert.equal(describeLearning('no-reference').startsWith('No usable reference'), true);
   assert.ok(
     parseHtml(renderToStaticMarkup(createElement(ImportList, { imports: [] })))
       .text()

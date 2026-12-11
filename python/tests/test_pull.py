@@ -21,10 +21,7 @@ from urllib.parse import urlsplit
 from acclimate import delivery
 from acclimate.pull import main
 
-try:
-    from test_private_dir import _system_symlink_ancestor
-except ImportError:
-    from tests.test_private_dir import _system_symlink_ancestor
+from test_private_dir import _system_symlink_ancestor
 
 BUNDLE = "11111111-1111-4111-8111-111111111111"
 VERSION = "22222222-2222-4222-8222-222222222222"

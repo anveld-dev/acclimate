@@ -28,8 +28,8 @@ const mappers: [string, (fetcher: typeof fetch) => Promise<unknown>][] = [
   ['access.state', (f) => readAccessState(env, f)],
   ['access.members', (f) => readMembershipPage(env, 'example', undefined, f)],
   [
-    'access.userLookup',
-    (f) => accessCommand(env, { kind: 'userLookup', ...scope, userId: uuid }, f),
+    'access.createProject',
+    (f) => accessCommand(env, { kind: 'createProject', id: 'example', name: 'Example' }, f),
   ],
   ['learning.state', (f) => readLearningState(env, scope, f)],
   ['delivery.detail', (f) => readDeliveryDetailState(env, { ...scope, connectionId: uuid }, f)],

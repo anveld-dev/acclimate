@@ -6,10 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-try:
-    from _fake_service import serve_fake_http
-except ImportError:
-    from tests._fake_service import serve_fake_http
+from _fake_service import serve_fake_http
 from acclimate import (
     AcclimateClient,
     ApiError,

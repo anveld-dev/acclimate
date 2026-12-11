@@ -37,7 +37,6 @@ function Landing() {
       <div className="max-w-lg">
         <WorkspaceCreate
           access={access}
-          showHeading={false}
           onCreated={(id) => void router.navigate(consoleDestination(workspaceHref(id)))}
         />
       </div>

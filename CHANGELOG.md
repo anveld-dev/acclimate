@@ -34,6 +34,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - TypeScript `Workspace.role` is typed with the membership roles (`viewer`, `editor`, `admin`, `operator`). `Connection.credentials`, `LearningLoop.optimizerConfigured`, `LearningTask.group` and `LearningRoundSummary.progress`, `reverted`, `confirmedParentScore` and `confirmedAdoptionScore` are required in both SDKs, as in the OpenAPI contract.
 - Console sign-in keeps an in-progress sign-in in a sealed browser cookie instead of server memory, so anonymous requests can no longer exhaust it and it survives a restart. Cancelling at the identity provider shows the **Sign in again** page with a 400.
 - Console server actions return a general message for unexpected failures and write the cause to stderr as a `console_failure` line with the service request ID. They no longer return the SDK's raw error text.
+- Published npm packages no longer include source maps. The maps pointed at source files that are not in the packages.
 - Migration `0029_durable_command_requests.sql` drops the unused `legacy_fingerprint` and `legacy_normalized` columns from `durable_commands`.
 - `POST /v1/workspaces/{workspaceId}/bundles` now returns `origin` and `sourceLabel`, as bundle listings and bundle setups already did. The OpenAPI `Bundle` schema and the Python `Bundle` type mark both as required.
 - The error logged when the service loses its singleton database lock now reads "service singleton ownership lost". The exit code is still 75.

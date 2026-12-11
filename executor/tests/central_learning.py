@@ -24,13 +24,6 @@ from qualify import Harness, port
 from executor.tests.worker import save_logs, start_worker
 
 
-def encryption_key_for(harness):
-    """One key for the life of a database. The service refuses to start with a different one."""
-    if not hasattr(harness, "provider_encryption_key"):
-        harness.provider_encryption_key = secrets.token_hex(32)
-    return harness.provider_encryption_key
-
-
 @requires_docker
 class CentralLearning(unittest.TestCase):
     @classmethod
@@ -60,11 +53,7 @@ class CentralLearning(unittest.TestCase):
             cls.h.start_database()
         except subprocess.CalledProcessError as error:
             unavailable("Private PostgreSQL cluster unavailable: " + str(error))
-        service = ROOT / "target/debug/acclimate-service"
-        skip_build = os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") == "1" or (
-            "--skip-build" in sys.argv and service.is_file()
-        )
-        if not skip_build:
+        if os.environ.get("ACCLIMATE_TEST_SKIP_SERVICE_BUILD") != "1":
             subprocess.run(["scripts/cargo-agent", "build", "--bin", "acclimate-service"], check=True)
         executor_build = os.environ.get("ACCLIMATE_TEST_EXECUTOR_BUILD") or "combined-test"
         cls.runner = build_test_image(
@@ -607,7 +596,7 @@ class CentralLearning(unittest.TestCase):
         internal = port()
         h.env.update(ACCLIMATE_INTERNAL_BIND=f"0.0.0.0:{internal}",
                      ACCLIMATE_PROVIDER_HTTP_HOSTS="host.docker.internal",
-                     ACCLIMATE_PROVIDER_ENCRYPTION_KEY=encryption_key_for(h),
+                     ACCLIMATE_PROVIDER_ENCRYPTION_KEY=h.provider_key(),
                      ACCLIMATE_MODEL="optimizer", ACCLIMATE_MODEL_TOKEN=provider_key,
                      ACCLIMATE_MODEL_ENDPOINT=f"http://127.0.0.1:{upstream.server_port}/v1/chat/completions")
         h.restart()

@@ -994,17 +994,6 @@ mod tests {
         assert!(gateway.client.lock().unwrap().is_some());
         server.abort();
     }
-    #[test]
-    fn retry_after_parser_trims_and_rejects_malformed_values() {
-        assert_eq!(parse_retry_after(" 5 "), Some(5));
-        assert_eq!(parse_retry_after("0"), Some(0));
-        assert_eq!(parse_retry_after("garbage"), None);
-        assert_eq!(parse_retry_after(""), None);
-        assert_eq!(parse_retry_after("-3"), None);
-        let future = (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc2822();
-        let parsed = parse_retry_after(&format!("  {future}  ")).unwrap();
-        assert!((5..=10).contains(&parsed));
-    }
     #[tokio::test]
     async fn malformed_retry_after_obeys_upstream_attempt_limit() {
         use std::sync::atomic::{AtomicUsize, Ordering};

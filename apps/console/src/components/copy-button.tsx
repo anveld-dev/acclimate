@@ -7,7 +7,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 export function CopyButton({
   value,
   label = 'Copy',
-  disabled = false,
   className,
   size = 'sm',
   iconOnly = false,
@@ -17,7 +16,6 @@ export function CopyButton({
 }: {
   value: string;
   label?: string;
-  disabled?: boolean;
   className?: string;
   size?: 'sm' | 'default';
   iconOnly?: boolean;
@@ -41,7 +39,6 @@ export function CopyButton({
       size={iconOnly ? 'icon' : size}
       title={title}
       className={`${iconOnly ? 'size-9 min-h-9 min-w-9' : ''} ${className ?? ''}`}
-      disabled={disabled}
       aria-label={status === 'Copied.' ? `Copied — ${label}` : label}
       onClick={async () => {
         try {

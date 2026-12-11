@@ -53,9 +53,7 @@ export function PageHeader({
         {actions && <div className={bundle ? 'bundle-context' : 'page-actions'}>{actions}</div>}
       </div>
       {footer && (
-        <div className={`page-header-footer${bundle ? ' bundle-scope-secondary' : ''}`}>
-          {footer}
-        </div>
+        <div className={bundle ? 'bundle-scope-secondary' : undefined}>{footer}</div>
       )}
     </header>
   );

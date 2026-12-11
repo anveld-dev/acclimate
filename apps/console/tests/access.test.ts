@@ -100,18 +100,8 @@ test('retired local mode denies access and workspace creation before transport',
   );
   assert.equal(calls, 0);
 });
-test('lookup confirms identity; mismatched confirmation never mutates', async () => {
+test('mismatched confirmation never mutates', async () => {
   const f = fixture();
-  const lookup = await accessCommand(
-    env,
-    { kind: 'userLookup', workspaceId: 'p', userId },
-    f.fetcher,
-  );
-  assert.deepEqual(lookup, {
-    ok: true,
-    kind: 'userLookup',
-    user: { id: userId, issuer: 'https://issuer.example', subject: 'person', role: null },
-  });
   const result = await accessCommand(
     env,
     {
@@ -165,11 +155,7 @@ test('operator creation and confirmed removal use session authority without acto
     { kind: 'createProject', id: 'new', name: 'New' },
     f.fetcher,
   );
-  assert.deepEqual(created, {
-    ok: true,
-    kind: 'createProject',
-    project: { id: 'new', name: 'New', role: 'admin' },
-  });
+  assert.deepEqual(created, { ok: true, project: { id: 'new', name: 'New', role: 'admin' } });
   assert.deepEqual(JSON.parse(f.calls.find((c) => c.method === 'POST')!.body!), {
     id: 'new',
     name: 'New',

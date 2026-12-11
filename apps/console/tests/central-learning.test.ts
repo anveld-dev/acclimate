@@ -8,7 +8,7 @@ import {
   selectedModels,
   pendingTaskReads,
 } from '../src/lib/central-learning';
-import { TaskEditor } from '../src/components/learning-tasks';
+import { TaskEditor } from '../src/components/task-editor';
 import { streamImport } from '../src/server/stream-import';
 import { RolloutEvidence } from '../src/components/learning-evidence';
 import { centralRequest, centralResult } from '../src/server/central-core';

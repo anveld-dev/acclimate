@@ -55,7 +55,7 @@ import { WorkspaceMenuButton } from './workspace-chrome';
 export function WorkspaceConnections(props: {
   workspaceId: string;
   search: Record<string, unknown>;
-  initial?: ConnectionsResult;
+  initial: ConnectionsResult;
 }) {
   return <ConnectionPage key={props.workspaceId} {...props} />;
 }
@@ -67,20 +67,15 @@ function ConnectionPage({
 }: {
   workspaceId: string;
   search: Record<string, unknown>;
-  initial?: ConnectionsResult;
+  initial: ConnectionsResult;
 }) {
   const selectedId = typeof search.connection === 'string' ? search.connection : undefined;
   const pendingFocus = useRef('');
   const readSequence = useRef(0);
-  const [result, setResult] = useState<ConnectionsResult>(
-    initial ?? { ok: false, message: 'Loading connections…' },
-  );
+  const [result, setResult] = useState(initial);
   useEffect(() => {
     const sequence = ++readSequence.current;
-    if (
-      initial &&
-      (!selectedId || !initial.ok || initial.state.selected?.integration.id === selectedId)
-    ) {
+    if (!selectedId || !initial.ok || initial.state.selected?.integration.id === selectedId) {
       setResult(initial);
       return () => {
         readSequence.current += 1;

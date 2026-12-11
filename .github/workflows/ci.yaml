@@ -18,7 +18,6 @@ jobs:
       full: ${{ steps.select.outputs.full }}
       unit: ${{ steps.select.outputs.unit }}
       bdd: ${{ steps.select.outputs.bdd }}
-      docs_site: ${{ steps.select.outputs.docs_site }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -30,15 +29,13 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci/affected.py
-      - name: Verify documentation and generated exports on selective runs
-        if: steps.select.outputs.full == 'false' && steps.select.outputs.docs_site == 'true'
+      # The lint job runs these on a full run. They need only Python and the checkout, so a
+      # documentation-only change gets its links checked without the toolchains lint installs.
+      - name: Check documentation links on selective runs
+        if: steps.select.outputs.full == 'false'
         run: |
-          python3 -m venv "$RUNNER_TEMP/docs-env"
-          "$RUNNER_TEMP/docs-env/bin/pip" install -r scripts/docs-requirements.txt
-          "$RUNNER_TEMP/docs-env/bin/python" scripts/build_docs.py
-          python3 scripts/check_docs.py
-          git diff --exit-code -- docs/site
-          test -z "$(git ls-files --others --exclude-standard -- docs/site)"
+          python3 scripts/check_markdown_links.py
+          python3 scripts/check_docs_mdx.py
   build:
     needs: changes
     if: needs.changes.outputs.bdd == 'true'

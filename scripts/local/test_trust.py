@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts.local import stack, trust
+from scripts.local import state as local_state, trust
 
 
 # A throwaway self-signed certificate. It is never installed.
@@ -110,7 +110,7 @@ class TrustTests(unittest.TestCase):
             self.run_main([], 'trust')
 
     def test_nickname_is_per_checkout(self):
-        self.assertIn(stack.project_suffix(self.root), trust.nickname(self.root))
+        self.assertIn(local_state.project_suffix(self.root), trust.nickname(self.root))
 
 
 if __name__ == '__main__':

@@ -160,7 +160,7 @@ pub(crate) async fn promote(
             "Malformed request",
         )
     })?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{p}/bundles/{b}/channels/{c}/releases");
     let mut command = match crate::commands::begin_mutation(&s, &a, &p, &route, &h, &body).await? {
         crate::commands::MutationStart::Execute(command) => command,

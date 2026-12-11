@@ -1,10 +1,9 @@
 """Owned Mailpit process for browser fixtures. Never shares the developer inbox."""
 import os
 import subprocess
-import time
-from urllib.request import urlopen
 from scripts.mailpit import binary
 from scripts.productization.qualify import port
+from scripts.testing.runtime import wait_url
 
 
 class MailpitFixture:
@@ -14,14 +13,15 @@ class MailpitFixture:
         self.log = (directory/'mailpit.log').open('w')
         self.process = subprocess.Popen([str(binary()), '--smtp', f'127.0.0.1:{self.smtp_port}', '--listen', f'127.0.0.1:{self.ui_port}', '--database', str(directory/'mailpit.db'), '--disable-version-check', '--quiet'], env={key:value for key,value in os.environ.items() if not key.startswith('MP_')}, stdout=self.log, stderr=self.log)
         try:
-            for _ in range(100):
-                try:
-                    if urlopen(self.base+'/livez', timeout=1).status==200: return
-                except OSError: time.sleep(.1)
-            raise RuntimeError('Disposable Mailpit did not become ready')
+            wait_url(self.base+'/livez', timeout=10, process=self.process, name='Disposable Mailpit')
         except BaseException:
             self.close()
             raise
+
+    def smtp_env(self, console_origin='https://console.fixture.invalid'):
+        """Service settings that send mail to this inbox, with links to console_origin."""
+        return dict(ACCLIMATE_SMTP_HOST='127.0.0.1', ACCLIMATE_SMTP_PORT=str(self.smtp_port), ACCLIMATE_SMTP_TLS='none',
+                    ACCLIMATE_SMTP_FROM='Acclimate <noreply@acclimate.local>', ACCLIMATE_CONSOLE_ORIGIN=console_origin)
 
     def close(self):
         if self.process.poll() is None:

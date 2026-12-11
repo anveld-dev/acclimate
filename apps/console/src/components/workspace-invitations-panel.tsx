@@ -33,7 +33,6 @@ export function WorkspaceInvitationsPanel({
     <>
       {invitationError && <p role="alert">{invitationError}</p>}
       <Panel
-        className="members-invitations"
         title={
           <>
             Pending invitations

@@ -173,7 +173,6 @@ struct Issue {
     reason: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project: &str,
@@ -230,7 +229,7 @@ async fn event(
     sqlx::query("INSERT INTO machine_token_events(project_id,token_id,action,actor_principal,reason,detail) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(project).bind(token).bind(action).bind(&actor.principal).bind(reason).bind(detail)
         .execute(&mut **tx).await.map_err(db)?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let path = format!("/v1/workspaces/{project}/machine-tokens/{token}/{action}");
     crate::workspaces::audit(
         tx,

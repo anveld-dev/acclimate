@@ -962,7 +962,6 @@ mod tests {
             screen: None,
             evolve: Some(eval(score)),
         };
-        #[allow(clippy::too_many_arguments)]
         let round = |number,
                      channel: &str,
                      rev: i64,

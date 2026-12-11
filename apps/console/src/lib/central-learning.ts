@@ -132,7 +132,6 @@ const descriptions: Record<string, string> = {
   duplicate: 'This row matches a task that already exists.',
   'rollout-error': 'An executor run ended with an error.',
   'judge-disagreement': 'The judge disagreed across repeated judgments.',
-  'split-rollouts': 'Repeated runs gave different verdicts.',
   'persistent-failure': 'Candidates repeatedly failed this task.',
   'no-reference':
     'No usable reference answer or grading criteria. Add an expected answer or grading criteria to the row and import it again.',

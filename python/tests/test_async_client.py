@@ -5,10 +5,7 @@ import tempfile
 import threading
 import unittest
 
-try:
-    from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
-except ImportError:
-    from tests._fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
+from _fake_service import canonical_payload_bytes, path_only, payload_sha256, serve_fake_http
 from acclimate import (
     AcclimateClient,
     AsyncAcclimate,

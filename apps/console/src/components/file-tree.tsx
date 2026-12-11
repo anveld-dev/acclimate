@@ -24,15 +24,12 @@ import {
   type FileTreeNode,
 } from '../lib/file-tree';
 
-export type { FileTreeItem } from '../lib/file-tree';
-
 type FileTreeProps = {
   items: FileTreeItem[];
   selectedId?: string;
   scopeKey: string;
   filtered?: boolean;
   filterKey?: string;
-  disabled?: boolean;
   hrefForItem?: (item: FileTreeItem) => string;
   onSelectItem?: (item: FileTreeItem) => void;
 };
@@ -73,7 +70,6 @@ function ScopedFileTree({
   selectedId,
   filtered = false,
   filterKey,
-  disabled = false,
   hrefForItem,
   onSelectItem,
 }: FileTreeProps) {
@@ -131,16 +127,13 @@ function ScopedFileTree({
   selectedNode.current = selectedNodeId;
   const typeahead = useRef({ text: '', at: 0 });
 
-  const focusNode = useCallback(
-    (id: string | undefined) => {
-      if (!id || disabled) return;
-      setPreferredId(id);
-      const element = rows.current.get(id);
-      element?.focus({ preventScroll: true });
-      revealRow(root.current, element);
-    },
-    [disabled],
-  );
+  const focusNode = useCallback((id: string | undefined) => {
+    if (!id) return;
+    setPreferredId(id);
+    const element = rows.current.get(id);
+    element?.focus({ preventScroll: true });
+    revealRow(root.current, element);
+  }, []);
 
   const updateFolds = useCallback(
     (update: (current: Set<string>) => Set<string>) => {
@@ -156,7 +149,6 @@ function ScopedFileTree({
   );
 
   function toggleFolder(id: string) {
-    if (disabled) return;
     updateFolds((previous) => {
       const next = new Set(previous);
       if (next.has(id)) next.delete(id);
@@ -267,7 +259,7 @@ function ScopedFileTree({
   }, []);
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>, node: FileTreeNode) {
-    if (disabled || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key.length !== 1 || event.key === ' ') typeahead.current = { text: '', at: 0 };
     const position = visible.findIndex((entry) => entry.id === node.id);
     const expanded = node.type === 'folder' && !effectiveFolds.has(node.id);
@@ -325,7 +317,7 @@ function ScopedFileTree({
       const groupId = `${treeId}-group-${encodeURIComponent(node.id)}`;
       const common = {
         role: 'treeitem' as const,
-        tabIndex: !disabled && focusId === node.id ? 0 : -1,
+        tabIndex: focusId === node.id ? 0 : -1,
         'aria-level': depth + 1,
         'aria-posinset': index + 1,
         'aria-setsize': siblings.length,
@@ -353,7 +345,6 @@ function ScopedFileTree({
                   aria-description={containsSelection ? `Contains selected file ${selectedPath}` : undefined}
                   aria-expanded={expanded}
                   aria-owns={expanded ? groupId : undefined}
-                  disabled={disabled}
                   onClick={() => { focusNode(node.id); toggleFolder(node.id); }}
                 >
                   <ChevronRight className={`file-tree-chevron size-4${expanded ? ' rotate-90' : ''}`} aria-hidden="true" />
@@ -374,12 +365,8 @@ function ScopedFileTree({
                     aria-label={`Open ${node.path || 'unnamed entry'}`}
                     aria-selected={selected}
                     aria-current={selected ? 'true' : undefined}
-                    aria-disabled={disabled || undefined}
                     data-file-path={node.path}
-                    onClick={(event) => {
-                      if (disabled) event.preventDefault();
-                      else onSelectItem?.(node.item);
-                    }}
+                    onClick={() => onSelectItem?.(node.item)}
                   >
                     <span className="file-tree-spacer" aria-hidden="true" />
                     <FileGlyph kind={node.item.kind} />{label}
@@ -394,7 +381,6 @@ function ScopedFileTree({
                   aria-label={`Open ${node.path || 'unnamed entry'}`}
                   aria-selected={selected}
                   data-file-path={node.path}
-                  disabled={disabled}
                   onClick={() => onSelectItem?.(node.item)}
                 >
                   <span className="file-tree-spacer" aria-hidden="true" />
@@ -427,8 +413,6 @@ function ScopedFileTree({
       ref={root}
       role="tree"
       aria-label="Files"
-      aria-disabled={disabled || undefined}
-      tabIndex={disabled && items.length ? 0 : undefined}
       className="file-tree"
       onFocusCapture={() => { focusWithin.current = true; }}
       onBlurCapture={(event) => {

@@ -8,10 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-try:
-    from _fake_service import path_only, payload_sha256, serve_fake_http
-except ImportError:
-    from tests._fake_service import path_only, payload_sha256, serve_fake_http
+from _fake_service import path_only, payload_sha256, serve_fake_http
 from acclimate import (
     Acclimate,
     ApiError,

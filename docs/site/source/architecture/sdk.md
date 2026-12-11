@@ -1,5 +1,0 @@
-# SDK and native plugins
-
-The [TypeScript and Python clients](../getting-started.md) resolve channels, fetch immutable payloads and verify hashes before parsing. The cache is scoped to the authenticated application and service. Preparation writes a pinned version's files to a private job directory, or in TypeScript `materialize: false` returns an in-memory delivery handle so in-process and native plugins avoid staging a redundant temporary directory. New jobs resolve a channel again. Keep existing prepared files until their job stops, then clean up.
-
-The plugins translate a verified version or delivery handle into inputs for in-process frameworks (Vercel AI SDK, LangChain, OpenAI Agents) and coding agents (Codex, Claude Agent SDK, Pi, Cursor). The application calls the native SDK. Provider-dependent helpers live behind native entry points. Delivery receipts report which version the app observed at job start without mutating the verified version payload. Python's `AcclimateClient` also exposes an injectable `HttpTransport` seam (`transport=`) while keeping zero third-party runtime dependencies.

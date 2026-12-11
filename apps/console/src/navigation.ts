@@ -74,7 +74,7 @@ export function parseConsoleLocation(path: string): ConsoleLocation | null {
 }
 
 export function channelSwitchSearch(view: BundleView, search: Record<string, unknown>) {
-  const keys = view === 'content' ? ['q', 'query', 'kind', 'path'] : [];
+  const keys = view === 'content' ? ['q', 'path'] : [];
   return Object.fromEntries(
     keys.flatMap((key) => {
       const value = search[key];

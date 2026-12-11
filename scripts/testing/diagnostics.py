@@ -133,7 +133,7 @@ def log_tail(path, secrets=(), lines=40):
     return tail(redact(text, secrets), lines)
 
 
-def command_output(error, secrets=(), lines=40):
+def command_output(error, secrets=()):
     """The redacted end of what a failed or timed-out command wrote."""
     parts = []
     for name in ('stderr', 'stdout'):
@@ -141,7 +141,7 @@ def command_output(error, secrets=(), lines=40):
         if isinstance(value, bytes):
             value = value.decode('utf-8', 'replace')
         if value and value.strip():
-            parts.append(name + ':\n' + tail(redact(value, secrets), lines))
+            parts.append(name + ':\n' + tail(redact(value, secrets), 40))
     return '\n'.join(parts)
 
 

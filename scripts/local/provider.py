@@ -4,12 +4,10 @@ import hashlib
 import ipaddress
 import json
 import subprocess
-import sys
 import time
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
-from scripts.configure_dev_mail import mail_settings
 from scripts.local.state import existing_file, write_file
 
 # Learning needs a model endpoint for the optimizer, and an allowlist when the workspace
@@ -29,26 +27,6 @@ DERIVED_SETTINGS = ('ACCLIMATE_MODEL_ENDPOINT', 'ACCLIMATE_MODEL_TOKEN')
 CONTAINER_HOST = 'host.docker.internal'
 SERVICE_BINARY = '/usr/local/bin/acclimate-service'
 PROVIDER_VERIFY_SECONDS = 120
-
-__all__ = [
-    'CONTAINER_HOST',
-    'DERIVED_SETTINGS',
-    'LEARNING_SETTINGS',
-    'PROVIDER_SETTINGS',
-    'PROVIDER_VERIFY_SECONDS',
-    'Provider',
-    'SERVICE_BINARY',
-    'apply_provider',
-    'learning_settings',
-    'loopback',
-    'mail_settings',
-    'private_address',
-    'provider_settings',
-    'provider_url',
-    'save_provider',
-    'saved_provider',
-    'single_line',
-]
 
 
 def single_line(name, value):
@@ -192,19 +170,13 @@ def learning_settings(state, environ):
     return chosen
 
 
-def apply_provider(root, state, ports, source, opener, token, provider, *, compose=None):
+def apply_provider(root, state, ports, source, opener, token, provider, *, compose):
     """Give local-demo the model provider, then report what the executor's check found.
 
     The operator command stores the provider as the console's Model provider page does. It
     runs again only when the provider changed, so a later start keeps edits made in the console.
     """
     from scripts.local.bootstrap import PROJECT, api
-
-    if compose is None:
-        stack_module = sys.modules.get('scripts.local.stack')
-        if stack_module is None:
-            from scripts.local import stack as stack_module
-        compose = stack_module.compose
 
     digest = provider.digest()
     if saved_provider(state).get('applied') != digest:

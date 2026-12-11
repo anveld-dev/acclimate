@@ -99,7 +99,7 @@ async fn create(
         &p,
         auth::Policy::WorkspaceAdminOrMachineWritePromote,
     )?;
-    // Operation key: the canonical route, see commands::operation_path.
+    // Operation key: the canonical route, see commands::rights.
     let route = format!("/v1/workspaces/{p}/connections");
     let mut command =
         match crate::commands::begin_admin_mutation(&s, &a, &p, &route, &h, &body).await? {

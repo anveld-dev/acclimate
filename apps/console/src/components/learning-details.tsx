@@ -244,7 +244,6 @@ export function LearningRoundDetail({
   return (
     <Panel
       id="round-detail"
-      className="learning-detail"
       title={`Round ${round.number}`}
       description="What the optimizer proposed, how each candidate scored, and what the selector chose."
       actions={

@@ -8,7 +8,6 @@ import { isUuid } from '../lib/identifiers';
 import { shortId } from '../lib/format';
 import { WorkspaceInvitationsPanel } from './workspace-invitations-panel';
 
-export { WorkspaceInvitationsPanel };
 import { Panel } from './panel';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { Button } from './ui/button';
@@ -70,7 +69,7 @@ export function WorkspaceMembers({
   initial,
 }: {
   workspaceId: string;
-  initial?: AccessState;
+  initial: AccessState;
 }) {
   const router = useRouter();
   const [access, setAccess] = useState(initial);
@@ -96,7 +95,7 @@ export function WorkspaceMembers({
   const currentProject = useRef(workspaceId);
   const feedbackScope = useRef({
     workspaceId,
-    identityId: initial?.ok ? initial.identity.userId : undefined,
+    identityId: initial.ok ? initial.identity.userId : undefined,
   });
   currentProject.current = workspaceId;
 
@@ -108,15 +107,14 @@ export function WorkspaceMembers({
   );
 
   useEffect(() => {
-    let active = true;
-    const identityId = initial?.ok ? initial.identity.userId : undefined;
+    const identityId = initial.ok ? initial.identity.userId : undefined;
     const sameIdentity =
       feedbackScope.current.workspaceId === workspaceId &&
       feedbackScope.current.identityId === identityId;
     // Polls may refresh rows without interrupting an action or clearing feedback.
     if (
       sameIdentity &&
-      initial?.ok &&
+      initial.ok &&
       initial.projects.some((p) => p.id === workspaceId && p.role === 'admin')
     ) {
       if (loadedPages.current === 1) setAccess(initial);
@@ -136,17 +134,6 @@ export function WorkspaceMembers({
     setEmail('');
     setRole('viewer');
     setMessage('');
-    if (!initial)
-      void readWorkspaceAccess({ data: { workspaceId } })
-        .then((value) => {
-          if (active) setAccess(value);
-        })
-        .catch(() => {
-          if (active) setMessage('Could not load members. Retrying automatically.');
-        });
-    return () => {
-      active = false;
-    };
   }, [workspaceId, initial]);
 
   async function run(command: AccessCommand) {
@@ -183,7 +170,7 @@ export function WorkspaceMembers({
   }
 
   async function loadMore() {
-    if (pending || !access?.ok || !access.nextMemberCursor) return;
+    if (pending || !access.ok || !access.nextMemberCursor) return;
     const scope = workspaceId;
     const version = generation.current;
     readEpoch.current += 1;
@@ -199,7 +186,7 @@ export function WorkspaceMembers({
       }
       loadedPages.current += 1;
       setAccess((old) =>
-        old?.ok
+        old.ok
           ? {
               ...old,
               members: [
@@ -230,7 +217,7 @@ export function WorkspaceMembers({
   }
 
   const allowed =
-    access?.ok && access.projects.some((p) => p.id === workspaceId && p.role === 'admin');
+    access.ok && access.projects.some((p) => p.id === workspaceId && p.role === 'admin');
 
   async function readMemberWindow(scope: string): Promise<AccessState> {
     const pages = loadedPages.current;
@@ -377,8 +364,8 @@ export function WorkspaceMembers({
       if (version === generation.current) setPending(false);
     }
   }
-  const members = (access?.ok && access.members) || [];
-  const workspaceName = access?.ok
+  const members = (access.ok && access.members) || [];
+  const workspaceName = access.ok
     ? (access.projects.find((project) => project.id === workspaceId)?.name ?? workspaceId)
     : workspaceId;
   const search = query.trim().toLowerCase();
@@ -428,14 +415,12 @@ export function WorkspaceMembers({
           )
         }
       />
-      {access && !allowed ? (
+      {!allowed ? (
         <p role="alert" className="rounded-lg border p-4">
           {!access.ok
             ? access.message
             : 'Workspace membership management requires a workspace administrator.'}
         </p>
-      ) : !access ? (
-        <p role="status">{message || 'Loading members…'}</p>
       ) : (
         <Panel
           className="workspace-members-panel"
@@ -738,7 +723,7 @@ export function WorkspaceMembers({
           if (!pending) setAdding(open);
         }}
       >
-        <DialogContent returnFocusRef={addTrigger} className="member-add-dialog">
+        <DialogContent returnFocusRef={addTrigger}>
           <DialogHeader>
             <DialogTitle>Invite member</DialogTitle>
             <DialogDescription>

@@ -46,8 +46,6 @@ export const Route = createFileRoute('/w/$')({
           [
             'channel',
             'path',
-            'kind',
-            'query',
             'q',
             'connectionTab',
             'connection',

@@ -4,12 +4,8 @@ import { CopyButton } from './copy-button';
 import { Panel } from './panel';
 import { ReceiptTime } from './receipt-time';
 import { StatusBadge, type StatusTone } from './status-badge';
-import {
-  describeImportReason,
-  shortTaskId,
-  type ImportSummary,
-  type TaskReviewRequest,
-} from '../lib/task-review';
+import { describeLearning } from '../lib/central-learning';
+import { shortTaskId, type ImportSummary, type TaskReviewRequest } from '../lib/task-review';
 
 export function TaskId({ id }: { id: string }) {
   const short = shortTaskId(id);
@@ -93,7 +89,7 @@ export function ImportList({ imports }: { imports: ImportSummary[] }) {
                   >
                     {job.setAside.map(({ row, source, reason }) => (
                       <li key={source + ':' + row}>
-                        {source} · Row {row}: {describeImportReason(reason)}
+                        {source} · Row {row}: {describeLearning(reason)}
                       </li>
                     ))}
                   </ul>

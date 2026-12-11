@@ -1,5 +1,7 @@
 # Self-improvement memory: experiment plan (pre-registration draft)
 
+The driver, fixtures and tests this plan names were removed from the tree and are in git history at commit [`3923d3c8`](https://github.com/anveld-dev/acclimate/tree/3923d3c8c998d66672bb3ea0e64d8e13c2b91a58/examples/self-improvement-memory).
+
 This file plans the paper-sized test of the main transfer claim of [arXiv 2611.18856](https://arxiv.org/abs/2611.18856) on the product loop itself (D10). It covers the conditions, splits, endpoints, statistics, power, the turn and token estimates, randomization, the integrity rules, the driver and its tests. Every product name comes from the [README](#names). The driver adds no product route, table, setting or mode.
 
 The product loop is the experiment loop. The driver sets up bundles, starts and pauses loops, runs the evaluator with the right policy model, and reads the held-out curves. It never proposes, screens, selects, releases or writes memory. The service does all of that, as it would for any enrolled bundle.
@@ -57,7 +59,7 @@ All conditions use the same Codex-authenticated CLIProxyAPI endpoint. The driver
 
 | ID | Workload | Grader | Source |
 | --- | --- | --- | --- |
-| W1 | LLM CLI support: `llm` 0.38 at `46f0461d9b1ea9e898cac8a1d7333ab9bc6c8f7f`, Click 8.5.1 | Exact Click route and parameters (`click-argv-v2`), binary ([grader](fixtures/w1/grade.py)) | `examples/self-improvement-memory/fixtures/w1/`, moved in phase 2 |
+| W1 | LLM CLI support: `llm` 0.38 at `46f0461d9b1ea9e898cac8a1d7333ab9bc6c8f7f`, Click 8.5.1 | Exact Click route and parameters (`click-argv-v2`), binary (grader: `fixtures/w1/grade.py`) | `examples/self-improvement-memory/fixtures/w1/`, moved in phase 2 |
 
 The task model receives two Chat Completions messages. The system message is the delivered harness rendered as instruction files, skills and memory files, in that order, each under a `# path` heading. The user message is the case input. The model returns a JSON object containing an `argv` array. The task model has no tools or repository access. The harness supplies the version-specific W1 knowledge, so the optimizer can learn which CLI details to write into skills. The pinned LLM package is used by the grader.
 
@@ -65,11 +67,11 @@ The task model receives two Chat Completions messages. The system message is the
 
 | Split | Product name | Size and origin | Reaches the optimizer? |
 | --- | --- | --- | --- |
-| E | The **evolve split**, rows of `learning_evolve_cases` with `source = setup` | 40: the 30 development cases from [tasks.py](fixtures/w1/tasks.py) plus the 10 development additions in `fixtures/w1/40-case-additions.json` | Yes, as `feedback` and through `history` and memory |
+| E | The **evolve split**, rows of `learning_evolve_cases` with `source = setup` | 40: the 30 development cases from `fixtures/w1/tasks.py` plus the 10 development additions in `fixtures/w1/40-case-additions.json` | Yes, as `feedback` and through `history` and memory |
 | H | The **held-out split**, in the driver's evaluator store, committed by `heldOut = {digest, cases: 60}` | 60 new cases | Never |
 
 - **H is all new.** The 70 existing audit cases (30 original, 30 in `fixtures/w1/replication-audit.json`, 10 additions) informed earlier engineering, so none is reused. The 10 field cases are not used.
-- Each H case has a reference argv and two negative controls, checked against every earlier case ID, input and parsed target, by [freeze.py](freeze.py#L37). H case IDs are opaque (`h-` plus eight lowercase hex digits) so a leak is detectable without content.
+- Each H case has a reference argv and two negative controls, checked against every earlier case ID, input and parsed target, by `freeze.py`. H case IDs are opaque (`h-` plus eight lowercase hex digits) so a leak is detectable without content.
 - **E is fixed for the whole experiment.** The driver seeds each new bundle once with `POST /evolve-cases` and never calls `POST /outcomes` or retires a case. Every round of every run therefore pins the same `evolve_revision` content, which is what the paper's fixed X_evo needs (D4 stays available to apps; the experiment does not use it).
 - **Traces.** For W1 a rollout's `trace` is the argv JSON the agent returned and `error` is the turn or parse error message, if any. Held-out reports carry only `score` and `passed`. The pilot records trace sizes (§11).
 
@@ -88,7 +90,7 @@ At five rollouts, measurement noise of one held-out difference is about 2.0 to 2
 | S2 | For each block, the 3 target runs of 10 rounds, plus round-0 and retention scoring | none |
 | C (optional) | Pre-change Flat control (§16) | none. Runs alongside S1 and S2. |
 
-- **One cluster per source run.** Each block's S1 runs on its own disposable PostgreSQL cluster and service, owned by [run.py](run.py#L86) using [Harness.start_database](../../scripts/productization/qualify.py#L69).
+- **One cluster per source run.** Each block's S1 runs on its own disposable PostgreSQL cluster and service, owned by `run.py` using [Harness.start_database](../../scripts/productization/qualify.py#L69).
 - **Checkpoint.** When source round 10 has `completed` and the loop is `paused`, the driver stops the service and copies the stopped data directory. That copy is the block's checkpoint.
 - **One copy per target condition.** Each target run gets its own service on a fresh checkpoint copy. Full SIM continues B_S in its copy. HT and CS create new bundles in theirs; B_S stays `paused` there and never runs. Separate copies keep the conditions from sharing a worker queue, and a restart (K5) needs only a new copy, because memory is never rewound.
 - **Start order.** The three target runs are submitted concurrently in a seeded order (§7). Blocks are visited sequentially by one driver invocation.
@@ -125,7 +127,7 @@ On the Full SIM copy of the checkpoint, B_S is `paused` after round 10.
 
 ### 6.3 Counting rounds and stopping at 10
 
-A run counts `completed` rounds. Failed rounds are logged separately. The driver pauses during the final counted round, including a pause from the evaluator's incumbent context lookup, so that round can finish without a successor. If it fails and the loop is paused without an active round, the driver resumes. On reaching the count it requires a paused loop, no active round and the next expected round number. A mismatch stops the loop and invalidates the run (K1). [Round counting](block.ts#L465)
+A run counts `completed` rounds. Failed rounds are logged separately. The driver pauses during the final counted round, including a pause from the evaluator's incumbent context lookup, so that round can finish without a successor. If it fails and the loop is paused without an active round, the driver resumes. On reaching the count it requires a paused loop, no active round and the next expected round number. A mismatch stops the loop and invalidates the run (K1). Round counting is in `block.ts`.
 
 The target index `r` counts completed rounds. Keep the separate bundle round number in the ledger. When no rounds fail, Full SIM's bundle rounds 11 to 20 are r = 1 to 10.
 
@@ -137,7 +139,7 @@ The driver does nothing inside a round except serve evaluations. After each roun
 2. Matches the retained evaluation's version to the round's adopted or kept version and its score to the local log (§8.1). At the end, checks that the final retained version equals the learning channel head.
 3. Writes the public round fields plus `block`, `code`, `r`, `parent`, `retained`, `memory`, `optimizer` and `turns` to `artifacts/sim-experiment/<stage>/b<block>/<code>/rounds.jsonl`. `r` is the counted index for a completed round and null otherwise. `optimizer` contains the request ledger entries for that round. `turns` is keyed by `incumbent`, `candidate`, `retained` and `rescore`.
 
-When retained evidence fails or exceeds the per-evaluation infrastructure threshold, the driver measures the retained version offline and records it in `retained.replacement`. For a successful in-loop measurement, the driver reconciles the score against the local rollout log within 1e-9. `summary.json` records the final version, pins, round-zero measurement and counts. `ledger.json` hashes the run files and, for a source run, the stopped database checkpoint. [Evidence writing](block.ts#L540), [artifact verification](run.py#L133)
+When retained evidence fails or exceeds the per-evaluation infrastructure threshold, the driver measures the retained version offline and records it in `retained.replacement`. For a successful in-loop measurement, the driver reconciles the score against the local rollout log within 1e-9. `summary.json` records the final version, pins, round-zero measurement and counts. `ledger.json` hashes the run files and, for a source run, the stopped database checkpoint. Evidence writing is in `block.ts` and artifact verification in `run.py`.
 
 ## 7. Randomization and blinding
 
@@ -267,7 +269,7 @@ In Appendix E.4.2, the stronger optimizer’s held-out edge shrank to 0.05 point
 
 ### 10.1 SQL integrity checks
 
-The read-only checks validate the setting and evolve pins, optimizer model and effort, memory revision, retained version, held-out report fields, diagnosis presence and adopted predictions. `run.py` supplies the workspace and bundle, round range and frozen optimizer identity. Each row returned names a failed invariant. [Executable SQL](checks.sql)
+The read-only checks validate the setting and evolve pins, optimizer model and effort, memory revision, retained version, held-out report fields, diagnosis presence and adopted predictions. `run.py` supplies the workspace and bundle, round range and frozen optimizer identity. Each row returned names a failed invariant. The executable SQL is `checks.sql`.
 
 ## 11. What the driver needs from the product
 
@@ -280,7 +282,7 @@ Everything here is in the README names. N1 and N2 are specified by their owners.
 | Held-out cases that never leave the evaluator | `heldOut`, `retained` evaluations, the `400` for a held-out report with traces | evaluator-and-contracts.md |
 | Per-round candidates, diagnoses, screens, evaluations and selection | `GET /rounds/{roundId}` | evaluator-and-contracts.md |
 | Memory at the revision a round pinned | `GET /memory?revision=` | memory.md |
-| The optimizer endpoint as a local adapter | `ACCLIMATE_MODEL_ENDPOINT`, `ACCLIMATE_MODEL_TOKEN` and the [audit relay](adapter.ts) | optimizer.md |
+| The optimizer endpoint as a local adapter | `ACCLIMATE_MODEL_ENDPOINT`, `ACCLIMATE_MODEL_TOKEN` and the audit relay (`adapter.ts`) | optimizer.md |
 | A failure, never a trim, on overflow | `optimizer-context-too-large` | optimizer.md |
 | **N1.** No round starts on an empty evolve split, so a new bundle's round 1 sees the setup cases | `start_round` precondition | loop.md |
 | **N2.** A per-evaluation case concurrency, for wall clock only (§14 uses 8) | `serveLearningLoop` option `caseConcurrency`, default 1 | evaluator-and-contracts.md |
@@ -560,16 +562,16 @@ The workspace principal route, `GET /v1/workspaces/{workspaceId}/principal`, ret
 | --- | --- | --- |
 | [src/learning.rs](../../src/learning.rs) | `routes`, `enroll`, `inspect`, `pause`, `resume`, `stop`, `list_rounds`, `get_round`, `ACTIVE_ROUND_STATES` | evaluator-and-contracts.md |
 | [src/learning/worker.rs](../../src/learning/worker.rs) | `learning_worker`, `tick`, `sweep`, `spawn_calls`, `advance_round`, `advance_locked`, `start_round`, `queue`, `fail_round`, `stop_round`, `cancel_children` | loop.md |
-| [src/learning/worker/advance.rs](../../src/learning/worker/advance.rs) | `step`, `proposing`, `screening`, `queue_survivor`, `evaluating`, `selecting`, `adopt`, `keep` | loop.md |
+| `src/learning/worker/advance.rs` | `step`, `proposing`, `screening`, `queue_survivor`, `evaluating`, `selecting`, `adopt`, `keep` | loop.md |
 | [src/learning/evaluations.rs](../../src/learning/evaluations.rs) | `work`, `start`, `report`, `authorize_evaluation`, `round_documents`, `case_passes`. Evaluation expiry runs in `worker::sweep`. | evaluator-and-contracts.md |
-| [src/learning/evolve.rs](../../src/learning/evolve.rs) | `list_cases`, `submit_cases`, `submit_outcome`, `cases_at`, `live_count`, `add_case`, `retire_case` | evaluator-and-contracts.md |
+| `src/learning/evolve.rs` | `list_cases`, `submit_cases`, `submit_outcome`, `cases_at`, `live_count`, `add_case`, `retire_case` | evaluator-and-contracts.md |
 | [src/learning/optimizer.rs](../../src/learning/optimizer.rs) | `OptimizerModel`, `render_feedback`, `validate_diagnosis`, `validate_screen`, `validate_select`, `run_call`, `call_with_retry`, `enqueue` | optimizer.md |
 | [src/learning/optimizer/client.rs](../../src/learning/optimizer/client.rs) and [instructions.rs](../../src/learning/optimizer/instructions.rs) | `OpenAiModel`, `system_text`, `EIGHT_RULES` | optimizer.md |
-| [src/learning/history.rs](../../src/learning/history.rs) | `render_history` | optimizer.md |
+| `src/learning/history.rs` | `render_history` | optimizer.md |
 | [src/learning/memory.rs](../../src/learning/memory.rs) | `get`, `render_memory`, `write_back`, `resolve_problem`, `normalize_root_cause`, `root_cause_key`, `ROOT_CAUSE_MAX_BYTES`, `attempt_outcome` | memory.md |
 | [src/proposal_edits.rs](../../src/proposal_edits.rs) | `reconstruct` applies anchored `edits` and whole-file `files` within payload and target limits. `changed_files` identifies touched paths for scanning and memory. | optimizer.md |
 | [src/proposal_scanner.rs](../../src/proposal_scanner.rs) | `findings` reports named rules and fields for suspicious new content. | optimizer.md |
-| [@anveld/acclimate-sdk/learning](../../packages/sdk/src/learning/index.ts) | `serveLearningLoop`, `createLearningOutcomeReporter`, `addEvolveCases`, `heldOutDigest`, `defineLoop`, `exact`, `tests`, `openai`, `OpenAIHttpError`. Bins are `acclimate-learning` and `acclimate learn`. | evaluator-and-contracts.md |
+| `@anveld/acclimate-sdk/learning` | `serveLearningLoop`, `createLearningOutcomeReporter`, `addEvolveCases`, `heldOutDigest`, `defineLoop`, `exact`, `tests`, `openai`, `OpenAIHttpError`. Bins are `acclimate-learning` and `acclimate learn`. | evaluator-and-contracts.md |
 | [src/workspaces.rs](../../src/workspaces.rs) | `principal` resolves the caller's workspace identity and rights. | evaluator-and-contracts.md |
 | Console | `apps/console/src/components/bundle-learning.tsx`, `apps/console/src/server/learning-loop.ts` | evaluator-and-contracts.md |
 | Experiment | `examples/self-improvement-memory/`: `fixtures/w1/` from phase 2, the driver and `tests/` from phase 5 | experiment.md |

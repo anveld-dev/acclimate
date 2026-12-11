@@ -24,15 +24,9 @@ use sqlx::{Postgres, Row, Transaction};
 // (`/v1/workspaces/{p}/...`). Handlers record each retained operation under that
 // path in `operation_records`, `idempotency`, `mutation_audit` and the request
 // fingerprint, so `Operation.path` is the stored path unchanged.
-fn operation_path(requested: &str) -> Option<&str> {
-    matches!(
-        requested.split('/').collect::<Vec<_>>().as_slice(),
-        ["", "v1", "workspaces", _, _, ..]
-    )
-    .then_some(requested)
-}
+//
 // This is the sole action/namespace definition for execution, replay, lookup and
-// close. It parses operation keys, which are canonical request routes.
+// close. It parses operation keys and returns the rights each one requires.
 fn rights(project: &str, path: &str) -> Option<&'static [&'static str]> {
     let suffix = path.strip_prefix(&format!("/v1/workspaces/{project}/"))?;
     let p: Vec<_> = suffix.split('/').collect();
@@ -363,30 +357,22 @@ async fn outcome(
     closing: bool,
 ) -> ApiResult<Json<Value>> {
     validate_key(&id)?;
-    let requested_path = scope.operation_path.as_deref().unwrap_or("");
-    let path = if requested_path.is_empty() {
-        ""
+    let path = scope.operation_path.as_deref().unwrap_or("");
+    let action_rights = if path.is_empty() {
+        None
     } else {
-        operation_path(requested_path).ok_or_else(|| {
+        Some(rights(&p, path).ok_or_else(|| {
             err(
                 StatusCode::BAD_REQUEST,
                 "invalid_content",
                 "Unsupported operation path",
             )
-        })?
+        })?)
     };
-    if !path.is_empty() && rights(&p, path).is_none() {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "invalid_content",
-            "Unsupported operation path",
-        ));
-    }
     // Parse an actor with action rights rather than imposing an extra read grant.
-    let first = rights(&p, path)
-        .and_then(|r| r.first().copied())
-        .unwrap_or(if closing { "write" } else { "read" });
-    let actor = if path.is_empty() {
+    let actor = if let Some(action_rights) = action_rights {
+        crate::auth::actor(&h, &s, &p, action_rights[0])?
+    } else {
         let mut found = None;
         for right in ["read", "write", "promote"] {
             match crate::auth::actor(&h, &s, &p, right) {
@@ -405,8 +391,6 @@ async fn outcome(
                 "Current authority does not allow operation recovery",
             )
         })?
-    } else {
-        crate::auth::actor(&h, &s, &p, first)?
     };
     let mut tx = s.db.begin().await.map_err(db)?;
     crate::auth::authorize_transaction(&mut tx, &actor, &p, &actor.required_right).await?;
@@ -488,7 +472,7 @@ mod tests {
             format!("/v1/workspaces/p/bundles/{bundle}/channels/releases/releases"),
             "/v1/workspaces/p/bundle-setups".to_owned(),
         ] {
-            assert_eq!(operation_path(&path), Some(path.as_str()));
+            assert!(rights("p", &path).is_some());
         }
         assert_eq!(
             rights(
@@ -504,7 +488,7 @@ mod tests {
             "/v1/workspaces/p",
             "/bundle-setups",
         ] {
-            assert!(operation_path(rejected).is_none());
+            assert!(rights("p", rejected).is_none());
         }
         assert!(
             rights(

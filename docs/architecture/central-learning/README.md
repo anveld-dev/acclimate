@@ -59,7 +59,7 @@ Your app                            │        rounds, rollout leases, memory,
 | Admission check | The test every task passes before it counts. |
 | Session capture | Later work: recording a real agent session so it can become a task. |
 | CLIProxyAPI | The OpenAI-compatible proxy used to reach Codex models. |
-| W1 | The support workload used by the experiment in `examples/self-improvement-memory/`. |
+| W1 | The support workload of the parked experiment planned in [`experiment.md`](../../../examples/self-improvement-memory/experiment.md). |
 
 ## Contents
 

@@ -30,8 +30,6 @@ import {
   workspaceRoleLabel,
 } from './workspace-navigation-rail';
 
-export { WorkspaceNavigationRail };
-
 export function Shell({ children }: { children: ReactNode }) {
   const nav = useNavigation();
   const router = useRouter();
@@ -366,7 +364,6 @@ export function Shell({ children }: { children: ReactNode }) {
               {nav && (
                 <WorkspaceCreate
                   access={nav.access}
-                  showHeading={false}
                   onPendingChange={setCreationPending}
                   onCreated={(id) => {
                     setCreating(false);

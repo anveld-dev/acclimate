@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlparse
 from behave import given, when, then
 from playwright.sync_api import expect
 from features.steps.console import page
-from scripts.bdd.interactions import open_details
+from scripts.bdd.interactions import lost_response, open_details
 from scripts.bdd.layout import tab_to, assert_focus_visible
 
 
@@ -47,22 +47,9 @@ def one_source(context):
 @when('the browser loses the successful initial publication response')
 def lose_initial(context):
     p=page(context)
-    dropped=[]
-    def drop(route):
-        if route.request.method=='POST' and not dropped:
-            response=route.fetch()
-            assert response.ok
-            dropped.append(True)
-            route.abort('failed')
-        else:
-            route.continue_()
-    p.route('**/*',drop)
-    try:
+    with lost_response(p):
         p.get_by_role('button',name='Create and publish',exact=True).click()
         expect(p.get_by_role('button',name='Check result',exact=True)).to_be_enabled()
-    finally:
-        p.unroute('**/*',drop)
-    assert dropped
 
 
 @then('source changes cannot replace the frozen publication and checking its result opens it once')

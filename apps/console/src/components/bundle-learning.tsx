@@ -32,8 +32,6 @@ import { StatusBadge, type StatusTone } from './status-badge';
 import { ConsoleLink } from './console-link';
 import { percent } from '../lib/format';
 
-export { ScoreCurves, RoundList };
-
 export const learningTabs = ['overview', 'tasks', 'settings', 'memory'] as const;
 export type LearningTab = (typeof learningTabs)[number];
 const tabLabels: Record<LearningTab, string> = {
@@ -395,7 +393,7 @@ export function BundleLearning({
         splitDeficit(held) > 0);
     return (
       <>
-        <section aria-labelledby={statusHeading} className="workspace-panel learning-status">
+        <section aria-labelledby={statusHeading} className="workspace-panel">
           <header className="learning-status-head">
             <div className="learning-status-title">
               <h2 id={statusHeading}>Learning status</h2>
@@ -526,7 +524,7 @@ export function BundleLearning({
             <Panel title="Scores by round" className="learning-scores" flush>
               <ScoreCurves rounds={state.rounds} />
             </Panel>
-            <Panel title="Rounds" className="learning-rounds" flush>
+            <Panel title="Rounds" flush>
               <RoundList
                 history={state.history}
                 head={state.channelHead}

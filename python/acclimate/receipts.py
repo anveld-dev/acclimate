@@ -34,11 +34,6 @@ class ReceiptClient(Protocol):
     ) -> Any: ...
 
 
-class DeliveryBinding(Protocol):
-    def report_prepared(self) -> None: ...
-    def report_started(self) -> DeliveryReceiptRequest | None: ...
-
-
 def _drop_delivery_binding(key: int, ref: weakref.ref[Any]) -> None:
     with _BINDINGS_LOCK:
         entry = _BINDINGS.get(key)

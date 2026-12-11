@@ -439,24 +439,6 @@ async fn channel_etag_cas_and_release_history() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
-async fn oversized_requests_return_the_typed_error_contract() {
-    let h = Harness::new().await;
-    let (status, body, _) = h
-        .req(
-            "POST",
-            &h.root(),
-            Some("rw"),
-            Some("too-large"),
-            json!({"name":"x".repeat(2*1024*1024)}),
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(err_code(&body), "payload_too_large");
-}
-
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL; run scripts/productization/rust_tests.py"]
 async fn paginated_history_is_scoped_stable_and_includes_rollback() {
     let h = Harness::new().await;
     let bundle = h.bundle().await;

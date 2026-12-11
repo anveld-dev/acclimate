@@ -25,8 +25,6 @@ import { shortId } from '../lib/format';
 import { OperationRecoveryPanel } from './operation-recovery-panel';
 import { RestoreReleaseDialog, type RestoreTarget } from './restore-release-dialog';
 
-export { RestoreReleaseDialog };
-
 export function BundleReleases({ state }: { state: Extract<ConsoleState, { status: 'ready' }> }) {
   const router = useRouter();
   const restoreReturnRef = useRef<HTMLElement | null>(null);
@@ -338,7 +336,7 @@ export function BundleReleases({ state }: { state: Extract<ConsoleState, { statu
           {status}
         </p>
       )}
-      <section className="release-history release-history-layout">
+      <section>
         {/* The Releases tab names this view; the heading remains for assistive navigation. */}
         <h2 className="sr-only">Release history</h2>
         {!state.canEdit && (

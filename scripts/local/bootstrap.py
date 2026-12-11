@@ -4,21 +4,17 @@ import json
 import os
 from pathlib import Path
 import ssl
-import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
 from uuid import UUID, uuid4
 
+from scripts.configure_dev_mail import mail_settings
 from scripts.local.ports import DEFAULT
-from scripts.local.provider import learning_settings, mail_settings
+from scripts.local.provider import learning_settings
 from scripts.local.state import write_env, write_file
 
-CONSOLE = DEFAULT.console
-API = DEFAULT.api
-KEYCLOAK = DEFAULT.keycloak
-ISSUER = DEFAULT.issuer
 ADMIN = 'bootstrap-admin'
 OPERATOR = 'operator@acclimate.invalid'
 CLIENT = 'acclimate-console'
@@ -243,11 +239,8 @@ def system_ca_bundle():
     return None, b''
 
 
-def write_client_files(state, ports, certificate, bundle, provider=None, *, ca_bundle=None):
+def write_client_files(state, ports, certificate, bundle, provider=None, *, ca_bundle=system_ca_bundle):
     """Write a merged CA bundle and ready-to-source client variables."""
-    if ca_bundle is None:
-        stack_module = sys.modules.get('scripts.local.stack')
-        ca_bundle = stack_module.system_ca_bundle if stack_module is not None else system_ca_bundle
     source, system = ca_bundle()
     if source is not None and source.resolve() == (state / 'ca-bundle.pem').resolve():
         source, system = None, b''

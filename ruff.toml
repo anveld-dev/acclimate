@@ -1,5 +1,5 @@
 target-version = "py311"
-extend-exclude = ["docs/site", "packages/vendor"]
+extend-exclude = ["packages/vendor"]
 extend-include = ["scripts/cargo-agent"]
 
 [lint]

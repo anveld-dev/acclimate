@@ -9,11 +9,11 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.productization.qualify import payload
+from scripts.testing.runtime import wait_url
 
 
 def wait_event(process, expected):
@@ -26,18 +26,6 @@ def wait_event(process, expected):
             if row['event'] == expected:
                 return row
     raise AssertionError('Timed out waiting for ' + expected)
-
-
-def wait_health(base):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        try:
-            if urlopen(base + '/health', timeout=1).read() == b'ok':
-                return
-        except OSError:
-            pass
-        time.sleep(.05)
-    raise AssertionError('Backend did not recover')
 
 
 def qualify(h, setup=None, world=None):
@@ -87,7 +75,7 @@ def qualify(h, setup=None, world=None):
                     time.sleep(0.1)
                 else:
                     raise AssertionError('The service did not reacquire its advisory lock')
-                wait_health(h.base)
+                wait_url(h.base + '/health', timeout=10, process=process, name='Recovering backend')
                 assert process.poll() is None
                 os.kill(web_pid, 0)
                 release = h.call('GET', channel_path + '/releases?limit=1')['items'][0]
